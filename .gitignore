@@ -1,0 +1,39 @@
+node_modules/
+.DS_Store
+
+# Raw/private report material only. reports/ itself stays tracked and
+# shared (rule reports-and-memory), so it must not be ignored.
+/reports_dev/
+
+# janitor per-session detector state and logs — regenerated, never shared
+.janitor/
+
+# janitor: report dirs carry private data (paths, hostnames, pasted secrets)
+/reports/
+/.trashcan/*
+!/.trashcan/.gitkeep
+!/.trashcan/README.txt
+# >>> ai-maestro-janitor: credential ignore rules (TRDD-V4DQJ1NV) >>>
+.env
+.env.*
+id_rsa*
+*.pem
+*.key
+# <<< ai-maestro-janitor: credential ignore rules (TRDD-V4DQJ1NV) <<<
+
+# Added by CPV standardize
+# .claude/ holds local state, except project/, where the shared project memory would be tracked.
+.claude/*
+!.claude/project/
+.tldr/
+llm_externalizer_output/
+*_dev/
+__pycache__/
+.venv/
+dist/
+build/
+.coverage
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.log

@@ -1,0 +1,13 @@
+{
+  "name": "jev-auto-allow",
+  "description": "Marketplace that serves the jev-auto-allow mod from this folder",
+  "owner": {
+    "name": "Emasoft"
+  },
+  "plugins": [
+    {
+      "name": "jev-auto-allow",
+      "source": "./"
+    }
+  ]
+}

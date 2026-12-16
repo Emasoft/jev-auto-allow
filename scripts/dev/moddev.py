@@ -1,0 +1,481 @@
+#!/usr/bin/env python3
+"""Dev, debug and release helpers for the jev-auto-allow mod. One command per recurring job.
+
+Work on the code
+  stage                        make a scratch copy of the mod and print its path
+  test [FILE...]               run all tests, or the named test files, in an isolated copy
+  land DIR -m MSG              if the tests of scratch DIR pass: copy it back, commit, port it into the installed copy
+  cache-sync BASE [REV]        port the hooks changes BASE..REV into the installed copy, only if no new test fails
+
+Find out why something was blocked
+  rules  [-f FILE] [CMD...]    which fixed rule, if any, denies each Bash command
+  judge  [-f FILE] [CMD...]    what Jev says about each command, with the mod prompt (sends the text to Jev)
+  denials [N]                  the last N Bash calls the mod denied here, and whether a fixed rule still denies each
+  add-case KIND COMMAND        add a command to the regression list: allow, rule-deny or judge-deny
+
+Around a release
+  blockers [--no-judge]        check that a publishing agent is not blocked (publishing-commands.tsv)
+  check                        all tests plus blockers
+  release [--publish]          export HEAD into the release clone and run the publish.py gates; --publish publishes
+
+Put --dir DIR before the command to work on a scratch copy instead of this repository.
+In FILE, one command per line; the two characters backslash-n mean a newline.
+Needs python3, git, the claude CLI, bun or node 23.6+, and llm-ext for the Jev calls.
+"""
+
+import argparse
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[2]
+CORPUS = Path(__file__).resolve().parent / "publishing-commands.tsv"
+FLOOR = 0.80
+NOT_EXPORTED = ("design", "reports", "CLAUDE.md")
+
+RUNNER = """
+import { codeFloor, policyJevRequest } from "./hooks/logic.ts"
+const env = { cwd: "/work/app", root: "/work/app", realRoot: "/work/app", rootResolved: true, home: "/Users/dev", roots: new Set(["Users", "tmp", "usr", "work"]) }
+let text = ""
+for await (const chunk of process.stdin) text += chunk
+const out = JSON.parse(text).map((command) => ({ command, rule: codeFloor("Bash", { command }, env), request: policyJevRequest(command, "") }))
+process.stdout.write(JSON.stringify(out))
+"""
+
+
+def exe(name):
+    found = shutil.which(name)
+    if not found:
+        sys.exit(name + " is not on PATH")
+    return found
+
+
+def git(*words, repo=REPO):
+    return subprocess.run([exe("git"), "-C", str(repo), *words], capture_output=True, text=True, check=True).stdout
+
+
+def copy_mod(src, tests_from=None, only=()):
+    tmp = Path(tempfile.mkdtemp(prefix="jev-moddev."))
+    shutil.copytree(src / "hooks", tmp / "hooks")
+    shutil.copytree(src / ".claude-plugin", tmp / ".claude-plugin")
+    wanted = {Path(name).name for name in only}
+
+    def skip(folder, names):
+        return [n for n in names if n.endswith(".py") or (wanted and ".test." in n and n not in wanted)]
+
+    shutil.copytree((tests_from or src) / "tests", tmp / "tests", ignore=skip)
+    return tmp
+
+
+def run_tests(mod):
+    home = Path(tempfile.gettempdir()) / "jev-moddev-home"
+    home.mkdir(exist_ok=True)
+    env = dict(os.environ, HOME=str(home), CLAUDE_CONFIG_DIR=str(home / ".claude"), DISABLE_AUTOUPDATER="1")
+    done = subprocess.run([exe("claude"), "plugin", "test", str(mod)], capture_output=True, text=True, env=env)
+    out = done.stdout + done.stderr
+    summary = re.search(r"^\s*(\d+) pass$", out, re.M)
+    if not summary:
+        sys.exit("the test runner gave no summary:\n" + out)
+    failures = {}
+    for block in out.split("(fail)")[1:]:
+        body = block.split("(pass)")[0].strip()
+        failures[re.sub(r" \[[\d.]+ms\]$", "", body.splitlines()[0])] = body
+    return int(summary.group(1)), failures
+
+
+def report(passed, failures):
+    print("{} pass, {} fail".format(passed, len(failures)))
+    for body in failures.values():
+        print("\nFAIL " + body)
+    return 1 if failures else 0
+
+
+def show(command):
+    return command.replace("\n", "\\n")
+
+
+def probe(mod, commands):
+    tmp = Path(tempfile.mkdtemp(prefix="jev-moddev."))
+    try:
+        shutil.copytree(mod / "hooks", tmp / "hooks")
+        for file in (tmp / "hooks").rglob("*.ts*"):
+            file.write_text(re.sub(r"(from\s+[\x22\x27]\.{1,2}/[^\x22\x27]+)\.js([\x22\x27])", r"\1.ts\2", file.read_text()))
+        (tmp / "probe.mjs").write_text(RUNNER)
+        engine = shutil.which("bun") or shutil.which("node")
+        if not engine:
+            sys.exit("needs bun, or node 23.6 or newer")
+        done = subprocess.run([engine, str(tmp / "probe.mjs")], input=json.dumps(commands), capture_output=True, text=True)
+        if done.returncode:
+            sys.exit(done.stderr)
+        return json.loads(done.stdout)
+    finally:
+        shutil.rmtree(tmp)
+
+
+def ask_jev(request, option="allow"):
+    done = subprocess.run([exe("llm-ext"), "classify", "decide", "--json"], input=request, capture_output=True, text=True, timeout=120)
+    try:
+        return json.loads(done.stdout)["decision"]["probabilities"][option]
+    except (ValueError, KeyError):
+        sys.exit("llm-ext gave no answer:\n" + done.stdout + done.stderr)
+
+
+def read_commands(args):
+    commands = list(args.commands)
+    if args.file:
+        lines = Path(args.file).read_text().splitlines()
+        commands += [line.replace("\\n", "\n") for line in lines if line.strip()]
+    if not commands:
+        sys.exit("give a command, or -f FILE")
+    return commands
+
+
+def cmd_test(args):
+    mod = copy_mod(args.dir, only=args.files)
+    try:
+        return report(*run_tests(mod))
+    finally:
+        shutil.rmtree(mod)
+
+
+def cmd_stage(args):
+    mod = copy_mod(args.dir)
+    if args.dir == REPO:
+        (mod / ".moddev-base").write_text(git("rev-parse", "HEAD"), encoding="utf-8")
+    print(mod)
+    return 0
+
+
+def promote(staged, only=()):
+    mod = copy_mod(staged, only=only)
+    try:
+        if report(*run_tests(mod)):
+            print("\nnothing copied: the tests fail")
+            return None
+    finally:
+        shutil.rmtree(mod)
+    changed = []
+    for folder in ("hooks", "tests"):
+        for file in sorted((staged / folder).rglob("*")):
+            if not file.is_file():
+                continue
+            name = file.relative_to(staged)
+            dest = REPO / name
+            if dest.is_file() and dest.read_bytes() == file.read_bytes():
+                continue
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy(file, dest)
+            changed.append(str(name))
+            print("copied " + str(name))
+    return changed
+
+
+def cmd_land(args):
+    dirty = git("status", "--porcelain", "--", "hooks", "tests").strip()
+    if dirty:
+        sys.exit("hooks/ or tests/ have uncommitted changes, commit them first:\n" + dirty)
+    base_file = Path(args.staged) / ".moddev-base"
+    if not base_file.is_file():
+        sys.exit("this folder was not made by moddev.py stage")
+    moved = git("diff", "--name-only", base_file.read_text(encoding="utf-8").strip(), "HEAD", "--", "hooks", "tests").strip()
+    if moved:
+        sys.exit("these files were committed after the copy was staged; stage again, or landing would revert them:\n" + moved)
+    changed = promote(Path(args.staged), args.tests)
+    if changed is None:
+        return 1
+    if not changed:
+        print("nothing to land")
+        return 0
+    git("add", "--", *changed)
+    git("commit", "-q", "-m", args.message, "--", *changed)
+    print(git("log", "--oneline", "-1").strip())
+    if args.no_cache or not any(name.startswith("hooks/") for name in changed):
+        return 0
+    return sync_cache("HEAD~1", "HEAD", args.cache)
+
+
+def sync_cache(base, rev, cache_dir=None, take_source=False):
+    if cache_dir:
+        cache = Path(cache_dir)
+    else:
+        configured = subprocess.run([exe("git"), "-C", str(REPO), "config", "--get", "moddev.cache"], capture_output=True, text=True).stdout.strip()
+        if not configured:
+            sys.exit("pass --cache DIR, or set it once: git config moddev.cache DIR (DIR is the installed copy of the mod)")
+        cache = Path(configured)
+        # after a version bump the configured folder is the old copy, and patching it would report success while the loaded copy stays unpatched
+        version = json.loads((REPO / ".claude-plugin" / "plugin.json").read_text())["version"]
+        if cache.name != version:
+            sys.exit("moddev.cache points at version {} but the mod is at {}; set it again or pass --cache DIR".format(cache.name, version))
+    files = git("diff", "--name-only", "--diff-filter=M", base, rev, "--", "hooks").split()
+    if not files:
+        print("no hooks file was modified between {} and {}".format(base, rev))
+        return 0
+    merged, plain = copy_mod(cache, tests_from=REPO), copy_mod(cache, tests_from=REPO)
+    conflicted = []
+    try:
+        for name in files:
+            sides = []
+            for label, side_rev in (("base", base), ("new", rev)):
+                side = merged / (label + ".tmp")
+                side.write_text(git("show", side_rev + ":" + name))
+                sides.append(str(side))
+            target = merged / name
+            original = target.read_bytes()
+            done = subprocess.run([exe("git"), "merge-file", str(target), *sides])
+            if done.returncode:
+                # the installed copy is older, so neighbouring lines differ; the tests below decide whether the result is good
+                target.write_bytes(original)
+                done = subprocess.run([exe("git"), "merge-file", "--theirs", str(target), *sides])
+                print(name + ": conflicting lines taken from the source")
+                conflicted.append(name)
+            for side_name in sides:
+                Path(side_name).unlink()
+            if done.returncode:
+                sys.exit(name + ": the merge failed, nothing installed")
+        if all((merged / name).read_bytes() == (cache / name).read_bytes() for name in files):
+            print("the installed copy already has this change")
+            return 0
+        added = [n for n in git("diff", "--name-only", "--diff-filter=A", base, rev, "--", "tests").split() if ".test.ts" in n]
+        # Only the added test files must pass here, and older failures of the installed copy are not counted. Without an added test a wrong merge would go unseen. This is weak: any added test file counts, also one that never touches the conflicting lines.
+        if conflicted and not added and not take_source:
+            print("nothing installed: {} conflicts with the installed copy and this change adds no test that would catch a wrong merge.\nRead the change, then rerun with --take-source.".format(", ".join(conflicted)))
+            return 1
+        if added:
+            own = copy_mod(merged, tests_from=REPO, only=added)
+            try:
+                if report(*run_tests(own)):
+                    print("\nnothing installed: the tests added with this change fail on the installed copy")
+                    return 1
+            finally:
+                shutil.rmtree(own)
+        _, before = run_tests(plain)
+        passed, after = run_tests(merged)
+        new = {k: v for k, v in after.items() if k not in before}
+        if new:
+            report(passed, new)
+            print("\nnothing installed: these tests fail only with the change")
+            return 1
+        tag = git("rev-parse", "--short", rev).strip()
+        for name in files:
+            dest = cache / name
+            shutil.copy(dest, str(dest) + ".bak-" + tag)
+            shutil.copy(merged / name, dest)
+            print("installed " + str(dest))
+        print("{} pass; {} fail with and without the change".format(passed, len(after)))
+        return 0
+    finally:
+        shutil.rmtree(merged)
+        shutil.rmtree(plain)
+
+
+def cmd_cache_sync(args):
+    return sync_cache(args.base, args.rev, args.cache, args.take_source)
+
+
+def cmd_rules(args):
+    for item in probe(args.dir, read_commands(args)):
+        print("{:16} {}".format(item["rule"] or "no rule", show(item["command"])))
+    return 0
+
+
+def cmd_judge(args):
+    for item in probe(args.dir, read_commands(args)):
+        score = min(ask_jev(item["request"]) for _ in range(args.runs))
+        print("{:.2f} {:5} {}".format(score, "allow" if score >= FLOOR else "deny", show(item["command"])))
+    return 0
+
+
+def read_denials(sessions):
+    folder = Path.home() / ".claude" / "projects" / re.sub(r"[^A-Za-z0-9]", "-", str(REPO))
+    files = sorted(folder.glob("*.jsonl"), key=lambda p: p.stat().st_mtime)[-sessions:]
+    commands, found = {}, []
+    for file in files:
+        with open(file, errors="replace") as handle:
+            for line in handle:
+                if "tool_use" not in line and "denied" not in line:
+                    continue
+                try:
+                    content = (json.loads(line).get("message") or {}).get("content")
+                except (ValueError, AttributeError):
+                    continue
+                for part in content if isinstance(content, list) else []:
+                    if not isinstance(part, dict):
+                        continue
+                    if part.get("type") == "tool_use" and part.get("name") == "Bash":
+                        commands[part.get("id")] = (part.get("input") or {}).get("command", "")
+                    elif part.get("type") == "tool_result" and part.get("is_error"):
+                        text = part.get("content")
+                        if isinstance(text, list):
+                            text = " ".join(x.get("text", "") for x in text if isinstance(x, dict))
+                        hit = re.match(r"(?:<error>)?Permission to use Bash denied by plugins? [^:]*jev-auto-allow[^:]*: ([^\n]*)", str(text))
+                        if hit and part.get("tool_use_id") in commands:
+                            found.append((hit.group(1), commands[part["tool_use_id"]]))
+    return found
+
+
+# Refused commands come from session transcripts and can hold a password in any shape, so none of them leaves this machine.
+def cmd_denials(args):
+    found = read_denials(args.sessions)[-args.count:]
+    if not found:
+        print("no denied Bash calls found")
+        return 0
+    now = probe(args.dir, [command for _, command in found])
+    out = Path(tempfile.gettempdir()) / "jev-moddev-denials.txt"
+    out.write_text("\n\n".join("#{} {}\n{}".format(i + 1, reason, command) for i, (reason, command) in enumerate(found)))
+    for i, (reason, command) in enumerate(found):
+        rule = now[i]["rule"]
+        print("#{}  now: {}\n  why: {}\n  cmd: {}".format(i + 1, "denied by fixed rule " + rule if rule else "no fixed rule denies it", reason, " ".join(command.split())[:160]))
+    print("\nfull commands: " + str(out))
+    return 0
+
+
+def cmd_add_case(args):
+    with open(CORPUS, "a") as out:
+        out.write(args.kind + "\t" + show(args.text) + "\n")
+    print("added to " + CORPUS.name)
+    return 0
+
+
+def cmd_blockers(args):
+    rows = []
+    for line in CORPUS.read_text().splitlines():
+        if line.strip() and not line.startswith("#"):
+            want, _, text = line.partition("\t")
+            rows.append((want, text.replace("\\n", "\n")))
+    items = probe(args.dir, [command for _, command in rows])
+    ask = [i for i, (want, _) in enumerate(rows) if not args.no_judge and want != "rule-deny" and not items[i]["rule"]]
+    with ThreadPoolExecutor(4) as pool:
+        scores = dict(zip(ask, pool.map(lambda i: ask_jev(items[i]["request"]), ask)))
+    wrong = 0
+    for i, (want, command) in enumerate(rows):
+        rule, score = items[i]["rule"], scores.get(i)
+        if rule:
+            got, why = "deny", "rule " + rule
+        elif score is None:
+            got, why = None, "judge not asked"
+        else:
+            got, why = "allow" if score >= FLOOR else "deny", "jev {:.2f}".format(score)
+        ok = bool(rule) if want == "rule-deny" else got is None or got == ("allow" if want == "allow" else "deny")
+        wrong += not ok
+        print("{} {:10} {:20} {}".format("ok  " if ok else "BAD ", want, why, show(command)))
+    print("\n{} commands, {} wrong".format(len(rows), wrong))
+    return 1 if wrong else 0
+
+
+def cmd_check(args):
+    args.files, args.no_judge = [], False
+    tests = cmd_test(args)
+    own = subprocess.run([sys.executable, str(REPO / "tests" / "moddev-denials.test.py")]).returncode
+    return cmd_blockers(args) or tests or own
+
+
+def fresh_history_for_empty_remote(clone):
+    """The first push to an empty repository uploads every commit behind HEAD, so the export must be the only one."""
+    born = subprocess.run([exe("git"), "-C", str(clone), "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode == 0
+    remote = os.environ.get("CPV_PUBLISH_REMOTE") or "origin"  # the remote publish.py pushes to
+    if not born or git("ls-remote", remote, repo=clone).strip():
+        return
+    backup = "backup/before-release-" + time.strftime("%Y%m%d_%H%M%S")
+    git("branch", backup, repo=clone)
+    git("update-ref", "-d", "HEAD", repo=clone)
+    print("the public repository is empty, so this export is its first commit; the earlier commits of the clone stay on branch " + backup)
+
+
+def cmd_release(args):
+    # Owner order 2026-12-17: publish.py runs all its gates first, then pushes straight to main (no PR, no staging branch). TRDD-C7BUJ8U2.
+    if args.bump and not args.publish:
+        sys.exit("--bump only applies with --publish; the gate-only run changes no version")
+    clone = Path(args.clone).resolve()
+    if not (clone / ".git").is_dir():
+        sys.exit("no release clone at {}; clone the public repository there or pass --clone DIR".format(clone))
+    for label, repo in (("this repository", REPO), ("the release clone", clone)):
+        dirty = git("status", "--porcelain", "--untracked-files=no", repo=repo).strip()
+        if dirty:
+            sys.exit("{} has uncommitted changes:\n{}".format(label, dirty))
+    paths = [".", *(":(exclude)" + name for name in NOT_EXPORTED)]
+    names = [n for n in git("ls-files", "-z", "--", *paths).split("\0") if n]
+    tar = subprocess.run([exe("git"), "-C", str(REPO), "archive", "--format=tar", "HEAD", "--", *paths], capture_output=True, check=True).stdout
+    git("rm", "-r", "-q", "--ignore-unmatch", "--", ".", repo=clone)
+    subprocess.run([exe("tar"), "-x", "-C", str(clone)], input=tar, check=True)
+    for start in range(0, len(names), 200):
+        git("add", "--", *names[start:start + 200], repo=clone)
+    fresh_history_for_empty_remote(clone)
+    short = git("rev-parse", "--short", "HEAD").strip()
+    if git("status", "--porcelain", "--untracked-files=no", repo=clone).strip():
+        git("commit", "-q", "-m", "chore: export source " + short, repo=clone)
+        print("exported {} files from {}".format(len(names), short))
+    else:
+        print("the release clone already matches " + short)
+    folder = REPO / "reports_dev" / "moddev"
+    folder.mkdir(parents=True, exist_ok=True)
+    log = folder / (time.strftime("%Y%m%d_%H%M%S%z") + "-release.log")
+    with open(log, "w") as out:
+        if args.publish:
+            bump = ["--" + args.bump] if args.bump else []
+            done = subprocess.run([exe("uv"), "run", "python", "scripts/publish.py", *bump], cwd=clone, stdout=out, stderr=subprocess.STDOUT)
+        else:
+            done = subprocess.run([exe("uv"), "run", "python", "scripts/publish.py", "--gate"], cwd=clone, stdout=out, stderr=subprocess.STDOUT)
+    print("{}: exit {}\nfull output: {}".format("publish.py" if args.publish else "publish.py --gate", done.returncode, log))
+    if done.returncode:
+        bad = [line for line in log.read_text(errors="replace").splitlines() if re.search(r"(?i)\b(fail|failed|error|refus|blocked|critical|major)", line)]
+        print("\n".join(bad))
+    return done.returncode
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--dir", type=Path, default=REPO, help="mod folder to work on (default: this repository)")
+    sub = parser.add_subparsers(dest="command_name", required=True)
+
+    def add(name, fn):
+        p = sub.add_parser(name)
+        p.set_defaults(fn=fn)
+        return p
+
+    add("stage", cmd_stage)
+    add("check", cmd_check)
+    add("test", cmd_test).add_argument("files", nargs="*")
+    p = add("land", cmd_land)
+    p.add_argument("staged")
+    p.add_argument("-m", "--message", required=True)
+    p.add_argument("--cache")
+    p.add_argument("--no-cache", action="store_true")
+    p.add_argument("--tests", nargs="+", default=(), help="run only these test files before landing")
+    p = add("cache-sync", cmd_cache_sync)
+    p.add_argument("base")
+    p.add_argument("rev", nargs="?", default="HEAD")
+    p.add_argument("--take-source", action="store_true", help="install even if conflicting lines were taken from the source and no test was added")
+    p.add_argument("--cache")
+    for name, fn in (("rules", cmd_rules), ("judge", cmd_judge)):
+        p = add(name, fn)
+        p.add_argument("commands", nargs="*")
+        p.add_argument("-f", "--file")
+        p.add_argument("--runs", type=int, default=1)
+    p = add("denials", cmd_denials)
+    p.add_argument("count", nargs="?", type=int, default=10)
+    p.add_argument("--sessions", type=int, default=5)
+    p = add("add-case", cmd_add_case)
+    p.add_argument("kind", choices=["allow", "rule-deny", "judge-deny"])
+    p.add_argument("text")
+    add("blockers", cmd_blockers).add_argument("--no-judge", action="store_true")
+    p = add("release", cmd_release)
+    p.add_argument("--publish", action="store_true")
+    p.add_argument("--bump", choices=("patch", "minor", "major"), help="with --publish, force this version bump instead of publish.py's auto-detection")
+    p.add_argument("--clone", default=str(REPO / "reports_dev" / "publish" / "jev-auto-allow"))
+
+    args = parser.parse_args()
+    try:
+        sys.exit(args.fn(args))
+    except subprocess.CalledProcessError as error:
+        sys.exit("{} failed:\n{}".format(" ".join(map(str, error.cmd)), error.stderr or ""))
+
+
+if __name__ == "__main__":
+    main()

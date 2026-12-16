@@ -1,0 +1,71 @@
+# Mega-Linter configuration
+# https://megalinter.io/latest/configuration/
+
+# Only lint changed files (faster, less noise)
+APPLY_FIXES: none
+VALIDATE_ALL_CODEBASE: false
+
+# Enable these linter groups
+ENABLE_LINTERS:
+  - PYTHON_RUFF
+  - PYTHON_MYPY
+  - PYTHON_BANDIT
+  - BASH_SHELLCHECK
+  - BASH_SHFMT
+  - JSON_JSONLINT
+  - YAML_YAMLLINT
+  - MARKDOWN_MARKDOWNLINT
+  - SPELL_CSPELL
+  - COPYPASTE_JSCPD
+  - REPOSITORY_CHECKOV
+  - REPOSITORY_TRIVY
+
+# Issue #138: REPOSITORY_GITLEAKS is intentionally NOT enabled. MegaLinter runs
+# gitleaks in repository mode (full git HISTORY), so a security-teaching plugin
+# with example secrets in docs — even in deleted/renamed/old commits — fails the
+# Lint job on FPs that are unfixable in the working tree. Secrets are already
+# covered by publish.py's TruffleHog gate (with a public-info allowlist).
+
+# #257 item 5: NO FILTER_REGEX_EXCLUDE. Everything git-tracked is linted, no exceptions.
+# The old list (dev dirs, .claude/, .tldr/, test fixtures) excluded content that
+# plugins DO track (e.g. .claude/project/memory/, fixture files). Untracked paths
+# need no entry: CI lints a clean checkout (gitignored dev dirs such as reports_dev/
+# never exist there; tracked reports/ IS linted), and IGNORE_GITIGNORED_FILES defaults
+# to true (megalinter docs/configuration.md:
+# "MegaLinter will skip files ignored by git using .gitignore file").
+
+# #254: PYTHON_RUFF and PYTHON_BANDIT read CPV-authored config files that sit at the
+# repo root (.ruff.toml, .bandit.yml) and are byte-compared by the canonical-pipeline
+# drift check, so a plugin cannot weaken them. Without these keys Mega-Linter used its
+# OWN defaults (ruff line-length 88, bandit with no test-assert rule), which disagreed
+# with the local publish gate and failed CI on the canon files themselves.
+# PYTHON_RUFF_ARGUMENTS is deliberately absent: the rule selection lives in .ruff.toml
+# so CI and the local gate read ONE source.
+PYTHON_RUFF_CONFIG_FILE: .ruff.toml
+PYTHON_RUFF_RULES_PATH: .
+PYTHON_BANDIT_CONFIG_FILE: .bandit.yml
+PYTHON_BANDIT_RULES_PATH: .
+PYTHON_MYPY_ARGUMENTS: "--ignore-missing-imports"
+
+# Copy-paste detection — allow up to 5% duplication (0% is too strict for plugins)
+COPYPASTE_JSCPD_ARGUMENTS: "--threshold 5"
+
+# Checkov — skip workflow-level permission checks (we set permissions per-job)
+REPOSITORY_CHECKOV_ARGUMENTS: "--skip-check CKV2_GHA_1"
+
+# Markdown settings — allow long lines in README (badges).
+# Single-quoted so the regex \. is read literally by yamllint.
+MARKDOWN_MARKDOWNLINT_FILTER_REGEX_EXCLUDE: 'CHANGELOG\.md'
+
+# Spell check (#257 item 5). cspell is a STYLE tool: it may skip only the package-manager
+# lock files CPV's own canon creates, by EXACT filename (hash/package-name noise,
+# never authored prose). NO directory or extension pattern: the old "(uv.lock|.json)"
+# regex skipped every tracked JSON file (plugin.json, hooks.json...). Single-quoted so the
+# regex \. is read literally by yamllint.
+SPELL_CSPELL_FILTER_REGEX_EXCLUDE: '(^|/)(uv\.lock|package-lock\.json)$'
+
+# Disable reporters that create PR comments (we handle that ourselves).
+# Issue #29 (v2.97.0): the deprecated DISABLE_REPORTERS list form fails
+# Mega-Linter v8+ JSON Schema validation — the v8+ schema uses one
+# boolean key per reporter. Keep the boolean form below.
+GITHUB_COMMENT_REPORTER: false

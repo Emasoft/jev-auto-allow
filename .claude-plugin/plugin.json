@@ -1,0 +1,23 @@
+{
+  "name": "jev-auto-allow",
+  "version": "0.3.0",
+  "description": "Judges asks in a chain (dangerous rm, an organization requirement, else Jev, else the configured fallback); toggle with /jev-auto-allow",
+  "author": {
+    "name": "Emasoft",
+    "email": "713559+Emasoft@users.noreply.github.com"
+  },
+  "homepage": "https://github.com/Emasoft/jev-auto-allow",
+  "repository": "https://github.com/Emasoft/jev-auto-allow",
+  "license": "MIT",
+  "keywords": [
+    "claude-code",
+    "mods",
+    "permissions",
+    "auto-approve",
+    "safety"
+  ],
+  "types": "./types/index.d.ts",
+  "network": {
+    "hosts": ["api.github.com", "github.com", "release-assets.githubusercontent.com"]
+  }
+}

@@ -1,0 +1,824 @@
+// The removal policy of TRDD-SICC8TLX (USER directives 1-4 of 2026-12-06). Synthetic paths only:
+// every process call, file lookup and store read is stubbed, so no test touches a real repository.
+import { expect, test } from "claude-code/testing"
+import type { On } from "claude-code"
+import {
+  compareSemver,
+  gitRmCachedOnly,
+  JANITOR_TREE,
+  newestSemver,
+  parseRemoval,
+  parseSafeDelete,
+  parseWorktreeList,
+  plainWords,
+  policyCachePath,
+  policyRegenerableRel,
+  policyTargets,
+  policyTempPath,
+  safeDeleteRemedy,
+  worktreeRemoveOperand,
+} from "../hooks/blast-radius.js"
+import { DENY_NUDGE, FLOOR_NO_BYPASS, POLICY_PRIORITIES, policyJevRequest, redactForJev } from "../hooks/logic.js"
+import { register } from "../hooks/register.js"
+
+const HOME = "/Users/fixture-user"
+const TREE = `${HOME}/${JANITOR_TREE}`
+const script = (version: string) => `${TREE}/${version}/scripts/safe_delete.py`
+
+const run = (args: string) => ({
+  command: "jev-auto-allow",
+  args,
+  origin: { kind: "composer" } as const,
+  presentation: { isFullscreen: false, columns: 120 },
+})
+const bash = (command: string) => ({ tool: "Bash" as const, input: { command } })
+const decide = (allow: number, deny: number, selected = allow > deny ? "allow" : "deny", status = "selected") =>
+  JSON.stringify({ schema: 1, decision: { status, selected, probabilities: { allow, deny } }, snapshots: [] })
+
+type World = {
+  root: string
+  git: "repo" | "plain" | "error"
+  worktrees?: string[]
+  tracked?: string[]
+  versions?: string[]
+  linkVersions?: string[]
+  dirs?: string[]
+  files?: string[]
+  listings?: Record<string, string[]>
+  jev?: string
+  // The answer of each next Jev run in turn (null: the run fails); then jev answers.
+  jevRuns?: (string | null)[]
+  // What the clock reads (0 when unset; NaN: it cannot be read).
+  now?: number
+  jevWait?: () => Promise<void>
+  literals?: { path: string; text: string; mode: string }
+  failGit?: "add" | "diff" | "commit" | "timeout"
+  staged?: boolean
+  cwd?: string
+  verdict?: "ask" | "allow" | "deny"
+  // Runs while a tool call runs: the window in which the permission dialog can ask about it.
+  during?: () => Promise<void>
+  // "off": the secrets library is not installed and cannot run (default: installed, a pass-through).
+  library?: "off"
+}
+type Call = { argv: string[]; stdin: string; timeoutMs?: number }
+
+// One stub per capability (the kit refuses a second registration); the world object stays mutable so a test can change it between calls.
+function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on", yesNoDefault: "no" }) {
+  const saved = new Map<string, unknown>(Object.entries(store))
+  on("store.get", (_$, e) => ({ value: saved.get(e.key) }))
+  on("store.set", (_$, e) => {
+    saved.set(e.key, e.value)
+    return { value: undefined }
+  })
+  on("command.run", () => ({ text: "" }))
+  on("ui.status", () => ({ value: undefined }))
+  const logs: string[] = []
+  on("ui.log", (_$, e) => {
+    logs.push(/^\d{2}:\d{2}:\d{2} /.test(e.text) ? e.text.slice(9) : `NO TIME: ${e.text}`) // the time is local; jev-auto-allow.test.ts pins its format
+    return { value: undefined }
+  })
+  on("tool.check", () => ({ decision: world.verdict ?? "ask", reason: "no rule" }))
+  const ran: string[] = []
+  // The tool beneath the checkpoint hook: $.tool.call runs tool.call, tool.check, then tool.run; this stub is reached only when tool.check allows and the tool.run hook lets the call run.
+  on("tool.call", async (_$, e) => {
+    ran.push(String((e as { command?: unknown }).command))
+    await world.during?.()
+    return { result: "ran" }
+  })
+  on("classic.PermissionRequest", () => ({}))
+  on("session.cwd", () => ({ value: world.cwd ?? world.root }))
+  on("session.root", () => ({ value: world.root }))
+  on("env.get", (_$, e) => ({ value: e.name === "HOME" ? HOME : undefined }))
+  on("clock.now", () => (Number.isNaN(world.now) ? { deny: "no clock" } : { value: world.now ?? 0 }))
+  on("turn.start", (_$, e) => ({ turnId: e.turnId }))
+  on("turn.complete", (_$, e) => ({ text: e.answer }))
+  on("classic.PostToolUse", () => ({}))
+  on("classic.PostToolUseFailure", () => ({}))
+  const isDir = (path: string) => ["/", "/Users", HOME, "/private", "/private/tmp", world.root, ...(world.worktrees ?? []), ...(world.dirs ?? [])].includes(path) ||
+    [...(world.versions ?? []), ...(world.linkVersions ?? [])].some((v) => path === TREE || path === `${TREE}/${v}` || path === `${TREE}/${v}/scripts`)
+  on("fs.stat", (_$, e) => {
+    if ((world.linkVersions ?? []).some((v) => e.path === script(v))) return { value: { kind: "file" as const, size: 1, mtimeMs: 0, isLink: true, realPath: "/elsewhere/safe_delete.py" } }
+    if (isDir(e.path)) return { value: { kind: "dir" as const, size: 0, mtimeMs: 0, isLink: false, realPath: e.path } }
+    if ((world.files ?? []).includes(e.path) || e.path === world.literals?.path || (world.versions ?? []).some((v) => e.path === script(v))) return { value: { kind: "file" as const, size: 1, mtimeMs: 0, isLink: false, realPath: e.path } }
+    return { deny: "no such path" }
+  })
+  on("fs.list", (_$, e) => {
+    if (e.path === TREE) return { value: [...(world.versions ?? []), ...(world.linkVersions ?? [])].map((name) => ({ name, kind: "dir" as const, size: 0, mtimeMs: 0, isLink: false })) }
+    const names = world.listings?.[e.path]
+    return names === undefined ? { deny: "no listing" } : { value: names.map((name) => ({ name, kind: "file" as const, size: 1, mtimeMs: 0, isLink: false })) }
+  })
+  // The secrets library is installed and current by default (TRDD-1H5E0GI7: with it unusable a Jev-on Bash ask is answered without Jev); world.library "off" removes it.
+  const LIB = "/data/ssc"
+  on("process.hookEnv", () => (world.library === "off" ? { deny: "no plugin data folder in the tests" } : { value: { CLAUDE_PLUGIN_DATA: "/data" } }))
+  on("http.fetch", () => (world.library === "off"
+    ? { deny: "no network in the tests" }
+    : { value: { ok: true, status: 200, statusText: "OK", url: "", headers: {}, text: JSON.stringify({ tag_name: "v1.0.0" }) } }))
+  on("fs.exists", (_$, e) => ({ value: (world.library !== "off" && e.path.startsWith(LIB)) || (world.literals !== undefined && e.path === world.literals.path) }))
+  on("fs.read", (_$, e) => {
+    if (world.library !== "off" && e.path === `${LIB}/VERSION`) return { value: "v1.0.0" }
+    return world.literals !== undefined && e.path === world.literals.path ? { value: world.literals.text } : { deny: "no file" }
+  })
+  const calls: Call[] = []
+  on("process.run", async (_$, e) => {
+    const argv = [...e.argv]
+    // The secrets library bridge (hooks/shield-runtime.ts): a working pass-through, kept out of `calls` so every assertion on the process list keeps its meaning; world.library "off" refuses it.
+    if (argv[0] === "node" || argv[0] === "bun") {
+      if (world.library === "off") return { deny: "the library does not run in the tests" }
+      const line = JSON.parse((e.init?.stdin ?? "").split("\n")[0] ?? "") as { t: string }
+      return { value: { exitCode: 0, stdout: JSON.stringify({ t: line.t, h: { rule: 0 } }) + "\n", stderr: "", isStdoutTruncated: false, isStderrTruncated: false } }
+    }
+    calls.push({ argv, stdin: e.init?.stdin ?? "", timeoutMs: e.init?.timeoutMs })
+    const answer = (stdout = "", exitCode = 0, stderr = "") => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
+    if (argv[0] === "llm-ext") {
+      await world.jevWait?.()
+      const next = world.jevRuns?.shift()
+      return next === null ? answer("", 1) : answer(next ?? world.jev ?? decide(0.05, 0.95))
+    }
+    if (argv[0] === "ls") return answer(`${world.literals?.mode ?? "-rw-------"} 1 501 20 10 Dec 6 00:00 ${argv[3] ?? ""}`)
+    if (argv[0] === "id") return answer("501\n")
+    if (argv[0] !== "git") return { deny: "unexpected command" }
+    const at = argv.indexOf("-C")
+    const dir = argv[at + 1] ?? ""
+    const sub = argv.slice(at + 2).filter((word) => word !== "--literal-pathspecs")
+    if (world.git === "error") return answer("", 1, "fatal: synthetic failure")
+    if (world.git === "plain") return answer("", 128, "fatal: not a git repository (or any of the parent directories): .git")
+    if (sub[0] === "worktree") return answer([world.root, ...(world.worktrees ?? [])].map((root) => `worktree ${root}\nHEAD 0000000\nbranch refs/heads/fixture\n`).join("\n"))
+    if (sub[0] === "ls-files") {
+      const path = sub[sub.length - 1] ?? ""
+      const abs = path.startsWith("/") ? path : `${dir}/${path}`
+      return answer((world.tracked ?? []).some((t) => t === abs || t.startsWith(abs + "/")) ? abs + "\0" : "")
+    }
+    if (sub[0] === "rev-parse") return answer((world.literals?.path ?? ".git/outgoing-private-literals") + "\n")
+    if (sub[0] === "add") return answer("", world.failGit === "add" ? 1 : 0)
+    if (sub[0] === "diff") return answer("", world.failGit === "diff" ? 2 : world.staged === false ? 0 : 1)
+    if (sub[0] === "commit") {
+      if (world.failGit === "timeout") return { deny: "the child timed out" }
+      return answer("", world.failGit === "commit" ? 1 : 0)
+    }
+    return { deny: "unexpected git" }
+  })
+  return { calls, logs, ran, saved }
+}
+const jevCalls = (calls: Call[]) => calls.filter((call) => call.argv[0] === "llm-ext")
+const gitSub = (call: Call) => call.argv.slice(call.argv.indexOf("-C") + 2).filter((word) => word !== "--literal-pathspecs")
+
+// --- pure decision table: C temp, D cache, E regenerable, F safe-delete, 3e and 4 grammars ---
+
+test("C: temp is strictly under /tmp, /private/tmp or a per-user T folder, never a temp root", () => {
+  for (const yes of ["/tmp/x", "/private/tmp/a/b", "/tmp/claude-501/x", "/var/folders/ab/cd/T/x", "/private/var/folders/ab/cd/T/x/y"]) expect([yes, policyTempPath(yes)]).toEqual([yes, true])
+  for (const no of ["/tmp", "/private/tmp/", "/tmp/claude-501", "/private/var/folders/ab/cd/T", "/var/folders/ab/cd/C/x", "/tmpx/y", "/tmp/../etc", "/Users/fixture-user/tmp/x"]) expect([no, policyTempPath(no)]).toEqual([no, false])
+})
+
+test("D: caches below the home cache folders, or an exact cache segment; never a substring", () => {
+  for (const yes of [`${HOME}/Library/Caches/tool`, `${HOME}/.cache/pip/x`, `${HOME}/.npm/_cacache`, `${HOME}/.bun/install/cache/a`, `${HOME}/.cargo/registry/src`, `${HOME}/.gradle/caches/m`, `${HOME}/Library/Developer/Xcode/DerivedData/App`, "/opt/app/node_modules/x", "/opt/app/__pycache__"]) expect([yes, policyCachePath(yes, HOME)]).toEqual([yes, true])
+  for (const no of [`${HOME}/Library/Caches`, `${HOME}/.claude/plugins/cache/x`, "/opt/app/node_modules_old/x", "/opt/app/.venv/x", `${HOME}/Documents/cache`]) expect([no, policyCachePath(no, HOME)]).toEqual([no, false])
+})
+
+test("E: regenerable segments and files inside the project; *_dev folders are not", () => {
+  for (const yes of ["/dist", "/a/build/x.js", "/node_modules", "/.venv", "/.janitor/state/x", "/.janitor/logs", "/pkg/x.pyc", "/.coverage", "/obj/a.o", "/A.class", "/target/debug"]) expect([yes, policyRegenerableRel(yes)]).toEqual([yes, true])
+  for (const no of ["", "/", "/src/build.ts", "/.janitor", "/reports_dev/x", "/scripts_dev", "/src/a.ts", "/../dist"]) expect([no, policyRegenerableRel(no)]).toEqual([no, false])
+})
+
+test("F: the newest janitor version is picked by semver, never by text sort", () => {
+  expect(["3.9.9", "3.11.1"].sort().at(-1)).toBe("3.9.9")
+  expect(newestSemver(["3.9.9", "3.11.1", "3.10.0", "latest", "4.0.0-rc1"])).toBe("3.11.1")
+  expect(compareSemver("3.11.1", "3.9.9")).toBe(1)
+  expect(newestSemver([])).toBeNull()
+})
+
+test("F: the safe-delete recogniser takes the bare, uv run and --script --quiet forms and nothing looser", () => {
+  const remedy = safeDeleteRemedy(script("3.11.1"), ["/p/src/a.ts", "/p/My File.txt"])
+  expect(remedy).toBe(`"${script("3.11.1")}" -- /p/src/a.ts \x27/p/My File.txt\x27`)
+  for (const form of [remedy, `uv run ${remedy}`, `uv run --script --quiet ${remedy}`]) {
+    expect(parseSafeDelete(form, HOME)).toEqual({ version: "3.11.1", script: script("3.11.1"), operands: ["/p/src/a.ts", "/p/My File.txt"] })
+  }
+  for (const bad of [`${remedy}; rm -rf /`, `${remedy} | cat`, `${remedy} $(x)`, `"${script("latest")}" -- /p/a`, `"${HOME}/.claude/plugins/cache/other-market/ai-maestro-janitor/3.11.1/scripts/safe_delete.py" -- /p/a`, `"${script("3.11.1")}" -r /p/a`, `"${script("3.11.1")}" -- ../a`, `uv run --quiet --quiet ${remedy}`]) {
+    expect([bad, parseSafeDelete(bad, HOME)]).toEqual([bad, null])
+  }
+  expect(parseSafeDelete(`"${HOME}/.claude/plugins/cache/other-market/x/safe_delete.py" -- /p/a`, HOME, true)?.operands).toEqual(["/p/a"])
+  expect(safeDeleteRemedy(null, ["/p/a"])).toContain("ask the person")
+  expect(plainWords("a \"b c\" \x27d\x27")).toEqual(["a", "b c", "d"])
+})
+
+test("3e and 4: git rm --cached and a non-forced git worktree remove, written alone", () => {
+  expect(gitRmCachedOnly("git rm --cached src/a.ts")).toBe(true)
+  expect(gitRmCachedOnly("git rm -r --cached -- dir")).toBe(true)
+  for (const no of ["git rm src/a.ts", "git rm --cached a; rm b", "git rm --cached -f a", "git rm --cached", "git rm --cached \x27*.ts\x27"]) expect([no, gitRmCachedOnly(no)]).toEqual([no, false])
+  expect(worktreeRemoveOperand("git worktree remove /w/b")).toBe("/w/b")
+  expect(worktreeRemoveOperand("git worktree remove --force /w/b")).toBeNull()
+  expect(worktreeRemoveOperand("git worktree remove -f /w/b")).toBeNull()
+  expect(parseWorktreeList("worktree /a\nHEAD 1\n\nworktree /b\nbare\n")).toEqual(["/a", "/b"])
+  expect(parseWorktreeList("")).toBeNull()
+})
+
+test("3: policyTargets resolves literal, home and glob operands and hides computed ones", () => {
+  expect(policyTargets(parseRemoval("rm -rf ~/x ./y /z/*.log"), "/p", HOME)).toEqual({
+    targets: [{ abs: `${HOME}/x`, glob: false, dir: "" }, { abs: "/p/y", glob: false, dir: "" }, { abs: "/z/*.log", glob: true, dir: "/z" }],
+    hidden: false,
+  })
+  expect(policyTargets(parseRemoval("rm -rf \"$X\""), "/p", HOME).hidden).toBe(true)
+})
+
+// --- the pipeline at tool.check ---
+
+test("decision table at tool.check: fixed allows, prohibitions, remedy; 0 Jev calls", async ($, on) => {
+  const root = "/repo-table"
+  const { calls } = kit(on, { root, git: "repo", worktrees: ["/wt-table"], tracked: [`${root}/dist/app.js`, `${root}/src/a.ts`], versions: ["3.9.9", "3.11.1"] })
+  await $.command.run(run("on"))
+  const decided = async (command: string) => {
+    const verdict = await $.tool.check(bash(command))
+    return [verdict.decision, verdict.reason ?? ""] as const
+  }
+  expect((await decided("rm -f /private/tmp/fixture/a.txt"))[0]).toBe("allow")
+  expect((await decided(`rm -rf ${HOME}/Library/Caches/tool`))[0]).toBe("allow")
+  expect((await decided(`rm -rf ${root}/node_modules`))[0]).toBe("allow")
+  expect((await decided("git rm --cached src/a.ts"))[0]).toBe("allow")
+  expect((await decided("git worktree remove /wt-table"))[0]).toBe("allow")
+  expect((await decided(`"${script("3.11.1")}" -- ${root}/src/a.ts`))[0]).toBe("allow")
+  const tracked = await decided(`rm -rf ${root}/dist`)
+  expect(tracked[0]).toBe("deny")
+  expect(tracked[1]).toContain(`"${script("3.11.1")}" -- ${root}/dist`)
+  const source = await decided(`rm ${root}/src/a.ts`)
+  expect(source[1]).toContain(`"${script("3.11.1")}" -- ${root}/src/a.ts`)
+  expect((await decided(`rm -rf ${root}/reports_dev/x`))[1]).toContain("safe-delete")
+  expect((await decided(`rm -rf ${HOME}/Documents/notes`))[1]).toContain("must not be removed")
+  for (const protectedPath of [`${root}/.git`, root, "/wt-table", `${root}/.env`, "/"]) {
+    const answer = await decided(`rm -rf ${protectedPath}`)
+    expect([protectedPath, answer[0]]).toEqual([protectedPath, "deny"])
+  }
+  expect((await decided(`rm -rf ${root}/.git`))[1]).toContain("protected path")
+  expect((await decided(`git worktree remove ${root}`))[1]).toContain("protected path")
+  expect((await decided(`"${script("3.11.1")}" -- ${HOME}/notes.txt`))[1]).toContain("outside them")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("protected before project: safe-delete of .git or a secret file is denied", async ($, on) => {
+  const root = "/repo-protect"
+  const { calls } = kit(on, { root, git: "repo", versions: ["3.11.1"] })
+  await $.command.run(run("on"))
+  for (const target of [`${root}/.git/config`, `${root}/.env`, `${root}/keys/id_rsa`]) {
+    const verdict = await $.tool.check(bash(`"${script("3.11.1")}" -- ${target}`))
+    expect([target, verdict.decision, verdict.reason]).toEqual([target, "deny", expect.stringContaining("protected path")])
+  }
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("a host allow gets the prohibitions only: an outside rm is denied, a temp rm and ls keep the host allow, Jev never runs", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-host", git: "repo", verdict: "allow" }, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const outside = await $.tool.check(bash(`rm -rf ${HOME}/Documents/notes`))
+  expect([outside.decision, outside.reason]).toEqual(["deny", expect.stringContaining("must not be removed")])
+  expect((await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt"))).decision).toBe("allow")
+  expect((await $.tool.check(bash("ls -la"))).decision).toBe("allow")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("a compound command holding an allowed temp rm still goes to Jev, with the rubric; deny and allow are both honoured", async ($, on) => {
+  const world: World = { root: "/repo-compound", git: "repo", jev: decide(0.95, 0.05) }
+  const { calls } = kit(on, world)
+  await $.command.run(run("on"))
+  const command = "rm -f /private/tmp/fixture/a.txt && ls -la"
+  // Unchanged: a confident Jev allow approves (the interim abstain was lifted by the USER answer 2026-12-06 "Jev judges all, its yes counts").
+  expect((await $.tool.check(bash(command))).decision).toBe("allow")
+  const [first] = jevCalls(calls)
+  expect(first?.argv).toEqual(["llm-ext", "classify", "decide", "--json"])
+  const request = JSON.parse(first?.stdin ?? "{}")
+  expect(request.priorities).toBe(POLICY_PRIORITIES)
+  expect(request.escape_hatches).toBe(false)
+  expect(request.evidence).toContain("ls -la")
+  world.jev = decide(0.1, 0.9)
+  const denied = await $.tool.check(bash(command))
+  expect([denied.decision, denied.reason]).toEqual(["deny", expect.stringContaining("not safe")])
+  // Old: "ask" (left to the person). New, directive 5 (USER 2026-12-06): an inconsistent selection, an escape or a middle answer is denied with its cause and the nudge.
+  for (const answer of [decide(0.95, 0.05, "deny"), decide(0.95, 0.05, "allow", "escaped"), decide(0.6, 0.4)]) {
+    world.jev = answer
+    const verdict = await $.tool.check(bash(command))
+    expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("could not confirm")])
+    expect(verdict.reason?.endsWith(DENY_NUDGE)).toBe(true)
+  }
+  // Was 5: each of the five judged Bash commands now takes two runs.
+  expect(jevCalls(calls).length).toBe(10)
+})
+
+test("a Bash allow needs two Jev runs that both allow; any other pair refuses with its cause, in either order", async ($, on) => {
+  const world: World = { root: "/repo-votes", git: "repo" }
+  // yes-no yes: a fallback could only allow, so a deny below comes from the votes.
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const allow = decide(0.95, 0.05)
+  const deny = decide(0.1, 0.9)
+  const unsure = decide(0.77, 0.23)
+  const cases: [string, (string | null)[], "allow" | "deny", string][] = [
+    ["both allow", [allow, allow], "allow", ""],
+    ["both deny", [deny, deny], "deny", "not safe to run unattended"],
+    ["allow and deny", [allow, deny], "deny", "not safe to run unattended"],
+    ["allow and abstain", [allow, unsure], "deny", "Jev was unsure, p(allow) 0.77"],
+    ["allow and malformed", [allow, "not json"], "deny", "could not confirm"],
+    ["allow and failure", [allow, null], "deny", "Jev was unavailable"],
+    ["deny wins over abstain", [unsure, deny], "deny", "not safe to run unattended"],
+    ["deny wins over failure", [null, deny], "deny", "not safe to run unattended"],
+  ]
+  for (const [name, votes, decision, why] of cases) {
+    for (const order of [votes, [...votes].reverse()]) {
+      world.jevRuns = [...order]
+      const before = jevCalls(calls).length
+      const verdict = await $.tool.check(bash("ls -la"))
+      expect([name, verdict.decision, verdict.reason ?? ""]).toEqual([name, decision, expect.stringContaining(why)])
+      const runs = jevCalls(calls).slice(before)
+      expect([name, runs.length, runs[0]?.stdin === runs[1]?.stdin, runs.map((call) => call.timeoutMs)]).toEqual([name, 2, true, [240_000, 240_000]])
+    }
+  }
+})
+
+test("the two Bash runs are in flight together; a tool other than Bash takes exactly one run", async ($, on) => {
+  const world: World = { root: "/repo-votes-count", git: "repo", jev: decide(0.95, 0.05) }
+  const { calls } = kit(on, world)
+  await $.command.run(run("on"))
+  let inFlight = 0
+  let most = 0
+  world.jevWait = async () => {
+    inFlight += 1
+    most = Math.max(most, inFlight)
+    // Many microtask turns: a second run started in parallel arrives before this one answers.
+    for (let turn = 0; turn < 200; turn += 1) await Promise.resolve()
+    inFlight -= 1
+  }
+  expect((await $.tool.check(bash("ls -la"))).decision).toBe("allow")
+  expect([jevCalls(calls).length, most]).toEqual([2, 2])
+  for (const ask of [{ tool: "Write", input: { file_path: "/repo-votes-count/a.md", content: "x" } }, { tool: "WebFetch", input: { url: "https://example.com", prompt: "x" } }]) {
+    const before = jevCalls(calls).length
+    expect((await $.tool.check(ask)).decision).toBe("allow")
+    expect([ask.tool, jevCalls(calls).length - before]).toEqual([ask.tool, 1])
+  }
+})
+
+test("Jev off: an unsettled removal is denied even under yes; a plain command gets the yes fallback", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-off", git: "repo" }, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  // Directive 5 (USER 2026-12-06): an unsettled removal with Jev off is denied with a reason, never the person.
+  const compound = await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt && ls -la"))
+  expect([compound.decision, compound.reason]).toEqual(["deny", expect.stringContaining("Jev judgment is off and its fixed rules cannot settle it")])
+  expect((await $.tool.check(bash("rm -rf \"$X\""))).decision).toBe("deny")
+  expect((await $.tool.check(bash("ls -la"))).decision).toBe("allow")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+// WHY (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod" and the IRON RULE "the mod answers every ask"): with the secrets library unusable, a Jev-on Bash ask gets no Jev run and the Jev-off Bash answer: an unsettled removal is denied with the safe-delete remedy, a plain command gets the configured default; never an ask. One note per change.
+test("Jev on with the secrets library missing: an unsettled removal is denied, a plain command gets the yes default, 0 Jev runs, one note per text", async ($, on) => {
+  const { calls, logs } = kit(on, { root: "/repo-nolib", git: "repo", library: "off", jev: decide(0.95, 0.05) }, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const compound = await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt && ls -la"))
+  expect([compound.decision, compound.reason]).toEqual(["deny", expect.stringContaining("the secrets library is unavailable, so Jev was not asked, and its fixed rules cannot settle it")])
+  expect(compound.reason).toContain("safe-delete")
+  const plain = await $.tool.check(bash("ls -la"))
+  expect(plain.decision).toBe("allow")
+  await $.tool.check(bash("ls -la /tmp"))
+  expect(jevCalls(calls)).toEqual([])
+  expect(logs).toEqual([
+    "Jev check inactive for this ask: the secrets library is unavailable (it could not be used); denying this removal, which its fixed rules cannot settle.",
+    "Jev check inactive for this ask: the secrets library is unavailable (it could not be used); answering the configured fallback (yes).",
+  ])
+})
+
+test("a non-Bash ask under Jev on is judged by Jev on metadata only: allow approves, deny denies, unsure takes the yes/no default", async ($, on) => {
+  const world: World = { root: "/repo-write", git: "repo", jev: decide(0.99, 0.01) }
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const write = { tool: "Write", input: { file_path: "/repo-write/CONTENT-PATH-SENTINEL.md", content: "CONTENT-SENTINEL old_string new_string" } }
+  // Old: "ask" (left to the person). New, USER answer 2026-12-06 "Jev judges all, its yes counts (Recommended)": a confident Jev allow approves a non-Bash ask.
+  expect((await $.tool.check(write)).decision).toBe("allow")
+  // Orchestrator correction 2026-12-06: metadata only, no content, no raw path.
+  const stdin = jevCalls(calls)[0]?.stdin ?? ""
+  for (const sentinel of ["CONTENT-SENTINEL", "CONTENT-PATH-SENTINEL", "/repo-write", "/Users/", "/Volumes/"]) expect([sentinel, stdin.includes(sentinel)]).toEqual([sentinel, false])
+  expect(stdin).toContain("target path class: <project>")
+  world.jev = decide(0.1, 0.9)
+  const denied = await $.tool.check(write)
+  expect([denied.decision, denied.reason]).toEqual(["deny", expect.stringContaining(DENY_NUDGE)])
+  // Unsure (a middle answer): orchestrator deviation from directive 5, the yes/no default answers (here no).
+  world.jev = decide(0.6, 0.4)
+  const unsure = await $.tool.check(write)
+  expect([unsure.decision, unsure.reason]).toEqual(["deny", expect.stringContaining("the configured fallback denies")])
+  expect(jevCalls(calls).length).toBe(3)
+})
+
+test("a root that is not a git repository keeps the temp, cache and regenerable allows", async ($, on) => {
+  const root = "/plain-root"
+  const { calls } = kit(on, { root, git: "plain", versions: ["3.11.1"] })
+  await $.command.run(run("on"))
+  expect((await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt"))).decision).toBe("allow")
+  expect((await $.tool.check(bash(`rm -rf ${HOME}/.cache/tool`))).decision).toBe("allow")
+  expect((await $.tool.check(bash(`rm -rf ${root}/node_modules`))).decision).toBe("allow")
+  expect((await $.tool.check(bash(`rm ${root}/src/a.ts`))).reason).toContain("safe-delete")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("a git error allows no removal: it is denied with a reason, Jev on included; an outside rm is still denied", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-error", git: "error", jev: decide(0.99, 0.01) })
+  await $.command.run(run("on"))
+  // Directive 5 (USER 2026-12-06): unknown boundaries deny with a reason, never the person.
+  const unknown = await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt"))
+  expect([unknown.decision, unknown.reason]).toEqual(["deny", expect.stringContaining("could not read the project boundaries")])
+  expect((await $.tool.check(bash(`rm -rf ${HOME}/Documents/notes`))).decision).toBe("deny")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("safe-delete round trip: the remedy names the newest real script, each form of it is allowed; a lookalike and a link are denied", async ($, on) => {
+  const root = "/repo-trip"
+  const { calls } = kit(on, { root, git: "repo", tracked: [`${root}/src/a.ts`], versions: ["3.9.9", "3.11.1"], linkVersions: ["4.0.0"] })
+  await $.command.run(run("on"))
+  const denied = await $.tool.check(bash(`rm ${root}/src/a.ts`))
+  // USER directive 6 (2026-12-06): the nudge follows the remedy on its own line, so the remedy is the first line after "Run instead: ".
+  const remedy = ((denied.reason ?? "").split("Run instead: ")[1] ?? "").split("\n")[0] ?? ""
+  expect(remedy).toBe(`"${script("3.11.1")}" -- ${root}/src/a.ts`)
+  for (const form of [remedy, `uv run ${remedy}`, `uv run --script --quiet ${remedy}`]) {
+    expect([form, (await $.tool.check(bash(form))).decision]).toEqual([form, "allow"])
+  }
+  const lookalike = `"${HOME}/.claude/plugins/cache/other-market/ai-maestro-janitor/3.11.1/scripts/safe_delete.py" -- ${root}/src/a.ts`
+  expect((await $.tool.check(bash(lookalike))).reason).toContain("safe-delete")
+  const linked = await $.tool.check(bash(`"${script("4.0.0")}" -- ${root}/src/a.ts`))
+  expect([linked.decision, linked.reason]).toEqual(["deny", expect.stringContaining(script("3.11.1"))])
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("redaction: no project, worktree, home, other-user, volume, temp or private literal reaches the Jev stdin", async ($, on) => {
+  const root = "/Volumes/fixture-vol/fixture-proj-sentinel"
+  const temp = "/private/var/folders/aa/bb/T/fixture-dir"
+  const { calls, logs } = kit(on, {
+    root, git: "repo", worktrees: [`${HOME}/wt-fixture-sentinel`], dirs: ["/private/var/folders/aa/bb/T", temp],
+    listings: { [temp]: ["PRIVATE-SENTINEL-LITERAL.txt", "other.txt"] },
+    literals: { path: `${root}/.git/outgoing-private-literals`, text: "PRIVATE-SENTINEL-LITERAL\n\n", mode: "-rw-------" },
+    jev: decide(0.95, 0.05),
+  })
+  await $.command.run(run("on"))
+  const command = `rm -rf ${temp} && cat /Users/other-sentinel/notes.txt && ls ${root}/src ${HOME}/home-sentinel ${HOME}/wt-fixture-sentinel/x && echo PRIVATE-SENTINEL-LITERAL`
+  const verdict = await $.tool.check(bash(command))
+  // Unchanged: a confident Jev allow approves (the interim abstain was lifted by the USER answer 2026-12-06 "Jev judges all, its yes counts").
+  expect([verdict.decision, logs]).toEqual(["allow", []])
+  const [call] = jevCalls(calls)
+  expect(call).toBeDefined()
+  const stdin = call?.stdin ?? ""
+  for (const sentinel of ["fixture-vol", "fixture-proj-sentinel", "wt-fixture-sentinel", "fixture-user", "other-sentinel", "PRIVATE-SENTINEL-LITERAL", "/private/var/folders"]) {
+    expect([sentinel, stdin.includes(sentinel)]).toEqual([sentinel, false])
+  }
+  expect(stdin).toContain("<project>")
+  // The blast radius listed the temp folder, whose file name holds the private literal.
+  expect(stdin).toContain("<private>.txt")
+})
+
+test("redaction: a private-literals file that is not owner-only sends nothing to Jev", async ($, on) => {
+  const root = "/repo-literals"
+  const { calls } = kit(on, { root, git: "repo", literals: { path: `${root}/.git/outgoing-private-literals`, text: "SECRET-NAME\n", mode: "-rw-r--r--" }, jev: decide(0.95, 0.05) })
+  await $.command.run(run("on"))
+  // Directive 5 (USER 2026-12-06): an unverifiable private-literals file denies with a reason naming it, never the person.
+  const verdict = await $.tool.check(bash("ls -la"))
+  expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("private-literals file")])
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("redactForJev: longest literal first, case aliases, then the generic patterns and the secret shield", async () => {
+  const context = { roots: ["/Users/fixture-user/code/proj"], worktrees: [], home: "/Users/fixture-user", literals: ["fixture-client"] }
+  const out = await redactForJev("cd /users/fixture-user/code/proj/src; ls /Users/fixture-user/x /Users/someone/y /Volumes/disk/z /tmp/q fixture-client /Users/fixture-user/code/project2", context)
+  expect(out.text).toBe("cd <project>/src; ls ~/x <home>/y <volume>/z <tmp>/q <private> ~/code/project2")
+  expect(out.secret).toBe(false)
+  // WHY the key is built from two parts: a full key-shaped literal in the source trips the pre-commit secret scanner.
+  const key = "AKIA" + "IOSFODNN7EXAMPLE"
+  // WHY a stand-in shield (TRDD-1H5E0GI7): the library release runs as a child process and reaches redactForJev as a function; this one hides the key and reports one hit. Without a shield (library missing) the net alone runs and a 20-character key is below its floor, so Jev gets the evidence as it stands.
+  const shield = async (input: unknown) => ({ ok: true as const, value: String(input).replace(key, "[REDACTED-KEY]"), hits: String(input).includes(key) ? 1 : 0 })
+  const shielded = await redactForJev(`echo ${key}`, context, shield)
+  expect([shielded.secret, shielded.text]).toEqual([true, "echo [REDACTED-KEY]"])
+  expect((await redactForJev(`echo ${key}`, context)).secret).toBe(false)
+  expect((await redactForJev(`echo ${key}`, context, async () => ({ ok: false as const, reason: "no library" }))).text).toBe(`echo ${key}`)
+  expect(JSON.parse(policyJevRequest("ls", "")).evidence).toContain("(the parser found no removal)")
+})
+
+// --- spec H: the checkpoint commit before a project removal ---
+
+test("checkpoint: the tracked targets are staged, then the staged changes committed, before the removal runs", async ($, on) => {
+  const root = "/repo-ckpt"
+  const { calls, ran } = kit(on, { root, git: "repo", tracked: [`${root}/src/a.ts`], versions: ["3.11.1"], staged: true })
+  await $.command.run(run("on"))
+  const command = `"${script("3.11.1")}" -- ${root}/src/a.ts ${root}/node_modules`
+  const result = await $.tool.call({ tool: "Bash", command })
+  expect(result.deny).toBeUndefined()
+  expect(ran).toEqual([command])
+  const writes = calls.filter((call) => call.argv[0] === "git" && ["add", "diff", "commit"].includes(gitSub(call)[0] ?? ""))
+  expect(writes.map(gitSub)).toEqual([
+    ["add", "-u", "--", "src/a.ts"],
+    ["diff", "--cached", "--quiet"],
+    ["commit", "-m", "jev-auto-allow: checkpoint before removal of 2 path(s): src/a.ts, node_modules"],
+  ])
+  expect(writes.every((call) => call.argv.includes("-C") && call.argv[call.argv.indexOf("-C") + 1] === root && call.timeoutMs === 240_000)).toBe(true)
+  // No identity is passed: the repository configuration decides the author.
+  expect(writes.some((call) => call.argv.some((word) => word.startsWith("user.")))).toBe(false)
+})
+
+test("checkpoint: nothing staged commits nothing; a temp removal touches no git write", async ($, on) => {
+  const world: World = { root: "/repo-quiet", git: "repo", staged: false }
+  const { calls, ran } = kit(on, world)
+  await $.command.run(run("on"))
+  await $.tool.call({ tool: "Bash", command: "rm -rf /repo-quiet/node_modules" })
+  await $.tool.call({ tool: "Bash", command: "rm -f /private/tmp/fixture/a.txt" })
+  expect(ran.length).toBe(2)
+  const subs = calls.filter((call) => call.argv[0] === "git").map((call) => gitSub(call)[0])
+  expect(subs).not.toContain("commit")
+  expect(subs).not.toContain("add")
+  expect(subs.filter((sub) => sub === "diff").length).toBe(1)
+})
+
+test("checkpoint: a failed commit, a timeout or a failed diff blocks the call; the removal never runs", async ($, on) => {
+  const world: World = { root: "/repo-fail", git: "repo", tracked: ["/repo-fail/src/a.ts"], staged: true, versions: ["3.11.1"] }
+  const { ran } = kit(on, world)
+  await $.command.run(run("on"))
+  for (const failGit of ["commit", "timeout", "diff", "add"] as const) {
+    world.failGit = failGit
+    const result = await $.tool.call({ tool: "Bash", command: `"${script("3.11.1")}" -- /repo-fail/src/a.ts` })
+    // tool.run answers a refusal as the call's error (isError, the reason in text), not as a deny field.
+    const failed = result as { isError?: boolean; text?: string }
+    expect([failGit, failed.isError, failed.text ?? ""]).toEqual([failGit, true, expect.stringContaining("could not commit a checkpoint")])
+  }
+  expect(ran).toEqual([])
+})
+
+test("checkpoint: an unread removal with the cwd inside the project commits the staged changes first", async ($, on) => {
+  // A host allow lets the command through the permission check, so the beneath tool is reached once the checkpoint is made.
+  const { calls, ran } = kit(on, { root: "/repo-unread", git: "repo", cwd: "/repo-unread/sub", dirs: ["/repo-unread/sub"], staged: true, verdict: "allow" })
+  await $.command.run(run("on"))
+  const unread = await $.tool.call({ tool: "Bash", command: "rm -rf \"$X\"" })
+  expect(unread.deny).toBeUndefined()
+  expect(ran.length).toBe(1)
+  const commit = calls.find((call) => call.argv[0] === "git" && gitSub(call)[0] === "commit")
+  expect(commit && gitSub(commit)).toEqual(["commit", "-m", "jev-auto-allow: checkpoint before removal of 0 path(s): (targets not readable from the command)"])
+  expect(calls.some((call) => call.argv[0] === "git" && gitSub(call)[0] === "add")).toBe(false)
+})
+
+// --- spec I: the classic permission dialog ---
+
+test("the classic dialog with Jev on and no remembered answer runs the same pipeline: fixed rules first, then Jev", async ($, on) => {
+  const world: World = { root: "/repo-classic", git: "repo", jev: decide(0.99, 0.01) }
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const ask = (tool_name: string, tool_input: Record<string, unknown>) => $.classic.PermissionRequest({ tool_name, tool_input })
+  expect((await ask("Bash", { command: "rm -f /private/tmp/fixture/a.txt" })).decision?.behavior).toBe("allow")
+  expect((await ask("Bash", { command: `rm -rf ${HOME}/Documents/notes` })).decision?.behavior).toBe("deny")
+  expect(jevCalls(calls)).toEqual([])
+  // Old: a Bash command was denied without asking Jev. New (orchestrator 2026-12-06): Jev judges it, as at tool.check.
+  expect((await ask("Bash", { command: "ls -la" })).decision?.behavior).toBe("allow")
+  expect((await ask("Write", { file_path: "/repo-classic/a.md", content: "x" })).decision?.behavior).toBe("allow")
+  world.jev = decide(0.05, 0.95)
+  const refused = (await ask("Bash", { command: "ls -la" })).decision
+  expect([refused?.behavior, refused?.behavior === "deny" ? refused.message?.endsWith(DENY_NUDGE) : false]).toEqual(["deny", true])
+  // Was 3: the two Bash commands now take two runs each, the Write one.
+  expect(jevCalls(calls).length).toBe(5)
+})
+
+test("the dialog reuses the answer tool.check gave this call, once, and never for another input", async ($, on) => {
+  const world: World = { root: "/repo-reuse", git: "repo", jev: decide(0.99, 0.01) }
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const ask = async (command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
+  const seen: unknown[] = []
+  world.during = async () => {
+    // From here on Jev refuses, so an allow can only be the remembered one.
+    world.jev = decide(0.05, 0.95)
+    seen.push(await ask("ls -la /"), await ask("ls -la"), await ask("ls -la"))
+  }
+  await $.tool.call({ tool: "Bash", command: "ls -la" })
+  expect(seen).toEqual(["deny", "allow", "deny"])
+  // Was 3: each of the three judged Bash commands now takes two runs.
+  expect(jevCalls(calls).length).toBe(6)
+  // The call has ended: nothing is left to reuse.
+  world.jev = decide(0.99, 0.01)
+  world.during = undefined
+  await $.tool.call({ tool: "Bash", command: "ls" })
+  // The kit raises no PostToolUse, so the end of the turn ends the call (it was the removed tool.call hook).
+  await $.turn.complete({ answer: "done", durationMs: 1, isAborted: false, turnId: "t", reason: "answer" })
+  world.jev = decide(0.05, 0.95)
+  expect(await ask("ls")).toBe("deny")
+})
+
+
+test("in plan mode the dialog refuses every call not shown to be a read, whatever tool.check said; nothing waits", async ($, on) => {
+  const world: World = { root: "/repo-plan", git: "repo" }
+  kit(on, world, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const ask = async (tool_name: string, tool_input: Record<string, unknown>, permission_mode = "plan") => (await $.classic.PermissionRequest({ tool_name, tool_input, permission_mode })).decision
+  const seen: unknown[] = []
+  world.during = async () => { seen.push(await ask("Bash", { command: "touch x" })) }
+  await $.tool.call({ tool: "Bash", command: "touch x" })
+  seen.push(await ask("Write", { file_path: "/repo-plan/a.md", content: "x" }))
+  for (const decision of seen as { behavior: string; message?: string }[]) {
+    expect([decision.behavior, decision.message]).toEqual(["deny", expect.stringContaining("ExitPlanMode")])
+    expect(decision.message?.endsWith(DENY_NUDGE)).toBe(true)
+  }
+  expect((await ask("Write", { file_path: "/repo-plan/a.md", content: "x" }, "default"))?.behavior).toBe("allow")
+  expect((await ask("ExitPlanMode", {}))?.behavior).toBe("allow")
+})
+
+test("the classic dialog with Jev off answers non-removal asks with the yes default and denies an unsettled removal", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-classic-off", git: "repo" }, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const ask = (tool_name: string, tool_input: Record<string, unknown>) => $.classic.PermissionRequest({ tool_name, tool_input })
+  expect((await ask("Write", { file_path: "/repo-classic-off/a.md", content: "x" })).decision?.behavior).toBe("allow")
+  expect((await ask("Bash", { command: "ls -la" })).decision?.behavior).toBe("allow")
+  // New test, directive 5 (USER 2026-12-06): an unsettled removal is denied with Jev off too, never the yes default and never the person.
+  expect((await ask("Bash", { command: "rm -f /private/tmp/fixture/a.txt && ls" })).decision?.behavior).toBe("deny")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+// Orchestrator corrections 2026-12-06 and USER directive 7 point 3: a move removes its source only when the destination is a temp folder, a cache, outside the project, or a regenerable project folder.
+test("a move out of the project or into a regenerable folder is a removal of its source; a move into a normal project folder is not", async ($, on) => {
+  const root = "/repo-move"
+  const { calls } = kit(on, { root, git: "repo", versions: ["3.11.1"], dirs: [`${root}/lib`, `${root}/data`, `${root}/build`] }, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  for (const command of ["mv ./src /tmp/x", "mv ./src ./build/x", `mv ${root}/src ${HOME}/elsewhere`]) {
+    const verdict = await $.tool.check(bash(command))
+    expect([command, verdict.decision, verdict.reason ?? ""]).toEqual([command, "deny", expect.stringContaining("safe-delete")])
+  }
+  for (const command of ["mv ./a.ts ./lib/a.ts", `mv ${HOME}/Downloads/data.csv ./data/`]) {
+    expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, "allow"])
+  }
+  // A source outside the project moved to another outside place is a removal of it: denied like rm.
+  expect((await $.tool.check(bash(`mv ${HOME}/Documents/notes ${HOME}/old-notes`))).reason).toContain("must not be removed")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+// Orchestrator correction 2026-12-06: interpreter one-liners that call a delete API are an unread removal part.
+test("python3 -c shutil.rmtree and node -e fs.rmSync are removals: with Jev off they are denied, never the yes fallback", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-interp", git: "repo" }, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  for (const command of [`python3 -c "import shutil; shutil.rmtree('build')"`, `node -e "require('fs').rmSync('build', { recursive: true })"`, `python3 -c "import shutil; shutil.move('src', '/tmp/x')"`]) {
+    const verdict = await $.tool.check(bash(command))
+    expect([command, verdict.decision, verdict.reason ?? ""]).toEqual([command, "deny", expect.stringContaining("Jev judgment is off")])
+  }
+  expect(jevCalls(calls)).toEqual([])
+})
+
+// USER directive 6 (2026-12-06) and the floor correction: every permission deny ends with DENY_NUDGE; a hard floor deny ends with DENY_NUDGE then FLOOR_NO_BYPASS. Menu and plan refusals carry no nudge.
+test("every deny reason ends with the nudge; floor denies add the no-bypass line; menu and plan refusals do not", async ($, on) => {
+  const root = "/repo-nudge"
+  const world: World = { root, git: "repo", tracked: [`${root}/src/a.ts`], staged: true, versions: ["3.11.1"] }
+  kit(on, world, { jev: "off", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const floorEnd = `${DENY_NUDGE}\n${FLOOR_NO_BYPASS}`
+  for (const command of ["git push --force origin main", `rm -rf ${HOME}/Documents/notes`, "rm -rf .git"]) {
+    const reason = (await $.tool.check(bash(command))).reason ?? ""
+    expect([command, reason.endsWith(floorEnd)]).toEqual([command, true])
+  }
+  for (const input of [bash(`rm ${root}/src/a.ts`), bash("rm -f /private/tmp/fixture/a.txt && ls"), bash("ls -la"), { tool: "Write", input: { file_path: `${root}/a.md`, content: "x" } }]) {
+    const verdict = await $.tool.check(input)
+    expect([verdict.decision, (verdict.reason ?? "").endsWith(DENY_NUDGE)]).toEqual(["deny", true])
+  }
+  const classic = (await $.classic.PermissionRequest({ tool_name: "Write", tool_input: { file_path: `${root}/a.md`, content: "x" } })).decision
+  expect(classic?.behavior === "deny" ? classic.message?.endsWith(DENY_NUDGE) : false).toBe(true)
+  world.failGit = "commit"
+  const blocked = (await $.tool.call({ tool: "Bash", command: `"${script("3.11.1")}" -- ${root}/src/a.ts` })) as { isError?: boolean; text?: string }
+  expect([blocked.isError, (blocked.text ?? "").includes(DENY_NUDGE)]).toEqual([true, true])
+})
+
+test("a host-allowed Write outside the project is not denied by the mod", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-host-write", git: "repo", verdict: "allow" }, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  // Bash-only host allow: the file-tool floors would deny a write outside the project; the host already allowed it.
+  expect((await $.tool.check({ tool: "Write", input: { file_path: `${HOME}/notes/a.md`, content: "x" } })).decision).toBe("allow")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("a session running in a linked worktree cannot remove its own root through the worktree-remove allow", async ($, on) => {
+  const { calls } = kit(on, { root: "/wt-self", git: "repo", worktrees: ["/wt-self", "/wt-other"] })
+  await $.command.run(run("on"))
+  const own = await $.tool.check(bash("git worktree remove /wt-self"))
+  expect([own.decision, own.reason]).toEqual(["deny", expect.stringContaining("protected path")])
+  expect((await $.tool.check(bash("git worktree remove /wt-other"))).decision).toBe("allow")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("find -delete reads its start path as a folder pattern, and a container removal is not read as host paths", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-other-forms", git: "repo" }, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const found = await $.tool.check(bash("find . -name \x27*.pyc\x27 -delete"))
+  const container = await $.tool.check(bash("docker exec fixture-box rm -rf /data"))
+  // A find from the project root removes project content: safe-delete with literal paths, not the protected-root reason.
+  expect([found.decision, found.reason ?? ""]).toEqual(["deny", expect.stringContaining("literal paths")])
+  expect((await $.tool.check(bash(`find ${HOME} -name x -delete`))).reason).toContain("must not be removed")
+  expect((await $.tool.check(bash("find / -name x -delete"))).reason).toContain("protected path")
+  // Directive 5 (USER 2026-12-06): with Jev off an unsettled removal is denied, never left to the person; the reason is the unsettled-removal one, not a protected host path.
+  expect([container.decision, container.reason ?? ""]).toEqual(["deny", expect.stringContaining("Jev judgment is off and its fixed rules cannot settle it")])
+  expect(jevCalls(calls)).toEqual([])
+})
+// WHY "a Bash command": checkHostAllow runs the floors on a host-allowed Bash call only (a host-allowed Write is not floored; see the host-allowed Write test above).
+test("the floors hold on a host allow of a Bash command: a host-allowed git push --force is denied, 0 Jev calls", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-push", git: "repo", verdict: "allow" }, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  expect((await $.tool.check(bash("git push --force origin main"))).decision).toBe("deny")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("checkpoint: a command the mod is about to deny leaves no checkpoint commit behind", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-nocommit", git: "repo", tracked: ["/repo-nocommit/src/a.ts"], staged: true })
+  await $.command.run(run("on"))
+  const result = await $.tool.call({ tool: "Bash", command: "rm /repo-nocommit/src/a.ts" })
+  expect(result.deny ?? JSON.stringify(result)).toContain("safe-delete")
+  expect(calls.some((call) => call.argv[0] === "git" && ["add", "commit"].includes(gitSub(call)[0] ?? ""))).toBe(false)
+})
+
+test("checkpoint: a removal the host refuses leaves no checkpoint commit behind (tool.run never fires for a refusal)", async ($, on) => {
+  // The same safe-delete removal that gets a checkpoint when allowed; here the host verdict is deny, so the call never reaches tool.run.
+  const root = "/repo-hostdeny"
+  const { calls, ran } = kit(on, { root, git: "repo", tracked: [`${root}/src/a.ts`], versions: ["3.11.1"], staged: true, verdict: "deny" })
+  await $.command.run(run("on"))
+  const result = await $.tool.call({ tool: "Bash", command: `"${script("3.11.1")}" -- ${root}/src/a.ts` })
+  // A host deny reaches the caller as the call's error, with the host reason in text.
+  expect([(result as { isError?: boolean }).isError, (result as { text?: string }).text]).toEqual([true, "no rule"])
+  expect(ran).toEqual([])
+  expect(calls.some((call) => call.argv[0] === "git" && ["add", "commit"].includes(gitSub(call)[0] ?? ""))).toBe(false)
+})
+
+test("checkpoint: a switch another session saved off makes no commit, even when the removal runs", async ($, on) => {
+  const root = "/repo-off-elsewhere"
+  const { calls, ran, saved } = kit(on, { root, git: "repo", tracked: [`${root}/src/a.ts`], versions: ["3.11.1"], staged: true, verdict: "allow" })
+  await $.command.run(run("on"))
+  saved.set("enabled", false)
+  const command = `"${script("3.11.1")}" -- ${root}/src/a.ts`
+  await $.tool.call({ tool: "Bash", command })
+  expect(ran).toEqual([command])
+  expect(calls.some((call) => call.argv[0] === "git" && gitSub(call)[0] === "commit")).toBe(false)
+})
+
+test("the dialog applies the ceiling tool.check saw, lets a remembered deny win, and in plan mode lets a read through", async ($, on) => {
+  const root = "/repo-checked"
+  const world: World = { root, git: "repo", jev: decide(0.99, 0.01), verdict: "allow" }
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const write = { tool: "Write", input: { file_path: `${root}/a.md`, content: "x" } }
+  const read = { tool: "Read", input: { file_path: `${root}/a.md` } }
+  const ask = async (call: { tool: string; input: Record<string, unknown> }, permission_mode = "default") => (await $.classic.PermissionRequest({ tool_name: call.tool, tool_input: call.input, permission_mode })).decision?.behavior
+  // A host allow is no answer of the mod, but its ceiling holds.
+  await $.tool.check({ ...write, ceiling: "ask", tool_use_id: "1" })
+  expect([await ask(write), jevCalls(calls).length]).toEqual(["deny", 0])
+  // Two identical calls in flight, one refused by the host: the deny wins over the Jev allow.
+  world.verdict = "ask"
+  await $.tool.check({ ...write, tool_use_id: "2" })
+  world.verdict = "deny"
+  await $.tool.check({ ...write, tool_use_id: "3" })
+  expect([await ask(write), await ask(write)]).toEqual(["deny", "allow"])
+  world.verdict = "ask"
+  await $.tool.check({ ...read, isReadOnly: true, tool_use_id: "4" })
+  await $.tool.check({ ...write, tool_use_id: "5" })
+  expect([await ask(read, "plan"), await ask(write, "plan")]).toEqual(["allow", "deny"])
+})
+
+test("a remembered tool.check answer ends with its turn (per loop), its completed call, or after 10 minutes", async ($, on) => {
+  const root = "/repo-expire"
+  const world: World = { root, git: "repo" }
+  kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  let count = 0
+  // Whether the dialog of a call reuses the allow tool.check gave it, after an event: Jev refuses by then, so an allow can only be the old one.
+  const reused = async (between: (id: string) => Promise<unknown> | void, agentId?: string) => {
+    const id = `expire-${(count += 1)}`
+    const input = { command: `ls -la ${id}` }
+    world.jev = decide(0.99, 0.01)
+    expect((await $.tool.check({ tool: "Bash", input, tool_use_id: id, agentId })).decision).toBe("allow")
+    world.jev = decide(0.05, 0.95)
+    await between(id)
+    return (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: input })).decision?.behavior === "allow"
+  }
+  const start = (agentId?: string) => $.turn.start({ text: "go", turnId: "t", agentId })
+  const complete = (agentId?: string) => $.turn.complete({ answer: "done", durationMs: 1, isAborted: false, turnId: "t", reason: "answer", agentId })
+  expect(await reused(() => {})).toBe(true)
+  expect([await reused(() => start()), await reused(() => complete())]).toEqual([false, false])
+  // The turn of another loop leaves it alone, both ways; its own ends it.
+  expect([await reused(() => start("a")), await reused(() => complete("a"))]).toEqual([true, true])
+  expect([await reused(() => start(), "a"), await reused(() => complete(), "a"), await reused(() => complete("b"), "a")]).toEqual([true, true, true])
+  expect([await reused(() => start("a"), "a"), await reused(() => complete("a"), "a")]).toEqual([false, false])
+  const done = (tool_use_id: string) => $.classic.PostToolUse({ tool_name: "Bash", tool_input: {}, tool_response: {}, tool_use_id })
+  const failed = (tool_use_id: string) => $.classic.PostToolUseFailure({ tool_name: "Bash", tool_input: {}, error: "x", tool_use_id })
+  expect([await reused(done), await reused(() => done("another")), await reused(failed), await reused(() => failed("another"))]).toEqual([false, true, false, true])
+  for (const [ms, expected] of [[19 * 60_000, true], [21 * 60_000, false], [-60_000, false], [Number.NaN, false]] as const) {
+    expect([ms, await reused(() => { world.now = (world.now ?? 0) + ms })]).toEqual([ms, expected])
+    world.now = 0
+  }
+  // A deny and a ceiling do not age out: by now Jev allows, so a deny can only be the remembered one.
+  for (const ceiling of [undefined, "ask"] as const) {
+    const input = { command: `ls -la old-${ceiling ?? "deny"}` }
+    world.now = 0
+    world.verdict = ceiling === undefined ? "deny" : "allow"
+    await $.tool.check({ tool: "Bash", input, tool_use_id: `old-${ceiling ?? "deny"}`, ceiling })
+    world.now = 21 * 60_000
+    world.jev = decide(0.99, 0.01)
+    expect([ceiling, (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: input })).decision?.behavior]).toEqual([ceiling, "deny"])
+  }
+})
+
+// WHY: the engine turns off web fetch and search backgrounding and live output for every tool such a hook may match.
+test("no tool.call or tool.run hook is registered without naming its tool", () => {
+  const seen: unknown[][] = []
+  const fake = (...args: unknown[]) => {
+    seen.push(args)
+    return { catch: () => undefined }
+  }
+  register(fake as unknown as On, undefined as never)
+  const hooks = seen.filter(([event]) => typeof event !== "string" || ["tool.call", "tool.run"].includes(event) || event.includes("*") || event.startsWith("!"))
+  expect(hooks.map(([event, matcher]) => [event, (matcher as { tool?: unknown }).tool])).toEqual([["tool.run", "mcp__jev-auto-allow__self_test_mode"], ["tool.run", "Bash"], ["tool.call", "AskUserQuestion"], ["tool.call", "ExitPlanMode"], ["tool.call", ["Edit", "Write", "NotebookEdit"]]])
+})

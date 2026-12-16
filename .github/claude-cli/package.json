@@ -1,0 +1,7 @@
+{
+  "private": true,
+  "description": "The Claude Code CLI that CI installs to run the mod tests",
+  "dependencies": {
+    "@anthropic-ai/claude-code": "2.1.337"
+  }
+}
