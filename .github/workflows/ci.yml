@@ -145,6 +145,17 @@ jobs:
       - name: Install dependencies
         run: uv sync --extra dev
 
+      # CPV --strict lints TypeScript with oxlint and fails with a MAJOR finding when it is not on PATH; the generated
+      # job never installs it (claude-plugins-validation#366). Same version as the local publish.py gate.
+      - name: Set up Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install oxlint
+        run: npm install -g --ignore-scripts oxlint@1.51.0
+
       # Cross-run CPV scan-cache (optional, big win for fix loops).
       # The cache key includes the hash of .cpv-self-hashes.json so any
       # change to the validator's own source busts the cache automatically;

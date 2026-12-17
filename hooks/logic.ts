@@ -95,6 +95,22 @@ export const DEFAULT_SETTINGS: Settings = {
 export const INJECTION_MESSAGE =
   "further improve the plan. add detailed actionable step by step instructions. verify all assumptions."
 
+// TRDD-URD7ZJUY: the menu tool of the claude-menu-system mod, by the full name a hook sees
+// (mcp__ + that plugin manifest name + __ + menu; its docs/cancel-contract.md, constant
+// MENU_TOOL_NAME in its hooks/logic.ts). A rename of that plugin is a breaking change here.
+export const MENU_TOOL_NAME = "mcp__claude-menu-system__menu"
+// WHY a RegExp: the tool.call matcher takes only built-in tool names as strings. Anchored at
+// both ends so a tool whose name only contains this one is never matched.
+export const MENU_TOOL_MATCHER = new RegExp("^" + MENU_TOOL_NAME.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "$")
+// WHY this text (owner, 2026-12-17, verbatim: "make the jev-auto-allow mod to directly cancel the
+// menu and write to the agent context that it must not use the menu to ask the user but decide
+// by itself instead"): the agent reads it as the error result of the call. Signed with the mod
+// name, because in the live probe an unsigned deny was retried and once read as an injection.
+export const MENU_CANCEL_MESSAGE =
+  "jev-auto-allow: the user is not asked while this mod is on. Do not use the menu. Decide yourself from verified facts, say which option you chose and why, and continue."
+// What the .catch of the menu hook answers (hooks/register.tsx): true cancels the call. A hook that already passed the call on keeps that verdict; otherwise a failed hook cancels only when the mod was last known on, so a failure never opens the menu then, and off or never read (null) the call goes on.
+export const menuCatchCancels = (nextCalled: boolean, lastKnown: boolean | null): boolean => !nextCalled && lastKnown === true
+
 export const USAGE =
   'Usage: /jev-auto-allow [on | off | status | show], or /jev-auto-allow ' +
   Object.values(SETTING_SPECS)
@@ -832,6 +848,13 @@ const GIT_HEAD = String.raw`\bgit(?:\s+(?:-[Cc](?:\s+${GIT_VALUE}|${GIT_VALUE})|
 const prefixPattern = (word: string): string => word.slice(0, 3) + [...word.slice(3)].reduceRight((rest, ch) => `(?:${ch}${rest})?`, "")
 const NO_PRESERVE_ROOT = prefixPattern("--no-preserve-root")
 const NO_PRESERVE_ROOT_WORD = new RegExp(`^${NO_PRESERVE_ROOT}$`)
+// WHY (TRDD-3Q6FZ6FI): the refs under refs/jev-auto-allow hold the checkpoint snapshots, copies of tracked files that can hold secrets. A push word whose source side (before a colon, after an optional +) names them, or is a pattern whose fixed part before the star could match them (refs/*, *, refs/j*), would publish them. Any letter case: the macOS disk ignores case for loose refs. A destination after the colon publishes none of them. WHY the scan stops at the next git word: a push head then never scans past the next git command, which keeps a long run of pushes linear in a synchronous hook. NOT COVERED: a snapshot pushed by its object id, or a push refspec saved in git config by an earlier call.
+const anyCase = (ch: string): string => (/[a-z]/.test(ch) ? `[${ch}${ch.toUpperCase()}]` : ch)
+const SNAPSHOT_NAME = [..."jev-auto-allow"].map(anyCase).join("")
+const SNAPSHOT_PATTERN = [..."refs/jev-auto-allow/"].reduceRight((rest, ch) => `(?:${anyCase(ch)}${rest})?`, "") + String.raw`\*`
+// WHY (TRDD-C26MQYB6): a push whose repository is written as a network address sends the code to whatever server the call names: a URL with a scheme other than file, the scp form host:path, or transport::address. A named remote or a local path stays allowed (TRDD-AO6RUHZW). The repository is the first word after push that is not an option, or the value of --repo; -o and --push-option take the next word as their value. WHY the option branches are disjoint: each word has one parse, and the scan from a push head ends at its first word that is not an option, so the match stays linear. NOT COVERED: an address held in a variable, a remote added or re-pointed by an earlier call (with Jev on, a remote URL change is judged), and pushes made by other tools (gh).
+const NET_ADDRESS = String.raw`(?![A-Za-z]:[\\/])(?![Ff][Ii][Ll][Ee]:)(?:[A-Za-z][\w+.-]*:\/\/|[\w+.-]+::|[^\s\/:;&|"\x27=]+:)`
+const PUSH_OPTIONS = String.raw`(?:[ \t]+(?:-o|--push-option|--repo)[ \t]+[^\s;&|]+|[ \t]+-(?!o[ \t]|-push-option[ \t]|-repo[ \t])[^\s;&|]+)*`
 const BASH_FLOORS: Array<[string, RegExp]> = [
   ["sudo", /(^|[\s;&|(])sudo\s/],
   // WHY (TRDD-SICC8TLX floor3): the run-as-root wrapper written as a path or with a leading backslash is a floor only at a command position (start, a newline, after ; & | ( { ! or a backtick), which covers $( ) and backtick bodies that the word pass cannot see inside a double-quoted span; a path to it that is only an argument (ls -l with the wrapper full path under /usr/bin first, then /bin/ls) stays quiet. ACCEPTED GAP: a relative or home path (./sudo, bin/sudo, ~/bin/sudo) or a wrapper before it (env /usr/bin/sudo) inside a $( ) under an inert head is not floored here; with Jev on it is judged; with the defaults (Jev off, yes fallback) it is allowed.
@@ -842,6 +865,8 @@ const BASH_FLOORS: Array<[string, RegExp]> = [
   ["force-push", new RegExp(GIT_HEAD + String.raw`push\b[^;&|\n]*(\s--force(-with-lease)?\b|\s-[a-zA-Z0-9]*f[a-zA-Z0-9]*\b|\s\+\S|\s--m[a-z]*\b)`)],
   ["push-exec", new RegExp(GIT_HEAD + String.raw`push\b[^;&|\n]*\s--(e[a-z]*|rece[a-z-]*)`)],
   ["push-no-verify", new RegExp(GIT_HEAD + String.raw`push\b[^;&|\n]*\s--no-veri[a-z]*\b`)],
+  ["push-url", new RegExp(GIT_HEAD + String.raw`push\b` + PUSH_OPTIONS + String.raw`[ \t]+(?:--repo(?:=|[ \t]+))?` + NET_ADDRESS)],
+  ["push-snapshot-refs", new RegExp(GIT_HEAD + String.raw`push\b(?:(?!\bgit[ \t])[^;&|\n])*[ \t]\+?(?:` + SNAPSHOT_PATTERN + String.raw`|[^\s:;&|]*` + SNAPSHOT_NAME + ")")],
   ["reset-hard", new RegExp(GIT_HEAD + String.raw`reset\b[^;&|\n]*\s--hard\b`)],
   // WHY --force beside -f: the radius for git clean counts tracked files too, so Jev would judge false evidence; -f and --force take the same path (the floor) until a real `git clean -n` radius exists. WHY the lookahead: a dry run (-n, a short cluster holding n, --dry-run) deletes nothing, so git clean -n -f is not floored. Accepted rare shape: any later token holding n counts as a dry run, so a -n after -- (git clean -f -- -n) or as the value of -e (git clean -fd -e -n) also unfloors the clean; the call then reaches Jev, which judges the text, so it is not allowed unchecked.
   ["git-clean", new RegExp(GIT_HEAD + String.raw`clean\b(?![^;&|\n]*\s(?:-[a-zA-Z]*n[a-zA-Z]*|--dry-run)(?:\s|$))[^;&|\n]*\s(?:-[a-zA-Z]*f|--force\b)`)],
@@ -1013,7 +1038,7 @@ const INERT_HEADS = new Set(["echo", "printf", "man", "info", "apropos", "whatis
 const lastPart = (word: string): string => word.slice(word.lastIndexOf("/") + 1)
 
 // WHY: the flag patterns stop at ; & | because those end a command, but 2>&1, >|, an escaped separator and a | inside $( ) do not. The rules that read flags after a subcommand, and the download piped into a shell, run once more on a copy with those blanked out. Deny only: the text as written is still read.
-const INTERRUPTIBLE = new Set(["force-push", "push-exec", "push-no-verify", "reset-hard", "git-clean", "pipe-to-shell"])
+const INTERRUPTIBLE = new Set(["force-push", "push-exec", "push-no-verify", "push-url", "push-snapshot-refs", "reset-hard", "git-clean", "pipe-to-shell"])
 function withoutInterruptions(text: string): string {
   let out = text.replace(/\\[;&|\n]/g, " ").replace(/\|&/g, "| ")
   for (let pass = 0; pass < 3; pass++) {
@@ -1046,29 +1071,96 @@ function interruptedFloor(command: string, text: string): string | null {
 const PUSH_HEADS = new RegExp(GIT_HEAD + String.raw`push\b`, "g")
 // WHY named keys and not every -c (owner order 2026-12-16: no restriction that danger or a publishing rule does not justify): -c user.name or color.ui on a push is ordinary. These keys skip the pre-push hook, make the push run a program, or send it to another place. The text is read with quotes and backslashes stripped, so a quoted key is seen.
 const DANGEROUS_PUSH_KEY = /(?:^|[\s=]|-c)(?:gpg\.(?:[^\s=]*\.)?(?:program|defaultkeycommand)|core\.alternaterefscommand|remote\.(?:[^\s=]*\.vcs|pushdefault)|branch\.[^\s=]*\.(?:pushremote|remote)|core\.(?:hookspath|sshcommand|askpass|gitproxy|fsmonitor)|credential\.[^\s=]*helper|remote\.[^\s=]*\.(?:receivepack|uploadpack|push|pushurl|url|mirror)|url\.[^\s]*insteadof|protocol\.[^\s=]*allow|alias\.|include(?:if\.[^\s=]*)?\.path)/i
-function hasDangerousOverride(heads: string[], text: string): boolean {
+// WHY these names beside the GIT_ ones below (TRDD-TQM4PELK): GIT_PROXY_COMMAND runs a program for the connection, GIT_ALLOW_PROTOCOL can allow a remote that is a command (ext), GIT_DIR and GIT_COMMON_DIR take the hooks and config of another repository, SSH_ASKPASS runs a program, and HOME or XDG_CONFIG_HOME swap in a global git config the call chose (hooks path, aliases, url rewrites). WHY read on the joined text: a message that only mentions such a name is a quoted span with spaces there, one placeholder word, so it stays quiet.
+const PUSH_ENV = /(?:^|[\s;&|(])(?:GIT_(?:PROXY_COMMAND|ALLOW_PROTOCOL|DIR|COMMON_DIR)|SSH_ASKPASS|HOME|XDG_CONFIG_HOME)=/
+// WHY (TRDD-TQM4PELK): an alias defined on the command line runs under another subcommand name, so a push behind it is not seen by the push rules, and an alias whose value starts with ! runs any command. Denied: such a definition whose value names push or starts with !, or comes from the environment (--config-env). WHY at most 200 characters after each definition: a value is one word or one quoted span, and the bounded look keeps many definitions linear in a synchronous hook. NOT COVERED: an alias saved in git config by an earlier call.
+const INLINE_ALIAS = /(?:^|(?<=\s))(?:-c[ \t]*|--config-env(?:=|[ \t]+))(["\x27]?)alias\.[^\s="\x27]*=/gi
+function inlineAliasRuns(text: string): boolean {
+  for (const m of text.matchAll(INLINE_ALIAS)) {
+    if (/^--config-env/i.test(m[0])) return true
+    const end = m.index! + m[0].length
+    const after = text.slice(end, end + 200)
+    const value = m[1] !== "" ? after.split(m[1]!)[0]! : (/^(?:"[^"]*"|\x27[^\x27]*\x27|[^\s;&|]*)/.exec(after)?.[0] ?? "")
+    if (/^["\x27]?[ \t]*!|\bpush\b/.test(value)) return true
+  }
+  return false
+}
+// WHY (TRDD-TQM4PELK): a git config change earlier in the same call does to the push what the same key given with -c does. Read on the joined text, so a quoted key is seen and a quoted message is one word. WHY get, list and the like pass: they change nothing. WHY the last push is found first: one index test per config command keeps many config commands linear. NOT COVERED: a config change made by an earlier call.
+const CONFIG_COMMANDS = new RegExp(GIT_HEAD + String.raw`config\b[^;&|\n]*`, "g")
+const CONFIG_READ = /\s(?:--get(?:-all|-regexp|-urlmatch|-color|-colorbool)?|--list|-l|get|list)(?=\s|$)/
+// WHY (TRDD-C26MQYB6): a remote added or re-pointed earlier in the same call and then pushed to is a push to the address the call names. Read on the joined text, so a quoted message is one word. NOT COVERED: a remote changed by an earlier call.
+const REMOTE_CHANGE = new RegExp(GIT_HEAD + String.raw`remote[ \t]+(?:add|set-url)\b`)
+function remoteBeforePush(joined: string): boolean {
+  const change = REMOTE_CHANGE.exec(joined)
+  if (change === null) return false
+  let lastPush = -1
+  for (const m of joined.matchAll(PUSH_HEADS)) lastPush = m.index!
+  return change.index < lastPush
+}
+function configBeforePush(joined: string): boolean {
+  let lastPush = -1
+  for (const m of joined.matchAll(PUSH_HEADS)) lastPush = m.index!
+  for (const m of joined.matchAll(CONFIG_COMMANDS)) {
+    if (m.index! >= lastPush) return false
+    if (!CONFIG_READ.test(m[0]) && DANGEROUS_PUSH_KEY.test(m[0])) return true
+  }
+  return false
+}
+function hasDangerousOverride(heads: string[], text: string, joined: string): boolean {
   const bare = text.replace(/["'\\]/g, "")
   // WHY only this one shape of GIT_SSH_COMMAND passes: git hands the value to a shell, so anything beyond ssh with a key file can run a command.
   const rest = text.replace(/(^|[\s;&|(])GIT_SSH_COMMAND=(["'])ssh(?: -i [\w~./-]+| -o IdentitiesOnly=yes)*\2(?=\s)/g, "$1").replace(/["'\\]/g, "")
   if (/(?:^|[\s;&|(])GIT_(?:SSH|SSH_COMMAND|ASKPASS|EXEC_PATH|CONFIG[A-Z0-9_]*)=/.test(rest)) return true
+  if (PUSH_ENV.test(joined)) return true
   if (heads.some((head) => /\s--exec-path/.test(head))) return true
   return heads.some((head) => /\s(?:-c|--config-env)/.test(head)) && DANGEROUS_PUSH_KEY.test(bare)
 }
-function quotedPushFloor(command: string, text: string): string | null {
+function pushReads(command: string, text: string): string | null {
   const joined = text.replace(/\\([\s\S])|"([^"\\]*(?:\\[\s\S][^"\\]*)*)"|'([^']*)'/g, (_all, escaped?: string, double?: string, single?: string) => {
     if (escaped !== undefined) return escaped === "\n" ? " " : /\s/.test(escaped) ? "_" : escaped
     const inside = double ?? single ?? ""
     return /^\S*$/.test(inside) ? inside : "Q"
   })
+  if (inlineAliasRuns(text) || configBeforePush(joined)) return "push-exec"
+  if (remoteBeforePush(joined)) return "push-url"
   const reads = command.match(PUSH_HEADS) === null ? [command, joined] : [command, joined, text.replace(/["'\\]/g, "")]
   for (const read of reads) {
     const whole = withoutInterruptions(read)
     const heads = read.match(PUSH_HEADS) ?? whole.match(PUSH_HEADS)
     if (heads === null) continue
     for (const [name, floorRe] of BASH_FLOORS) if ((name === "force-push" || name.startsWith("push-")) && (floorRe.test(read) || floorRe.test(whole))) return name
-    if (hasDangerousOverride(heads, text)) return "push-exec"
+    if (hasDangerousOverride(heads, text, joined)) return "push-exec"
   }
   return null
+}
+// WHY (TRDD-TQM4PELK): bash reads a dollar-single-quoted span with backslash escapes (a hex or octal escape can spell the dash of a force flag) and a dollar-double-quoted span as a plain double-quoted one. This turns both into ordinary quoted spans, so the reads see the flag and a span with spaces stays one quoted word.
+const DOLLAR_QUOTE = /\$\x27((?:[^\x27\\]|\\[\s\S])*)\x27|\$(?=")/g
+const ANSI_ESCAPE = /\\(x[0-9A-Fa-f]{1,2}|u[0-9A-Fa-f]{1,4}|U[0-9A-Fa-f]{1,8}|[0-7]{1,3}|c[\s\S]|[\s\S])/g
+const ANSI_NAMED: Record<string, string> = { a: "\x07", b: "\b", e: "\x1b", E: "\x1b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" }
+function ansiChar(code: string): string {
+  if (/^[xuU][0-9A-Fa-f]/.test(code)) return String.fromCodePoint(Math.min(parseInt(code.slice(1), 16), 0x10ffff))
+  if (/^[0-7]/.test(code)) return String.fromCharCode(parseInt(code, 8) & 0xff)
+  if (code.length === 2 && code.startsWith("c")) return String.fromCharCode(code.charCodeAt(1) & 0x1f)
+  return ANSI_NAMED[code] ?? code
+}
+function decodeDollarQuotes(text: string): string {
+  return text.replace(DOLLAR_QUOTE, (_all: string, body?: string) => body === undefined ? "" : "\x27" + body.replace(ANSI_ESCAPE, (_e: string, code: string) => ansiChar(code)).split("\x27").join("\x27\\\x27\x27") + "\x27")
+}
+// WHY (TRDD-TQM4PELK): a flag or refspec held in a variable set in the same call is not in the push text. This read puts the value of each NAME=value of the call (quotes dropped, the words of an array joined) in place of $NAME, ${NAME} and ${NAME[@]}. Deny only: the text as written is read first. NOT COVERED: a value set or exported in an earlier call, a value computed at run time (a substitution, read, printf -v), or one built by eval.
+const ASSIGNMENT = /(?:^|[\s;&|(])([A-Za-z_]\w*)=(\([^()]*\)|"[^"]*"|\x27[^\x27]*\x27|[^\s;&|()]*)/g
+const EXPANSION = /\$(?:\{([A-Za-z_]\w*)(?:\[[@*]\])?\}|([A-Za-z_]\w*))/g
+function expandAssignments(text: string): string {
+  const values = new Map<string, string>()
+  for (const m of text.matchAll(ASSIGNMENT)) values.set(m[1]!, m[2]!.replace(/^\(|\)$/g, "").replace(/["\x27]/g, ""))
+  if (values.size === 0) return text
+  return text.replace(EXPANSION, (all: string, braced?: string, plain?: string) => values.get(braced ?? plain ?? "") ?? all)
+}
+// WHY a second pass (TRDD-TQM4PELK): the push reads run once more on the text with dollar quotes decoded and same-call variables put in place. Deny only.
+function quotedPushFloor(command: string, text: string): string | null {
+  const hit = pushReads(command, text)
+  if (hit !== null || !text.includes("$")) return hit
+  const resolved = expandAssignments(decodeDollarQuotes(text))
+  return resolved === text ? null : pushReads(unquoted(resolved), resolved)
 }
 
 // The BASH_FLOORS tests on one text (quoted mentions dropped first).
@@ -1527,7 +1619,9 @@ export const FLOOR_WORDS: Record<string, string> = {
   "shell-from-network": "it runs a shell on the output of a download",
   "force-push": "it force-pushes to a git remote",
   "push-no-verify": "it pushes with --no-verify, which skips the pre-push hook",
-  "push-exec": "it pushes with an option, a git config override or a GIT_ variable that can make the push run a command or skip the pre-push hook",
+  "push-url": "it pushes to a repository written as a network address, or to a remote it adds or re-points in the same call, so the code can go to any server",
+  "push-snapshot-refs": "it pushes the snapshot refs jev-auto-allow keeps, or a refspec pattern that can match them; they hold copies of tracked files, secrets included",
+  "push-exec": "it pushes with an option, a git config override or an environment variable (a GIT_ variable, HOME) that can make the push run a command or skip the pre-push hook, changes such a git config before the push in the same call, or defines a git alias that pushes or runs a command",
   "reset-hard": "it runs git reset --hard, which discards work",
   "git-clean": "it runs git clean with force, which deletes untracked files",
   "device-write": "it writes to a disk device or formats a disk",
@@ -1555,7 +1649,9 @@ export const FLOOR_REMEDIES: Record<string, string> = {
   "shell-from-network": "save the download to a file and ask the person to review it before it runs",
   "force-push": "bring the branch up to date with the remote and push without force",
   "push-no-verify": "run the push without --no-verify, so the pre-push hook runs",
-  "push-exec": "run the push plain, with no -c, --config-env, --exec, --receive-pack or GIT_ variable",
+  "push-url": "push to a remote that is already configured, by its name; adding or changing a remote is the person\x27s to decide",
+  "push-snapshot-refs": "push each branch or tag by its own name (refs/heads/..., refs/tags/...), never a pattern over all refs",
+  "push-exec": "run the push plain: no -c, --config-env, --exec or --receive-pack, no GIT_ variable or HOME set for it, no git alias, and no git config change before it",
   "reset-hard": "keep the work (git stash), or ask the person to run it",
   "git-clean": "name the exact files to remove, or ask the person to run it",
   "device-write": "ask the person to run it",

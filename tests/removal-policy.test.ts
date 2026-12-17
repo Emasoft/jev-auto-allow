@@ -820,5 +820,5 @@ test("no tool.call or tool.run hook is registered without naming its tool", () =
   }
   register(fake as unknown as On, undefined as never)
   const hooks = seen.filter(([event]) => typeof event !== "string" || ["tool.call", "tool.run"].includes(event) || event.includes("*") || event.startsWith("!"))
-  expect(hooks.map(([event, matcher]) => [event, (matcher as { tool?: unknown }).tool])).toEqual([["tool.run", "mcp__jev-auto-allow__self_test_mode"], ["tool.run", "Bash"], ["tool.call", "AskUserQuestion"], ["tool.call", "ExitPlanMode"], ["tool.call", ["Edit", "Write", "NotebookEdit"]]])
+  expect(hooks.map(([event, matcher]) => [event, (matcher as { tool?: unknown }).tool])).toEqual([["tool.run", "mcp__jev-auto-allow__self_test_mode"], ["tool.run", "Bash"], ["tool.call", "AskUserQuestion"], ["tool.call", /^mcp__claude-menu-system__menu$/], ["tool.call", "ExitPlanMode"], ["tool.call", ["Edit", "Write", "NotebookEdit"]]])
 })

@@ -66,7 +66,7 @@ test('nobody around: the question is answered at once, and the answer does not c
 test('a recent keystroke holds the answer, and it is sent once the person has been gone', async ($, on) => {
   const state = kit(on)
   await $.command.run(slash('on'))
-  await $.prompt.edit(typed)
+  await ($.prompt as unknown as { edit: (e: typeof typed) => Promise<unknown> }).edit(typed)
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   await state.clock.advance(5 * MINUTE)
   expect(state.sent.length).toBe(0)
@@ -110,5 +110,39 @@ test('a subagent is answered even while the person is there: nobody can reply to
   const state = kit(on)
   state.idleSeconds = 20
   await $.command.run(slash('on'))
-  expect((await $.classic.SubagentStop({ ...stopped(), agent_id: 'a', agent_type: 'worker' })).block).toMatch(AUTO)
+  expect((await $.classic.SubagentStop({ ...stopped(), agent_id: 'a', agent_type: 'worker', agent_transcript_path: '/tmp/a.jsonl' })).block).toMatch(AUTO)
+})
+
+// TRDD-8K4PEGU6, the three defects of the review of 2026-12-16.
+test("review 1: a second question while one is held keeps the one-hour cap of the first", async ($, on) => {
+  const state = kit(on)
+  state.idleSeconds = 20
+  await $.command.run(slash("on"))
+  expect((await $.classic.Stop(stopped())).block).toBeUndefined()
+  await state.clock.advance(40 * MINUTE)
+  expect((await $.classic.Stop(stopped({ last_assistant_message: "Which file should I change?" }))).block).toBeUndefined()
+  await state.clock.advance(25 * MINUTE)
+  expect(state.sent.length).toBe(1)
+})
+
+test("review 3: a held answer is dropped when a later main turn ends with no question and no trouble", async ($, on) => {
+  const state = kit(on)
+  state.idleSeconds = 20
+  await $.command.run(slash("on"))
+  expect((await $.classic.Stop(stopped())).block).toBeUndefined()
+  await $.classic.Stop(stopped({ last_assistant_message: "Done: the tests pass." }))
+  state.idleSeconds = 3600
+  await state.clock.advance(120 * MINUTE)
+  expect(state.sent.length).toBe(0)
+})
+
+test("review 3: a subagent that ends with no question leaves the held answer of the main loop in place", async ($, on) => {
+  const state = kit(on)
+  state.idleSeconds = 20
+  await $.command.run(slash("on"))
+  expect((await $.classic.Stop(stopped())).block).toBeUndefined()
+  await $.classic.SubagentStop({ ...stopped({ last_assistant_message: "Done." }), agent_id: "a", agent_type: "worker", agent_transcript_path: "/tmp/a.jsonl" })
+  state.idleSeconds = 3600
+  await state.clock.advance(5 * MINUTE)
+  expect(state.sent.length).toBe(1)
 })

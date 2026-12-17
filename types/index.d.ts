@@ -48,7 +48,9 @@ declare module 'claude-code' {
       // trouble: the same total for the notes after a turn with trouble, counted apart; absent in a value an older load wrote.
       stopAsks: { total: number; trouble?: number; loops: Record<string, { run: number; last: string }> }
       // retry: the continue prompts after an API error (register.tsx): sent, how many in a row, and the wait under way, null when none: when it ends ($.clock.now() ms), the token of the timer that may send it, whether sending it counts, and when it first found a dialog open.
-      retry: { sent: number; wait: { due: number; token: number; counts: boolean; dialogSince?: number } | null }
+      retry: { sent: number; wait: { due: number; armId: number; counts: boolean; dialogSince?: number } | null }
+      // held: the turn-end message kept back while the person is here (register.tsx, holdNudge): its text and when the hold began ($.clock.now() ms); text "" and since 0 when none.
+      held: { text: string; since: number }
       // fallbackLogged: the repeat key of the fallback line last written to the
       // transcript (logFallbackOnce in register.tsx), null after a Jev call
       // answers allow or deny, so a fallback logs once per change, not per ask.

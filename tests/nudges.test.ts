@@ -12,7 +12,7 @@ const DAY = 24 * 60 * MINUTE
 function kit(on: On) {
   const state = {
     sent: [] as string[], refuse: false, submitTakes: 0, saved: new Map<string, unknown>(), below: {} as { additionalContext?: string[] }, clock: mock.clock(on),
-    limits: [] as { kind: string; percentUsed: number; resetsAt?: string }[], logs: [] as string[],
+    limits: [] as { kind: string; percentUsed: number; resetsAt?: string }[], logs: [] as string[], idleSeconds: null as number | null,
   }
   on('classic.Stop', () => state.below)
   on('classic.SubagentStop', () => state.below)
@@ -32,6 +32,11 @@ function kit(on: On) {
     return { text: e.text }
   })
   on('prompt.edit', (_$, e) => ({ text: e.text + e.inputText, cursor: e.cursor }))
+  // idleSeconds: what the machine reports since the last key or mouse event (TRDD-8K4PEGU6); null means it cannot tell.
+  on('process.run', (_$, e) => {
+    const known = e.argv[0] === 'ioreg' && state.idleSeconds !== null
+    return { value: { exitCode: known ? 0 : 1, stdout: known ? '    | "HIDIdleTime" = ' + String((state.idleSeconds ?? 0) * 1e9) : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
+  })
   on('session.start', () => ({ cwd: '/work' }))
   on('session.state', (_$, e) => ({ status: e.status }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { window: 200_000 }, rateLimits: state.limits } }))
@@ -446,10 +451,12 @@ test('an API error sends the continue prompt after 1, 5, 15, 30 and 60 minutes, 
   await fail()
   await state.clock.advance(MINUTE)
   expect(state.sent.length).toBe(9)
-  // So does the prompt of a person.
-  await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' } })
+  // So does the prompt of a person, and the prompt is held back while it is under 10 minutes old (TRDD-8K4PEGU6 review, defect 2): looked at after 1 and 6 minutes, sent at the look after 11 minutes. A series that did not restart would wait 60 minutes.
+  await $.prompt.submit({ text: "go on", wait: false, origin: { kind: "composer" } })
   await fail()
   await state.clock.advance(MINUTE)
+  expect(state.sent.length).toBe(9)
+  await state.clock.advance(10 * MINUTE)
   expect(state.sent.length).toBe(10)
 })
 
@@ -543,5 +550,33 @@ test('one continue prompt waits at a time; none for a subagent, a janitor turn o
   await $.turn.start({ text: '[janitor-heartbeat]\nrun it', turnId: 'j2' })
   await $.turn.complete(done('answer'))
   await state.clock.advance(DAY)
+  expect(state.sent.length).toBe(1)
+})
+
+// TRDD-8K4PEGU6 review, defect 2: the continue prompt after an API error is held by the same signals as a held turn-end message.
+test("use of the machine holds the continue prompt back, for an hour of holding at most", async ($, on) => {
+  const state = kit(on)
+  state.idleSeconds = 20
+  await $.command.run(slash("on"))
+  await $.turn.start({ text: "fix the bug", turnId: "t" })
+  await $.classic.StopFailure({ error: "overloaded" })
+  await $.turn.complete(done("error"))
+  // Looked at after 1 minute, then every 5 minutes; the look 60 minutes after the hold began sends it.
+  await state.clock.advance(55 * MINUTE)
+  expect(state.sent.length).toBe(0)
+  await state.clock.advance(10 * MINUTE)
+  expect(state.sent.length).toBe(1)
+})
+
+test("a prompt the person sent under 10 minutes ago holds the continue prompt back", async ($, on) => {
+  const state = kit(on)
+  await $.command.run(slash("on"))
+  await $.prompt.submit({ text: "fix the bug", wait: false, origin: { kind: "composer" } })
+  await $.turn.start({ text: "fix the bug", turnId: "t" })
+  await $.classic.StopFailure({ error: "overloaded" })
+  await $.turn.complete(done("error"))
+  await state.clock.advance(9 * MINUTE)
+  expect(state.sent.length).toBe(0)
+  await state.clock.advance(3 * MINUTE)
   expect(state.sent.length).toBe(1)
 })

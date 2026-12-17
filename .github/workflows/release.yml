@@ -56,6 +56,10 @@ jobs:
       - name: Install dependencies
         run: uv sync --extra dev
 
+      # CPV --strict needs oxlint for the TypeScript files, same as in ci.yml (claude-plugins-validation#366).
+      - name: Install oxlint
+        run: npm install -g --ignore-scripts oxlint@1.51.0
+
       - name: Run full plugin validation (remote CPV, --strict)
         # Fetches CPV from GitHub so downstream plugins do not need to vendor
         # scripts/validate_plugin.py. Matches publish.py's local gate and the

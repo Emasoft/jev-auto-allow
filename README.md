@@ -2,7 +2,7 @@
 
 <!--BADGES-START-->
 ![CI](https://github.com/Emasoft/jev-auto-allow/actions/workflows/ci.yml/badge.svg)
-![Version](https://img.shields.io/badge/version-0.3.1-blue)
+![Version](https://img.shields.io/badge/version-0.3.0-blue)
 <!--BADGES-END-->
 
 A [CC] mod that answers tool checks, permission prompts and questions while enabled, so an unattended agent keeps working. Toggle it with `/jev-auto-allow`. State persists across sessions and is off by default. A moon crosses the sky in its panel while it is on.
@@ -24,6 +24,8 @@ Run `/jev-auto-allow` to turn the mod on, and run it again to turn it off. `/jev
 ## Settings
 
 jev-auto-allow keeps five settings in its store, next to the on/off switch. The yes/no default answers what the floors, the removal policy and (with Jev on) Jev leave open. The menu, plan and injection settings answer the question tool (AskUserQuestion) and the plan tool (ExitPlanMode) themselves, while the switch is ON.
+
+The menu tool of the claude-menu-system mod (`mcp__claude-menu-system__menu`) never opens while the switch is ON: every call is cancelled before its pane opens, whatever the menu setting, and the agent reads `jev-auto-allow: the user is not asked while this mod is on. Do not use the menu. Decide yourself from verified facts, say which option you chose and why, and continue.` as the error result of the call. With the switch OFF the call goes on to the menu mod untouched (TRDD-URD7ZJUY).
 
 | Setting | Command | Default | Use |
 |---|---|---|---|

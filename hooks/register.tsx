@@ -4,6 +4,10 @@ import type { EngineInterface, Register, Timer } from "claude-code"
 import {
   DEFAULT_SETTINGS,
   INJECTION_MESSAGE,
+  MENU_CANCEL_MESSAGE,
+  MENU_TOOL_MATCHER,
+  MENU_TOOL_NAME,
+  menuCatchCancels,
   SETTING_KEYS,
   SETTING_SPECS,
   settingValueText,
@@ -1481,8 +1485,11 @@ async function sendRetry($: EngineInterface, armId: number, generation: number):
     }
     const at = await $.clock.now()
     if (stale()) return
-    // A dialog is open, or the person typed under 10 minutes ago: nothing is sent and nothing counted; look again later.
-    if (waitingOnPerson || (lastKeystrokeAt !== null && at - lastKeystrokeAt < KEYSTROKE_HOLD_MS)) {
+    // A dialog is open, or the person is here (TRDD-8K4PEGU6 review, defect 2: the signals of a held turn-end message, a key or a prompt in this session under 10 minutes old, or the machine in use for at most the first hour of the hold): nothing is sent and nothing counted; look again later.
+    const holdSince = wait.dialogSince ?? at
+    const here = waitingOnPerson || usedThisSession(at) || (at - holdSince < MAX_MACHINE_HOLD_MS && (await usesMachine($)))
+    if (stale()) return
+    if (here) {
       // dialogSince: when the hold began, for a dialog or for typing alike.
       const dialogSince = wait.dialogSince ?? at
       if (at - dialogSince < LONGEST_WAIT_MS) return await armRetry($, DIALOG_RECHECK_MS, { counts: wait.counts, dialogSince })
@@ -1590,7 +1597,15 @@ function armHeldNudge($: EngineInterface, text: string, since: number): void {
 
 // Keeps the message back and looks again later: a person who walks away must not leave the session waiting for good (iron rule 2026-12-09). Saved in $.state, so a plugin reload does not lose it.
 async function holdNudge($: EngineInterface, text: string): Promise<void> {
-  const since = (await clockOrNull($)) ?? 0
+  const now = (await clockOrNull($)) ?? 0
+  // WHY the first hold time is kept (TRDD-8K4PEGU6 review, defect 1): a new question or new trouble while a message is held must not restart the one-hour cap of the machine signal.
+  let since = now
+  try {
+    const held = await read($, heldAtom)
+    if (held.text !== "") since = held.since
+  } catch {
+    // The hold starts now.
+  }
   armHeldNudge($, text, since)
   try {
     await update($, heldAtom, () => ({ text, since }))
@@ -1633,7 +1648,11 @@ async function turnEndNudge($: EngineInterface, e: StopInput, result: { block?: 
     const message = (e.last_assistant_message ?? "").trim()
     const loop = e.agent_id ?? "main"
     const asks = asksPerson(message)
-    if (!asks && !troubledLoops.has(loop) && !apiErrors.has(loop)) return null
+    if (!asks && !troubledLoops.has(loop) && !apiErrors.has(loop)) {
+      // WHY (TRDD-8K4PEGU6 review, defect 3): a later main turn that ended with no question and no trouble makes a held message out of date; a janitor turn says nothing about it.
+      if (e.agent_id === undefined && !janitorTurn) await dropHeldNudge($)
+      return null
+    }
     if (isWaitingOnWork(e)) return null
     if (e.agent_id === undefined ? janitorTurn : /janitor/i.test(e.agent_type ?? "")) return null
     if (!(await isOnNow($))) return null
@@ -2102,6 +2121,39 @@ export const register: Register = on => {
   }).catch(async ($, e, next) => {
     // WHY lastKnownSwitch and not isOnAtThrow: the $ calls of a .catch handler carry no time limit (engine HookBudget, catchMs) and isOnAtThrow reads the store, so a hung store would stall the question with no limit; off or never read, the question goes on.
     return (await lastKnownSwitch($)) === true ? refused(e.agentId, MENU_NOTHING_TO_PICK) : next(e)
+  })
+
+  // TRDD-URD7ZJUY: a call of the menu tool of the claude-menu-system mod is cancelled before any pane opens, for every agent and subagent. Owner, 2026-12-17, verbatim: "make the jev-auto-allow mod to directly cancel the menu and write to the agent context that it must not use the menu to ask the user but decide by itself instead". While the mod is on every call is cancelled, whatever the menu setting: the menu mod reads its options from a template at tool.run, so there is nothing here to pick. Off: the call goes on (next).
+  // WHY a tool.call deny wins in any mod order: the menu mod answers its tool at tool.run, which the engine raises only for an allowed call, after every tool.call hook, and a deny that does not call next answers the event (docs/cancel-contract.md of claude-menu-system; seen live on 2.1.351: no pane, the text reached the agent as a tool_use_error).
+  on("tool.call", { tool: MENU_TOOL_MATCHER }, async ($, e, next) => {
+    const at = await clockNow($)
+    // As in the question hook above, CHECK_DEADLINE_MS bounds the switch read. True once the deadline answered: the work it abandoned runs on, so from then on it logs nothing. WHY the work never calls next or refused: only the answer below may, once.
+    let late = false
+    const run = await beforeDeadline($, CHECK_DEADLINE_MS, async () => {
+      // WHY isOnNow: it is the gate of the question hook above (isOnSafe, then the saved switch, an unreadable one counted on unless last known off) without the settings reads, which this cancel does not use; so an unreadable store gives the answer the question hook gives.
+      if (!(await isOnNow($))) return false
+      const now = await clockNow($)
+      // WHY after the clock read: a late resume must not log a cancel the deadline answer replaced.
+      if (late) return false
+      logAt($, now, `menu cancelled: a call of ${MENU_TOOL_NAME}; the agent was told to decide itself`)
+      return true
+    })
+    if (!run.late) return run.value ? refused(e.agentId, MENU_CANCEL_MESSAGE) : next(e)
+    late = true
+    // WHY the last known switch and no store or clock read: anything awaited after the deadline is unbounded again, as in the question hook above.
+    const cancel = (await lastKnownSwitch($)) === true
+    // WHY its own try: a log that throws must not turn the deadline answer into a failed hook.
+    try {
+      logAt($, at + CHECK_DEADLINE_MS, `the switch check of a ${MENU_TOOL_NAME} call ran past its ${CHECK_DEADLINE_MS / 60_000}-minute deadline; the call was ${cancel ? "cancelled" : "passed on"}`)
+    } catch {
+      // The log line is lost; the answer below stands.
+    }
+    return cancel ? refused(e.agentId, MENU_CANCEL_MESSAGE) : next(e)
+  }).catch(async ($, e, next) => {
+    // WHY next.called first: the hook passed the call on, so the replay keeps that verdict and nothing beneath runs again.
+    // WHY lastKnownSwitch: the $ calls of a .catch handler carry no time limit (engine HookBudget, catchMs), so no store is read. A thrown hook must never open the menu while the mod was last on; off or never read, the call goes on.
+    // WHY the decision lives in menuCatchCancels (logic.ts): no test can make this handler run, since every $ call of the body is guarded and the test engine skips a hook beneath that throws, so the decision is pinned there (tests/menu-cancel.test.ts).
+    return menuCatchCancels(next.called, next.called ? null : await lastKnownSwitch($)) ? refused(e.agentId, MENU_CANCEL_MESSAGE) : next(e)
   })
 
   // CHANGE 4: ExitPlanMode auto-approve/revise (consumes planApproval + planInjection).
