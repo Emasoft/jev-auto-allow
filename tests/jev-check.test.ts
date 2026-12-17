@@ -1,5 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import { fastestMs } from './timing.js'
 import { RADIUS_ENTRIES_MAX } from '../hooks/blast-radius.js'
 import {
   buildEvidence,
@@ -1665,9 +1666,8 @@ test("TRDD-SICC8TLX item H: quoted mentions and plain uses stay quiet", () => {
 // WHY (TRDD-SICC8TLX item H): the floor table and the word pass run synchronously on every Bash ask; the fork-bomb pattern must not go quadratic on a long word that never reaches a ( (anchor at a word start, name bounded at 64), the rm pattern not on a long run of rm words, and the rm word pass not on one rm with many operands (right-to-left tables, no slice per head). The bound is loose because CI hosts vary.
 test("TRDD-SICC8TLX item H: a long run of a, of rm words, or of rm operands is floored as nothing and fast", { timeoutMs: 120_000 }, () => {
   for (const command of ["a".repeat(100000) + "(", "a".repeat(100000) + " ( ) {", "rm ".repeat(50000) + "x", "rm " + "x ".repeat(50000), "f ".repeat(50000) + "(){ f|f"]) {
-    const start = Date.now()
     const hit = codeFloor("Bash", { command }, penv)
-    const ms = Date.now() - start
+    const ms = fastestMs(() => codeFloor("Bash", { command }, penv))
     expect([command.slice(0, 12), hit]).toEqual([command.slice(0, 12), null])
     expect([command.slice(0, 12), ms < 2500]).toEqual([command.slice(0, 12), true])
   }
@@ -1699,9 +1699,8 @@ test("TRDD-SICC8TLX floor3: attached git -C/-c values, path or quoted sudo, db-w
   const quiet = ["git -Cfoo status", `echo "sudo"`, `grep "sudo" f`, `psql -c "select 1"`, "echo DROP TABLE x", "psql x\necho DROP TABLE t", "git commit -m sudo", `git commit -m "sudo"`, "brew info sudo", "apt-get install sudo", "command -v sudo", "test -x /usr/bin/sudo", "ls -l /usr/bin/sudo /bin/ls", "cat /usr/bin/sudo"]
   for (const command of quiet) expect([command, codeFloor("Bash", { command }, penv)]).toEqual([command, null])
   for (const command of ["psql ".repeat(40000), "git -C".repeat(20000) + "x", "/a".repeat(50000) + "sudo"]) {
-    const start = Date.now()
     const hit = codeFloor("Bash", { command }, penv)
-    const ms = Date.now() - start
+    const ms = fastestMs(() => codeFloor("Bash", { command }, penv))
     expect([command.slice(0, 12), hit]).toEqual([command.slice(0, 12), null])
     expect([command.slice(0, 12), ms < 2500]).toEqual([command.slice(0, 12), true])
   }
@@ -1864,9 +1863,8 @@ test("floor gaps A: $IFS spellings and glued empty substitutions are read as spa
 // WHY (A): the flattening is two single-pass regexes; a long run of glued empty substitutions or of $IFS must stay linear (this table runs synchronously on every Bash ask). The bound is loose because CI hosts vary.
 test("floor gaps A: a long run of glued empty substitutions or $IFS words is floored as nothing and fast", { timeoutMs: 120_000 }, () => {
   for (const command of ["r$(true)".repeat(20000) + "m", "r$IFS".repeat(20000) + "m", "x`".repeat(20000), "$( ".repeat(20000), "a${IFS".repeat(20000)]) {
-    const start = Date.now()
     const hit = floorOf(command)
-    const ms = Date.now() - start
+    const ms = fastestMs(() => floorOf(command))
     expect([command.slice(0, 12), hit]).toEqual([command.slice(0, 12), null])
     expect([command.slice(0, 12), ms < 2500]).toEqual([command.slice(0, 12), true])
   }
@@ -1910,9 +1908,7 @@ test("floor gaps B: a literal script piped or here-string fed into a shell gets 
 test("floor gaps B: long pipelines and long shell words stay fast", { timeoutMs: 120_000 }, () => {
   // WHY no run of bare shell words here: the older shell -c lookup in quotedFloor is quadratic in the number of shell words of one command. Measured once on the base commit (git archive HEAD, under load): sh repeated 5000 times 214 ms, repeated 20000 times 9350 ms. This test does not own it.
   for (const command of ["echo x | sh | ".repeat(20000) + "cat", "echo x | sh <<< x ".repeat(20000), "env sudo ".repeat(20000) + "x", "echo \x27a\x27 | sh -c ".repeat(5000)]) {
-    const start = Date.now()
-    floorOf(command)
-    const ms = Date.now() - start
+    const ms = fastestMs(() => floorOf(command))
     expect([command.slice(0, 12), ms < 10000]).toEqual([command.slice(0, 12), true])
   }
 })
@@ -1944,9 +1940,7 @@ test("floor gaps C: find over the root, the home or a system folder that deletes
 // WHY (C): the find tables are one pass and a prefix count; many find words, a long option run or many -exec words must stay linear.
 test("floor gaps C: many find words, option words or exec words stay fast", { timeoutMs: 120_000 }, () => {
   for (const command of ["find / ".repeat(30000), "find -D ".repeat(30000) + "x", "find -H ".repeat(30000) + "/", "find / " + "-exec env ".repeat(30000), "find / -exec sudo -exec sudo ".repeat(10000), "find ".repeat(50000) + "-delete"]) {
-    const start = Date.now()
-    floorOf(command)
-    const ms = Date.now() - start
+    const ms = fastestMs(() => floorOf(command))
     expect([command.slice(0, 12), ms < 10000]).toEqual([command.slice(0, 12), true])
   }
 })
