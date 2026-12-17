@@ -209,3 +209,38 @@ test("TRDD-3Q6FZ6FI, TRDD-C26MQYB6: long inputs are judged fast", () => {
     expect([command.slice(0, 20), Date.now() - started < 3000]).toEqual([command.slice(0, 20), true])
   }
 })
+
+// TRDD-CU6RLUDP: each push head used to scan to the end of its command, so many push words in one command took quadratic time (20000 took 16.4 s). The repeated inputs must be judged in well under a second, and a flag after them must still be read.
+test("TRDD-CU6RLUDP: a command of many repeated push or reset words is judged in under a second, and its flags are still read", () => {
+  const cases: Array<[string, string | null]> = [
+    ["git push ".repeat(20000), null],
+    ["git push ".repeat(20000) + "--force", "force-push"],
+    ["git push ".repeat(20000) + "--no-verify", "push-no-verify"],
+    ["git push ".repeat(20000) + "--exec=/tmp/x", "push-exec"],
+    ["git push ".repeat(20000) + "origin refs/*:refs/*", "push-snapshot-refs"],
+    ["git reset ".repeat(20000), null],
+    ["git reset ".repeat(20000) + "--hard", "reset-hard"],
+    ["git -c \"" + "git push ".repeat(20000) + "\" push origin", null],
+  ]
+  for (const [command, name] of cases) {
+    const started = Date.now()
+    const got = codeFloor("Bash", { command }, env)
+    const ms = Date.now() - started
+    expect([command.slice(-24), got, ms < 1000]).toEqual([command.slice(-24), name, true])
+  }
+})
+
+// The review of 2026-12-17 on the CU6RLUDP fix. A quoted git option value can hold ; & or |, which cuts the push head in the raw-text read of the floor table; codeFloor must still deny these shapes through its other reads, and a push run inside the quoted value of another git call must still be read. The snapshot words are read up to the end of the command, past a later git word: git push origin git refs/jev-auto-allow/x pushes the snapshot ref too (the old regex stopped at the git word and let it through), and a pattern word inside a later $( ) is read as a push word as well (accepted over-deny).
+test("TRDD-CU6RLUDP: a quoted git option holding ; & or | does not hide the push, and the snapshot words are read to the end of the command", () => {
+  const cases: Array<[string, string | null]> = [
+    ["git -c \"core.x=a;b\" push --force origin main", "force-push"],
+    ["git -c \"a&b\" push --no-verify origin main", "push-no-verify"],
+    ["git -c \"a|b\" push origin refs/*:refs/*", "push-snapshot-refs"],
+    ["git -c \"a;b\" reset --hard", "reset-hard"],
+    ["git -C \"$(git push --force origin main)\" push origin", "force-push"],
+    ["git push origin git refs/jev-auto-allow/x", "push-snapshot-refs"],
+    ["git push origin main $(git log refs/*)", "push-snapshot-refs"],
+    ["git -c \"a;b\" push origin main", null],
+  ]
+  expect(cases.map(([command]) => [command, codeFloor("Bash", { command }, env)])).toEqual(cases)
+})

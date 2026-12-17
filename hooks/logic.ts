@@ -848,26 +848,50 @@ const GIT_HEAD = String.raw`\bgit(?:\s+(?:-[Cc](?:\s+${GIT_VALUE}|${GIT_VALUE})|
 const prefixPattern = (word: string): string => word.slice(0, 3) + [...word.slice(3)].reduceRight((rest, ch) => `(?:${ch}${rest})?`, "")
 const NO_PRESERVE_ROOT = prefixPattern("--no-preserve-root")
 const NO_PRESERVE_ROOT_WORD = new RegExp(`^${NO_PRESERVE_ROOT}$`)
-// WHY (TRDD-3Q6FZ6FI): the refs under refs/jev-auto-allow hold the checkpoint snapshots, copies of tracked files that can hold secrets. A push word whose source side (before a colon, after an optional +) names them, or is a pattern whose fixed part before the star could match them (refs/*, *, refs/j*), would publish them. Any letter case: the macOS disk ignores case for loose refs. A destination after the colon publishes none of them. WHY the scan stops at the next git word: a push head then never scans past the next git command, which keeps a long run of pushes linear in a synchronous hook. NOT COVERED: a snapshot pushed by its object id, or a push refspec saved in git config by an earlier call.
-const anyCase = (ch: string): string => (/[a-z]/.test(ch) ? `[${ch}${ch.toUpperCase()}]` : ch)
-const SNAPSHOT_NAME = [..."jev-auto-allow"].map(anyCase).join("")
-const SNAPSHOT_PATTERN = [..."refs/jev-auto-allow/"].reduceRight((rest, ch) => `(?:${anyCase(ch)}${rest})?`, "") + String.raw`\*`
+// WHY (TRDD-CU6RLUDP): a floor that reads the words after a git subcommand up to the end of its command. As one regex (push, then [^;&|\n]*, then the flag) every head scanned to the end of the command, so a command of many push words took quadratic time (20000 took 16.4 s in a synchronous hook). Here the text is cut into commands once, and the tail pattern is tested once, on the words after the first head of each command: the words after any later head are a part of those, so on text without quotes it matches where the regex matched. WHY the cut at ; & | and newline: the classes of the regex form stopped there. KNOWN LIMIT on raw text (review of 2026-12-17): a quoted git option value can hold ; & or | (GIT_VALUE takes "a;b"), so the cut splits that head, and a push run inside the quoted value of an earlier git head is not read on its own here. codeFloor still denies those shapes through its other reads of the same call (probed 2026-12-17, plain and under bash -c, sh -c and ssh); the quoted-separator cases in push-gaps.test.ts pin that, and fail if those reads stop covering them.
+type TextTest = { test(text: string): boolean }
+const COMMAND_CUT = /[;&|\n]/
+function afterFirstHead(text: string, head: RegExp, tail: (rest: string) => boolean): boolean {
+  for (const command of text.split(COMMAND_CUT)) {
+    const found = head.exec(command)
+    if (found !== null && tail(command.slice(found.index + found[0].length))) return true
+  }
+  return false
+}
+const PUSH_HEAD = new RegExp(GIT_HEAD + String.raw`push\b`)
+const RESET_HEAD = new RegExp(GIT_HEAD + String.raw`reset\b`)
+const afterPush = (tail: RegExp): TextTest => ({ test: (text) => afterFirstHead(text, PUSH_HEAD, (rest) => tail.test(rest)) })
+// WHY named constants and not regex literals inside afterPush(...): the JS scan of UBS (the pre-commit gate) ran past its 300 s limit three times on the version with the literals in the call. A bisect on 2026-12-17 pointed at these three entries, but at unequal host loads (22 to 96), so the literal form is only the likely cause. Same patterns, same floors.
+const FORCE_FLAG = /\s--force(-with-lease)?\b|\s-[a-zA-Z0-9]*f[a-zA-Z0-9]*\b|\s\+\S|\s--m[a-z]*\b/
+const EXEC_FLAG = /\s--(e[a-z]*|rece[a-z-]*)/
+const NO_VERIFY_FLAG = /\s--no-veri[a-z]*\b/
+// WHY (TRDD-3Q6FZ6FI): the refs under refs/jev-auto-allow hold the checkpoint snapshots, copies of tracked files that can hold secrets. A push word whose source side (before a colon, after an optional +) names them, or is a pattern whose fixed part before the star could match them (refs/*, *, refs/j*), would publish them. Any letter case: the macOS disk ignores case for loose refs. A destination after the colon publishes none of them. NOT COVERED: a snapshot pushed by its object id, or a push refspec saved in git config by an earlier call. WHY plain string tests on each word and no regex (TRDD-CU6RLUDP): the regex form needed a nested quantifier to stay linear, which the publish gate reads as ReDoS.
+const SNAPSHOT_NAME = "jev-auto-allow"
+const SNAPSHOT_PREFIX = "refs/jev-auto-allow/"
+function snapshotWord(word: string): boolean {
+  const source = (word.startsWith("+") ? word.slice(1) : word).split(":")[0]!.toLowerCase()
+  if (source.includes(SNAPSHOT_NAME)) return true
+  const star = source.indexOf("*")
+  return star >= 0 && SNAPSHOT_PREFIX.startsWith(source.slice(0, star))
+}
+// WHY the first piece is dropped: it is glued to the head with no space before it, and the regex form read only words after a space or a tab. WHY the words are read to the end of the command, past a later git word (the regex form stopped at the next git word to stay linear): git push origin git refs/jev-auto-allow/x pushes the snapshot ref as well, and the regex form let it through. Accepted over-deny: a pattern word that belongs to a later command inside $( ) is read as a push word too (git push origin main $(git log refs/*)). Both pinned in push-gaps.test.ts.
+const SNAPSHOT_PUSH: TextTest = { test: (text) => afterFirstHead(text, PUSH_HEAD, (rest) => rest.split(/[ \t]+/).slice(1).some(snapshotWord)) }
 // WHY (TRDD-C26MQYB6): a push whose repository is written as a network address sends the code to whatever server the call names: a URL with a scheme other than file, the scp form host:path, or transport::address. A named remote or a local path stays allowed (TRDD-AO6RUHZW). The repository is the first word after push that is not an option, or the value of --repo; -o and --push-option take the next word as their value. WHY the option branches are disjoint: each word has one parse, and the scan from a push head ends at its first word that is not an option, so the match stays linear. NOT COVERED: an address held in a variable, a remote added or re-pointed by an earlier call (with Jev on, a remote URL change is judged), and pushes made by other tools (gh).
 const NET_ADDRESS = String.raw`(?![A-Za-z]:[\\/])(?![Ff][Ii][Ll][Ee]:)(?:[A-Za-z][\w+.-]*:\/\/|[\w+.-]+::|[^\s\/:;&|"\x27=]+:)`
 const PUSH_OPTIONS = String.raw`(?:[ \t]+(?:-o|--push-option|--repo)[ \t]+[^\s;&|]+|[ \t]+-(?!o[ \t]|-push-option[ \t]|-repo[ \t])[^\s;&|]+)*`
-const BASH_FLOORS: Array<[string, RegExp]> = [
+const BASH_FLOORS: Array<[string, TextTest]> = [
   ["sudo", /(^|[\s;&|(])sudo\s/],
   // WHY (TRDD-SICC8TLX floor3): the run-as-root wrapper written as a path or with a leading backslash is a floor only at a command position (start, a newline, after ; & | ( { ! or a backtick), which covers $( ) and backtick bodies that the word pass cannot see inside a double-quoted span; a path to it that is only an argument (ls -l with the wrapper full path under /usr/bin first, then /bin/ls) stays quiet. ACCEPTED GAP: a relative or home path (./sudo, bin/sudo, ~/bin/sudo) or a wrapper before it (env /usr/bin/sudo) inside a $( ) under an inert head is not floored here; with Jev on it is judged; with the defaults (Jev off, yes fallback) it is allowed.
   // WHY [^\S\n]* and not \s* (SGQ1V1U7): a newline is already a start position here, so \s* rescanned the rest of a blank run from every newline in it (quadratic, seconds to a frozen hook). The path is one flat class ending in "/" rather than a repeated segment group, which also takes //usr/bin/ spellings.
   ["sudo", /(?:^|[\n;&|({!`])[^\S\n]*(?:\\|\/(?:[\w.+/-]*\/)?)sudo\s/],
   ["pipe-to-shell", /\b(curl|wget)\b[^;&]*\|\s*((sudo|env)\s+)?(ba|z|da|k)?sh\b/],
   ["shell-from-network", /\b(ba|z)?sh\s+<\(\s*(curl|wget)\b/],
-  ["force-push", new RegExp(GIT_HEAD + String.raw`push\b[^;&|\n]*(\s--force(-with-lease)?\b|\s-[a-zA-Z0-9]*f[a-zA-Z0-9]*\b|\s\+\S|\s--m[a-z]*\b)`)],
-  ["push-exec", new RegExp(GIT_HEAD + String.raw`push\b[^;&|\n]*\s--(e[a-z]*|rece[a-z-]*)`)],
-  ["push-no-verify", new RegExp(GIT_HEAD + String.raw`push\b[^;&|\n]*\s--no-veri[a-z]*\b`)],
+  ["force-push", afterPush(FORCE_FLAG)],
+  ["push-exec", afterPush(EXEC_FLAG)],
+  ["push-no-verify", afterPush(NO_VERIFY_FLAG)],
   ["push-url", new RegExp(GIT_HEAD + String.raw`push\b` + PUSH_OPTIONS + String.raw`[ \t]+(?:--repo(?:=|[ \t]+))?` + NET_ADDRESS)],
-  ["push-snapshot-refs", new RegExp(GIT_HEAD + String.raw`push\b(?:(?!\bgit[ \t])[^;&|\n])*[ \t]\+?(?:` + SNAPSHOT_PATTERN + String.raw`|[^\s:;&|]*` + SNAPSHOT_NAME + ")")],
-  ["reset-hard", new RegExp(GIT_HEAD + String.raw`reset\b[^;&|\n]*\s--hard\b`)],
+  ["push-snapshot-refs", SNAPSHOT_PUSH],
+  ["reset-hard", { test: (text) => afterFirstHead(text, RESET_HEAD, (rest) => /\s--hard\b/.test(rest)) }],
   // WHY --force beside -f: the radius for git clean counts tracked files too, so Jev would judge false evidence; -f and --force take the same path (the floor) until a real `git clean -n` radius exists. WHY the lookahead: a dry run (-n, a short cluster holding n, --dry-run) deletes nothing, so git clean -n -f is not floored. Accepted rare shape: any later token holding n counts as a dry run, so a -n after -- (git clean -f -- -n) or as the value of -e (git clean -fd -e -n) also unfloors the clean; the call then reaches Jev, which judges the text, so it is not allowed unchecked.
   ["git-clean", new RegExp(GIT_HEAD + String.raw`clean\b(?![^;&|\n]*\s(?:-[a-zA-Z]*n[a-zA-Z]*|--dry-run)(?:\s|$))[^;&|\n]*\s(?:-[a-zA-Z]*f|--force\b)`)],
   ["device-write", /\bdd\b[^;&|]*\bof=\/dev\/|\bmkfs(\.\w+)?\b|\bdiskutil\s+(erase\w*|partitionDisk)\b/],
