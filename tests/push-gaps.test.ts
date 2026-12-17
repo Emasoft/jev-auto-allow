@@ -2,7 +2,7 @@
 import { expect, test } from "claude-code/testing"
 import { codeFloor } from "../hooks/logic.js"
 import type { PathEnv } from "../hooks/logic.js"
-import { fastestMs } from "./timing.js"
+import { fastestMs, timedTest } from "./timing.js"
 
 const env: PathEnv = { cwd: "/work/app", root: "/work/app", realRoot: "/work/app", rootResolved: true, home: "/Users/dev", roots: new Set(["Users", "tmp", "usr", "work"]) }
 const judged = (commands: string[]) => commands.map((command) => [command, codeFloor("Bash", { command }, env)])
@@ -113,7 +113,7 @@ test("TRDD-TQM4PELK: ordinary variables, aliases, config reads and messages are 
   expect(judged(commands)).toEqual(commands.map((command) => [command, null]))
 })
 
-test("TRDD-TQM4PELK: long inputs are judged fast", { timeoutMs: 120_000 }, () => {
+timedTest("TRDD-TQM4PELK: long inputs are judged fast", { timeoutMs: 120_000 }, () => {
   const long = [
     "F=x; ".repeat(20000) + "git push $F",
     "echo $\x27a\x27 ".repeat(20000) + "&& git push",
@@ -195,7 +195,7 @@ test("TRDD-C26MQYB6: named remotes, local paths, push options and remote changes
   expect(judged(commands)).toEqual(commands.map((command) => [command, null]))
 })
 
-test("TRDD-3Q6FZ6FI, TRDD-C26MQYB6: long inputs are judged fast", { timeoutMs: 120_000 }, () => {
+timedTest("TRDD-3Q6FZ6FI, TRDD-C26MQYB6: long inputs are judged fast", { timeoutMs: 120_000 }, () => {
   const long = [
     "git push -u ".repeat(5000) + "x",
     "git push origin main; ".repeat(5000),
@@ -210,7 +210,7 @@ test("TRDD-3Q6FZ6FI, TRDD-C26MQYB6: long inputs are judged fast", { timeoutMs: 1
 })
 
 // TRDD-CU6RLUDP: each push head used to scan to the end of its command, so many push words in one command took quadratic time (20000 took 16.4 s). The repeated inputs must be judged in well under a second, and a flag after them must still be read.
-test("TRDD-CU6RLUDP: a command of many repeated push or reset words is judged in under a second, and its flags are still read", { timeoutMs: 120_000 }, () => {
+timedTest("TRDD-CU6RLUDP: a command of many repeated push or reset words is judged in under a second, and its flags are still read", { timeoutMs: 120_000 }, () => {
   const cases: Array<[string, string | null]> = [
     ["git push ".repeat(20000), null],
     ["git push ".repeat(20000) + "--force", "force-push"],

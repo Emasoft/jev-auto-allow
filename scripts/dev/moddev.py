@@ -372,7 +372,7 @@ def cmd_blockers(args):
 def cmd_check(args):
     args.files, args.no_judge = [], False
     tests = cmd_test(args)
-    own = subprocess.run([sys.executable, str(REPO / "tests" / "moddev-denials.test.py")]).returncode
+    own = max(subprocess.run([sys.executable, str(REPO / "tests" / name)]).returncode for name in ("moddev-denials.test.py", "moddev-sync.test.py"))
     return cmd_blockers(args) or tests or own
 
 
@@ -386,6 +386,32 @@ def fresh_history_for_empty_remote(clone):
     git("branch", backup, repo=clone)
     git("update-ref", "-d", "HEAD", repo=clone)
     print("the public repository is empty, so this export is its first commit; the earlier commits of the clone stay on branch " + backup)
+
+
+# The files that carry the mod version in the source. publish.py bumps the version only in the release clone, so without this the source stays behind and the next release refuses (TRDD-YGBE7R57).
+VERSION_FILES = (
+    (".claude-plugin/plugin.json", r'("version":\s*")[^"]+(")'),
+    ("README.md", r"(img\.shields\.io/badge/version-)[^-]+(-blue)"),
+    ("pyproject.toml", r'(?m)^(version\s*=\s*")[^"]+(")'),
+)
+
+
+def sync_source_version(clone):
+    """After a published release, write the published version into the three source files, one commit per file."""
+    version = json.loads((clone / ".claude-plugin" / "plugin.json").read_text())["version"]
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        sys.exit("the release IS published, but the release clone has an odd version {!r}; the source version was not synced (fix the three version fields by hand)".format(version))
+    for name, pattern in VERSION_FILES:
+        path = REPO / name
+        text = path.read_text()
+        new, count = re.subn(pattern, lambda m: m.group(1) + version + m.group(2), text, count=1)
+        if not count:
+            sys.exit("the release IS published, but no version field was found in {}; the source version was not synced (fix the three version fields by hand)".format(name))
+        if new != text:
+            path.write_text(new)
+            git("add", "--", name, repo=REPO)
+            git("commit", "-q", "-m", "chore: sync the source version to the published {} ({}, TRDD-YGBE7R57)".format(version, name), "--", name, repo=REPO)
+            print("synced {} to {}".format(name, version))
 
 
 def cmd_release(args):
@@ -426,6 +452,8 @@ def cmd_release(args):
     if done.returncode:
         bad = [line for line in log.read_text(errors="replace").splitlines() if re.search(r"(?i)\b(fail|failed|error|refus|blocked|critical|major)", line)]
         print("\n".join(bad))
+    elif args.publish:
+        sync_source_version(clone)
     return done.returncode
 
 

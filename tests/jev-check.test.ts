@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
-import { fastestMs } from './timing.js'
+import { nowMs, fastestMs, timedTest } from './timing.js'
 import { RADIUS_ENTRIES_MAX } from '../hooks/blast-radius.js'
 import {
   buildEvidence,
@@ -120,6 +120,7 @@ type JevFixture = {
   observation?: 'capped' | 'omitted' | 'unreadable' | 'stat-missing'
   verdict?: { decision?: 'ask' | 'deny' | 'allow'; reason?: string; plugin?: string; hook?: string; setting?: string; rule?: string }
   processRefusal?: string
+  timeoutsFirst?: number
 }
 
 // What the shield library touched in the engine ('hookEnv' or the argv[0] of a process run); a test that proves the library was not reached empties it first.
@@ -196,6 +197,7 @@ function stubJevKit(on: On, decide = DENY_ANSWER, verdict: 'ask' | 'deny' | 'all
       return { value: { exitCode: 0, stdout: JSON.stringify({ t, h: { rule: hits } }) + '\n', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
     }
     calls.push({ argv: [...e.argv], stdin: e.init?.stdin ?? '', timeoutMs: e.init?.timeoutMs })
+    if (calls.length <= (fixture.timeoutsFirst ?? 0)) return { deny: 'llm-ext timed out after 240000ms' }
     if (fixture.processRefusal !== undefined) return { deny: fixture.processRefusal }
     return { value: { ...decide, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -495,10 +497,19 @@ for (const [name, answer, fixture, cause] of [
     const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
     expect([verdict.decision, verdict.reason]).toEqual(['deny', expect.stringContaining(cause)])
     expect(verdict.reason).not.toContain('SENTINEL')
-    // Was [60000]: a Bash command now takes two parallel runs, each under the same limit.
-    expect(calls.map(call => call.timeoutMs)).toEqual([240000, 240000])
+    // Was [60000]: a Bash command now takes two parallel runs, each under the same limit. A timeout starts a new run, 3 attempts in all, so it counts 3 runs per run.
+    expect(calls.map(call => call.timeoutMs)).toEqual(Array(name === 'a timeout' ? 6 : 2).fill(240000))
   })
 }
+
+// Owner order 2026-12-17: a frozen or starved host kills a Jev run with no fault of Jev; the mod waits for it and runs again. Both parallel first runs time out, the two second runs answer.
+test('a Jev run that times out is run again, and the later answer decides', async ($, on) => {
+  const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, [], { timeoutsFirst: 2 })
+  await $.command.run(slash('on'))
+  const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
+  expect(verdict.decision).toBe('allow')
+  expect(calls.length).toBe(4)
+})
 
 // WHY (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod. it simply deactivate itself", and the owner IRON RULE of the same day: the mod answers every ask): with the library unusable, a Jev-on Bash ask gets NO Jev run and NO evidence leaves the machine; the mod answers like Jev off (the configured yes/no default), never null/ask, with one note naming a short fixed reason. Before this change the net alone redacted and Jev judged.
 test('with the shield library missing a Bash ask is answered by the configured default with no Jev run and one note; the library attempt still runs', async ($, on) => {
@@ -999,12 +1010,12 @@ test("git global options and rm long options do not hide a floor", () => {
 })
 
 // WHY: the git prefix runs synchronously on every Bash ask; a long run of value-taking options must not backtrack (disjoint branches keep the match linear). The bound is loose because CI hosts vary.
-test("a long run of -c, -C or --git-dir tokens, quoted values too, is floored as nothing and fast", { timeoutMs: 120_000 }, () => {
+timedTest("a long run of -c, -C or --git-dir tokens, quoted values too, is floored as nothing and fast", { timeoutMs: 120_000 }, () => {
   for (const option of [" -c", " -C", " --git-dir", ` -C "a"`, " -C 'a'"]) {
     const command = "git" + option.repeat(60) + " x"
-    const start = Date.now()
+    const start = nowMs()
     const hit = codeFloor("Bash", { command }, penv)
-    const ms = Date.now() - start
+    const ms = nowMs() - start
     expect([option, hit]).toEqual([option, null])
     expect([option, ms < 2500]).toEqual([option, true])
   }
@@ -1664,7 +1675,7 @@ test("TRDD-SICC8TLX item H: quoted mentions and plain uses stay quiet", () => {
 })
 
 // WHY (TRDD-SICC8TLX item H): the floor table and the word pass run synchronously on every Bash ask; the fork-bomb pattern must not go quadratic on a long word that never reaches a ( (anchor at a word start, name bounded at 64), the rm pattern not on a long run of rm words, and the rm word pass not on one rm with many operands (right-to-left tables, no slice per head). The bound is loose because CI hosts vary.
-test("TRDD-SICC8TLX item H: a long run of a, of rm words, or of rm operands is floored as nothing and fast", { timeoutMs: 120_000 }, () => {
+timedTest("TRDD-SICC8TLX item H: a long run of a, of rm words, or of rm operands is floored as nothing and fast", { timeoutMs: 120_000 }, () => {
   for (const command of ["a".repeat(100000) + "(", "a".repeat(100000) + " ( ) {", "rm ".repeat(50000) + "x", "rm " + "x ".repeat(50000), "f ".repeat(50000) + "(){ f|f"]) {
     const hit = codeFloor("Bash", { command }, penv)
     const ms = fastestMs(() => codeFloor("Bash", { command }, penv))
@@ -1674,7 +1685,7 @@ test("TRDD-SICC8TLX item H: a long run of a, of rm words, or of rm operands is f
 })
 
 // WHY (TRDD-SICC8TLX floor3): git takes -C<dir> and -c<k=v> attached, sudo can follow a slash or a backslash or be quoted, and the db-wipe test must read client and keyword on one line, in linear time.
-test("TRDD-SICC8TLX floor3: attached git -C/-c values, path or quoted sudo, db-wipe per line, and the timing", { timeoutMs: 120_000 }, () => {
+timedTest("TRDD-SICC8TLX floor3: attached git -C/-c values, path or quoted sudo, db-wipe per line, and the timing", { timeoutMs: 120_000 }, () => {
   const fires: Array<[string, string]> = [
     ["git -C/tmp push --force", "force-push"],
     ["git -c/tmp push --force", "force-push"],
@@ -1762,14 +1773,14 @@ test("TRDD-SICC8TLX T3-2: rm-system-root stays quiet on a prefix, a deeper path,
 })
 
 // WHY medians of several runs (measured 2026-12-05): one cold short run often reads 0 ms on a warm host, so the limit collapsed to the bare 200 ms floor while a real long run took 25-125 ms, and the test flaked under any load. WHY the comment above stays as it was: the ratio reasoning is unchanged; only the sampling and the floor are.
-test("TRDD-SICC8TLX T3-1/T3-2: the new rm checks stay linear on long commands", { timeoutMs: 120_000 }, () => {
+timedTest("TRDD-SICC8TLX T3-1/T3-2: the new rm checks stay linear on long commands", { timeoutMs: 120_000 }, () => {
   const medians = (command: string): [unknown, number] => {
     const runs: number[] = []
     let hit: unknown = undefined
     for (let run = 0; run < 5; run++) {
-      const start = Date.now()
+      const start = nowMs()
       hit = codeFloor("Bash", { command }, penv)
-      runs.push(Date.now() - start)
+      runs.push(nowMs() - start)
     }
     runs.sort((a, b) => a - b)
     return [hit, runs[2]!]
@@ -1861,7 +1872,7 @@ test("floor gaps A: $IFS spellings and glued empty substitutions are read as spa
 })
 
 // WHY (A): the flattening is two single-pass regexes; a long run of glued empty substitutions or of $IFS must stay linear (this table runs synchronously on every Bash ask). The bound is loose because CI hosts vary.
-test("floor gaps A: a long run of glued empty substitutions or $IFS words is floored as nothing and fast", { timeoutMs: 120_000 }, () => {
+timedTest("floor gaps A: a long run of glued empty substitutions or $IFS words is floored as nothing and fast", { timeoutMs: 120_000 }, () => {
   for (const command of ["r$(true)".repeat(20000) + "m", "r$IFS".repeat(20000) + "m", "x`".repeat(20000), "$( ".repeat(20000), "a${IFS".repeat(20000)]) {
     const hit = floorOf(command)
     const ms = fastestMs(() => floorOf(command))
@@ -1905,7 +1916,7 @@ test("floor gaps B: a literal script piped or here-string fed into a shell gets 
 })
 
 // WHY (B): the new pipe bookkeeping and the literal-script pass run on every Bash ask; many pipes and many shell words must stay linear.
-test("floor gaps B: long pipelines and long shell words stay fast", { timeoutMs: 120_000 }, () => {
+timedTest("floor gaps B: long pipelines and long shell words stay fast", { timeoutMs: 120_000 }, () => {
   // WHY no run of bare shell words here: the older shell -c lookup in quotedFloor is quadratic in the number of shell words of one command. Measured once on the base commit (git archive HEAD, under load): sh repeated 5000 times 214 ms, repeated 20000 times 9350 ms. This test does not own it.
   for (const command of ["echo x | sh | ".repeat(20000) + "cat", "echo x | sh <<< x ".repeat(20000), "env sudo ".repeat(20000) + "x", "echo \x27a\x27 | sh -c ".repeat(5000)]) {
     const ms = fastestMs(() => floorOf(command))
@@ -1938,7 +1949,7 @@ test("floor gaps C: find over the root, the home or a system folder that deletes
 })
 
 // WHY (C): the find tables are one pass and a prefix count; many find words, a long option run or many -exec words must stay linear.
-test("floor gaps C: many find words, option words or exec words stay fast", { timeoutMs: 120_000 }, () => {
+timedTest("floor gaps C: many find words, option words or exec words stay fast", { timeoutMs: 120_000 }, () => {
   for (const command of ["find / ".repeat(30000), "find -D ".repeat(30000) + "x", "find -H ".repeat(30000) + "/", "find / " + "-exec env ".repeat(30000), "find / -exec sudo -exec sudo ".repeat(10000), "find ".repeat(50000) + "-delete"]) {
     const ms = fastestMs(() => floorOf(command))
     expect([command.slice(0, 12), ms < 10000]).toEqual([command.slice(0, 12), true])
@@ -1967,10 +1978,10 @@ test("a script fed on stdin with an argument sends the stdin line to Jev; a scri
 })
 
 // SGQ1V1U7: the sudo floor regex restarted at every newline and then scanned all the whitespace after it, so a long blank run froze the permission hook. The input ends in a sudo that does not match: without the word, the plugin test runtime answers fast even with the old regex and the test proves nothing. The last row is the control: the floor still fires after such a run.
-test("floor: a long run of newlines is read in linear time", () => {
+timedTest("floor: a long run of newlines is read in linear time", { timeoutMs: 120_000 }, () => {
   const blank = " \n".repeat(120000)
-  const started = Date.now()
+  const started = nowMs()
   codeFloor("Bash", { command: "ls" + blank + "x /tmp/sudo_notes" }, penv)
-  expect(Date.now() - started).toBeLessThan(2500)
+  expect(nowMs() - started).toBeLessThan(2500)
   expect(codeFloor("Bash", { command: "ls" + blank + "  " + ["", "usr", "bin", "sudo"].join("/") + " true" }, penv)).toBe("sudo")
 })

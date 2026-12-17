@@ -2,7 +2,7 @@
 import { expect, test } from "claude-code/testing"
 import { codeFloor } from "../hooks/logic.js"
 import type { PathEnv } from "../hooks/logic.js"
-import { fastestMs } from "./timing.js"
+import { fastestMs, timedTest } from "./timing.js"
 
 const env: PathEnv = { cwd: "/work/app", root: "/work/app", realRoot: "/work/app", rootResolved: true, home: "/Users/dev", roots: new Set(["Users", "tmp", "usr", "work"]) }
 const floorOf = (command: string) => codeFloor("Bash", { command }, env)
@@ -36,7 +36,7 @@ test("escaped quotes, escaped spaces and an exec path do not hide a push", () =>
   expect(got).toEqual(cases)
 })
 
-test("a long run of git words is judged fast", { timeoutMs: 120_000 }, () => {
+timedTest("a long run of git words is judged fast", { timeoutMs: 120_000 }, () => {
   for (const command of ["git ".repeat(20000) + "push", "git -c a=b ".repeat(5000) + "status"]) {
     const ms = fastestMs(() => floorOf(command))
     expect(ms).toBeLessThan(3000)

@@ -3,6 +3,7 @@
 import { expect, test } from "claude-code/testing"
 import type { On } from "claude-code"
 import { foldersNamed, isDiscardCommand, refusalAfterHookFailure, SNAPSHOT_SCRIPT } from "../hooks/snapshot.js"
+import { nowMs, timedTest } from "./timing.js"
 
 const HOME = "/Users/fixture-user"
 const NAME_OF_SNAPSHOT_REASON = "could not save a git snapshot"
@@ -172,12 +173,12 @@ test("isDiscardCommand: git checkout, restore, switch, stash drop, clear, pop, -
   for (const command of no) expect([command, isDiscardCommand(command)]).toEqual([command, false])
 })
 
-test("isDiscardCommand: a very long command is read in linear time", () => {
-  const start = performance.now()
+timedTest("isDiscardCommand: a very long command is read in linear time", { timeoutMs: 120_000 }, () => {
+  const start = nowMs()
   expect(isDiscardCommand("git ".repeat(50_000))).toBe(false)
   expect(isDiscardCommand("zip -".repeat(50_000))).toBe(false)
   expect(isDiscardCommand("zip -" + "m".repeat(200_000) + "1")).toBe(false)
-  expect(performance.now() - start).toBeLessThan(1_000)
+  expect(nowMs() - start).toBeLessThan(1_000)
 })
 
 test("snapshot: a command the mod refuses makes no sh call", async ($, on) => {
@@ -281,12 +282,12 @@ test("foldersNamed: the folders named after cd, pushd and -C, each read against 
   expect(foldersNamed(twelve, "/w", "/h")).toHaveLength(8)
 })
 
-test("foldersNamed: a 200000-character command is read in under a second", () => {
-  const start = performance.now()
+timedTest("foldersNamed: a 200000-character command is read in under a second", { timeoutMs: 120_000 }, () => {
+  const start = nowMs()
   expect(foldersNamed("cd ".repeat(66_666) + "x", "/w", "/h").length).toBeLessThanOrEqual(8)
   expect(foldersNamed("cd" + " ".repeat(200_000), "/w", "/h")).toEqual([])
   expect(foldersNamed("cd " + "a".repeat(200_000), "/w", "/h")).toHaveLength(1)
-  expect(performance.now() - start).toBeLessThan(1_000)
+  expect(nowMs() - start).toBeLessThan(1_000)
 })
 
 test("snapshot: a folder named by cd inside the project is handed to the script too", async ($, on) => {

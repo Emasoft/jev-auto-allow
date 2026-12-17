@@ -2,7 +2,7 @@ import { expect, test } from 'claude-code/testing'
 import type { EngineInterface } from 'claude-code'
 import { blastRadius, capLines, mentionsUnreadRemoval, parseRemoval, RADIUS_STRICT } from '../hooks/blast-radius.js'
 import type { RadiusOptions } from '../hooks/blast-radius.js'
-import { fastestMs, fastestMsAsync } from './timing.js'
+import { nowMs, fastestMs, fastestMsAsync, timedTest } from './timing.js'
 
 // --- the pure parser: no $, no I/O ---
 
@@ -778,15 +778,15 @@ test('review: a removal run through docker exec or kubectl exec prints the conta
   }
 })
 
-test('review: repeated remote heads are parsed in linear time', () => {
+timedTest('review: repeated remote heads are parsed in linear time', { timeoutMs: 120_000 }, () => {
   // WHY (batch 2): the old timed input ended in `rm -rf x`, which returns at the first remote head and never ran the path that was once exponential; these two inputs repeat the remote head 30 times with no removal behind it. One call warms the parser up first.
   parseRemoval('x')
-  const t0 = performance.now()
+  const t0 = nowMs()
   expect(parseRemoval('ssh '.repeat(30) + 'x').isRemoval).toBe(false)
-  expect(performance.now() - t0).toBeLessThan(250)
-  const t1 = performance.now()
+  expect(nowMs() - t0).toBeLessThan(250)
+  const t1 = nowMs()
   expect(parseRemoval('docker exec '.repeat(30) + 'ls').isRemoval).toBe(false)
-  expect(performance.now() - t1).toBeLessThan(250)
+  expect(nowMs() - t1).toBeLessThan(250)
 })
 
 test('review: a redirect that can create the target means the removal is not the lone command; harmless redirects do not', async () => {
@@ -842,11 +842,11 @@ test("C5: a bracket the matcher cannot translate is strict and never counted as 
   }
 })
 
-test("C5: nine stars on a 60-character name finish in under 250 ms (H6)", async () => {
+timedTest("C5: nine stars on a 60-character name finish in under 250 ms (H6)", { timeoutMs: 120_000 }, async () => {
   const tree = fakeFs({ "/work": [ent("a".repeat(60))] })
-  const started = performance.now()
+  const started = nowMs()
   const out = await blastRadius(tree, "rm -f " + "*a".repeat(8) + "*b", opts)
-  expect(performance.now() - started).toBeLessThan(250)
+  expect(nowMs() - started).toBeLessThan(250)
   expect(out).toContain("empty or missing")
 })
 
@@ -1229,7 +1229,7 @@ test("C1: a removal with no operand line prints the target line, never a header-
   for (const command of ["rm -rf", "rm", "shred -n3", "rm -rf --"]) expect([command, await blastRadius($, command, opts)]).toEqual([command, HEAD + "\n" + TARGET_LINE])
 })
 
-test("C1: the mention scan is linear on long text", { timeoutMs: 60_000 }, () => {
+timedTest("C1: the mention scan is linear on long text", { timeoutMs: 60_000 }, () => {
   parseRemoval("echo clean")
   const long = [" ".repeat(50000) + "remove", "git " + "remove ".repeat(20000), "worktree ".repeat(10000) + "remove", "echo clean ".repeat(10000) + "git"]
   // WHY 1250 ms (batch 3b, raised 5x from 250 ms on 2026-12-11 for a host at load 60 to 100): measured on the orchestrator machine, the quadratic form of this regex took 8980 ms on the first input and the linear form 8.8 ms; 1250 ms is far from both, so load does not flake it and a quadratic regression still fails.
@@ -1317,12 +1317,12 @@ test("audit 6: identical remarks are printed once and a cut can never drop the s
   expect(capLines(["a", "b"])).toEqual(["a", "b"])
 })
 
-test("audit 7: the redirect test is linear on a long digit run", { timeoutMs: 60_000 }, async () => {
+timedTest("audit 7: the redirect test is linear on a long digit run", { timeoutMs: 60_000 }, async () => {
   // WHY 12000 (the largest command that reaches blastRadius) and 80000 digits, limit 4000 ms: the quadratic form costs about 0.15 s at 12000 and seconds at 80000 (about 6.7 s by the square law from 0.15 s); the margin keeps a loaded machine from flaking the row. Raised 4x from 1000 ms on 2026-12-11 (host load 60 to 100), not 5x, so it stays under that quadratic cost.
   for (const digits of [12000, 80000]) {
-    const t0 = performance.now()
+    const t0 = nowMs()
     await blastRadius($, "rm x; echo " + "1".repeat(digits), opts)
-    expect([digits, performance.now() - t0 < 4000]).toEqual([digits, true])
+    expect([digits, nowMs() - t0 < 4000]).toEqual([digits, true])
   }
   expect(await blastRadius($, "rm -rf build 2>&1", opts)).toBe(await blastRadius($, "rm -rf build", opts))
 })
@@ -1340,7 +1340,7 @@ test("audit quiet rows: ordinary commands are not made strict by the audit fixes
   for (const command of ["ls", "echo $HOME"]) expect([command, await blastRadius(real, command, opts)]).toEqual([command, ""])
 })
 
-test("audit 4: case-changing expansions are obfuscation forms, and the command-word tests are linear on a long word", { timeoutMs: 240_000 }, async () => {
+timedTest("audit 4: case-changing expansions are obfuscation forms, and the command-word tests are linear on a long word", { timeoutMs: 240_000 }, async () => {
   for (const command of ["${RM,,} dist", "${X^^} a", "${X@L} a"]) {
     const radius = await blastRadius($, command, opts)
     expect([command, RADIUS_STRICT.test(radius)]).toEqual([command, true])

@@ -31,6 +31,7 @@ import {
   DECISION_RING_MAX,
   EVIDENCE_CAP,
   failedCheckAnswer,
+  firedAfterFreeze,
   floorDenyReason,
   FULL_CONTENT_DEFAULT,
   gapFloor,
@@ -728,20 +729,25 @@ type CommandJudgment = JevRun | { kind: "inactive"; why: string }
 const JEV_FAILED_WHY = `jev-auto-allow could not confirm this call is safe (Jev gave no usable verdict).`
 // WHY 240 s, raised from 60 s (owner 2026-12-11, overloaded host): llm-ext is a node CLI plus a network call, both slow under load; the two runs are parallel, so they share it. Sized with GIT_QUERY_TIMEOUT_MS against the 20-minute $ limit of tool.check.
 const JEV_TIMEOUT_MS = 240_000
+const JEV_ATTEMPTS = 3
 const JEV_TIMEOUT_WHY = "jev-auto-allow could not confirm this call is safe (Jev timed out)."
 const JEV_UNAVAILABLE_WHY = "jev-auto-allow could not confirm this call is safe (Jev was unavailable)."
 
 // One Jev decide run over already-redacted evidence (judgeCommand needs two that both allow, judgeTool one). WHY one helper: the Bash command path and the other-tool path must apply the same allow conditions per run (USER answer 2026-12-06 "Jev judges all, its yes counts"): selected allow, p(allow) >= JEVS_STRICT_FLOOR (measured with earlier request wordings only; the shipped text is not yet retested, see POLICY_PRIORITIES and TOOL_PRIORITIES in logic.ts), p(allow) > p(deny), no secret in the evidence. Everything else denies; an abstain is turned into a deny by decideAsk.
 async function runJevDecide($: EngineInterface, stdin: string, secret: boolean, what: string): Promise<JevRun> {
   // Keep the active classifier profile. Never surface process output or exceptions: they may carry request data or provider diagnostics.
-  const started = Date.now()
-  let result: Awaited<ReturnType<typeof $.process.run>>
-  try {
-    result = await $.process.run(["llm-ext", "classify", "decide", "--json"], { stdin, timeoutMs: JEV_TIMEOUT_MS })
-  } catch (error) {
-    // A child past its time is killed and the call rejects, as it does when llm-ext cannot start.
-    const timedOut = Date.now() - started >= JEV_TIMEOUT_MS || /time(?:d)?[ -]?out/i.test(String(error))
-    return { kind: "abstain", why: timedOut ? JEV_TIMEOUT_WHY : JEV_UNAVAILABLE_WHY }
+  // WHY a retry on a timeout (owner order 2026-12-17: when the system is frozen or unresponsive the mod waits quietly and, once it answers again, retries and completes its job): a run past JEV_TIMEOUT_MS is killed, and a frozen or starved host kills it with no fault of Jev, so a timeout starts a new run, up to JEV_ATTEMPTS in all (3 x 240 s = 12 minutes, inside the 18-minute CHECK_DEADLINE_MS). A start failure or a non-zero exit is not retried: it would fail the same way at once.
+  let result: Awaited<ReturnType<typeof $.process.run>> | undefined
+  for (let attempt = 1; result === undefined; attempt++) {
+    const started = Date.now()
+    try {
+      result = await $.process.run(["llm-ext", "classify", "decide", "--json"], { stdin, timeoutMs: JEV_TIMEOUT_MS })
+    } catch (error) {
+      // A child past its time is killed and the call rejects, as it does when llm-ext cannot start.
+      const timedOut = Date.now() - started >= JEV_TIMEOUT_MS || /time(?:d)?[ -]?out/i.test(String(error))
+      if (timedOut && attempt < JEV_ATTEMPTS) continue
+      return { kind: "abstain", why: timedOut ? JEV_TIMEOUT_WHY : JEV_UNAVAILABLE_WHY }
+    }
   }
   if (result.exitCode !== 0) return { kind: "abstain", why: JEV_UNAVAILABLE_WHY }
   if (result.isStdoutTruncated) return { kind: "abstain", why: JEV_FAILED_WHY }
@@ -1182,12 +1188,38 @@ const CHECK_DEADLINE_MS = 1_080_000
 // Runs `work` against a $.clock.after timer: its value, or late when the timer fired first. The work is not stopped, it runs on abandoned, so what it settles after that must keep and record nothing (the late flag of the tool.check hook).
 // WHY $.clock.after and not $.clock.sleep: an awaited sleep is the hook's own time (engine docs, Limits), a pending timer is not; measured with claude plugin test on 2.1.345: with a timer or a sleep pending, 3 s inside a $ call used 0 ms of the hook's own budget.
 // WHY no deadline when the timer cannot be armed: a throw here would deny every call; the .catch of the hook still answers for a hook the engine drops. The arming failure is logged. Residual: a timer a hook refuses does not throw (measured in claude plugin test), never fires and is not noticed; the check then runs with no deadline of its own.
+// WHY a freeze is not a deadline (owner order 2026-12-17: a frozen or unresponsive host makes the mod wait quietly and finish its job once the host answers; TRDD-ZOEYK9W5): the timer is wall-clock, so after a freeze it fires late all at once and would answer the fail-closed deny for work that never got a turn. When the timer fires more than FREEZE_SLACK_MS after the moment it was due, the host was not running: the wait starts again for the full time. A hung service fires on time and still meets the deadline. Without a readable clock the first fire answers, as before.
 async function beforeDeadline<T>($: EngineInterface, ms: number, work: () => Promise<T>): Promise<{ late: false; value: T } | { late: true }> {
   let fire: () => void = () => {}
   const deadline = new Promise<{ late: true }>(resolve => { fire = () => resolve({ late: true }) })
   let timer: Timer | undefined
+  let finished = false
+  let due = Number.NaN
+  const onFire = async (): Promise<void> => {
+    let now = Number.NaN
+    try {
+      now = await $.clock.now()
+    } catch {
+      // No readable clock: the fire answers.
+    }
+    if (!finished && firedAfterFreeze(now, due)) {
+      due = now + ms
+      try {
+        timer = $.clock.after(ms, onFire)
+        return
+      } catch {
+        // Cannot wait again: the fire answers.
+      }
+    }
+    fire()
+  }
   try {
-    timer = $.clock.after(ms, () => fire())
+    try {
+      due = (await $.clock.now()) + ms
+    } catch {
+      due = Number.NaN
+    }
+    timer = $.clock.after(ms, onFire)
   } catch (error) {
     timer = undefined
     // WHY its own try: a log that throws must not turn a missing timer into a deny.
@@ -1201,7 +1233,8 @@ async function beforeDeadline<T>($: EngineInterface, ms: number, work: () => Pro
   try {
     return await Promise.race([work().then(value => ({ late: false as const, value })), deadline])
   } finally {
-    timer.cancel()
+    finished = true
+    timer?.cancel()
   }
 }
 

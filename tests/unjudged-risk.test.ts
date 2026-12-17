@@ -4,6 +4,7 @@ import { expect, test } from "claude-code/testing"
 import type { On } from "claude-code"
 import { unjudgedRisk } from "../hooks/logic.js"
 import type { PathEnv } from "../hooks/logic.js"
+import { nowMs, timedTest } from "./timing.js"
 
 const HOME = "/Users/fixture-user"
 const ROOT = "/repo-risk"
@@ -163,13 +164,13 @@ test("documented gaps: a path held in a variable and an interpreter that builds 
   expect(bashRisk("python3 -c \"import os; print(open(os.path.expanduser(chr(126)) + chr(47) + chr(46) + \x27ssh\x27).read())\"")).toBeNull()
 })
 
-test("a long command stays fast", () => {
-  const started = Date.now()
+timedTest("a long command stays fast", { timeoutMs: 120_000 }, () => {
+  const started = nowMs()
   expect(bashRisk("cat " + "a ".repeat(20000) + "> /tmp/out")).toBeNull()
   expect(bashRisk("rm " + "x ".repeat(20000))).toBeNull()
   expect(bashRisk("cat a; ".repeat(20000))).toBeNull()
   // A smoke bound, not a proof of linearity. Measured 2026-12-10 with bun, idle: 80000 words in one command 214 ms, 80000 commands 637 ms (roughly linear from 10000); this whole test took 3.05 s once under load, and jev-check timing tests ran up to 17 s under the same load. 10000 ms leaves room for load.
-  expect(Date.now() - started).toBeLessThan(10000)
+  expect(nowMs() - started).toBeLessThan(10000)
 })
 
 // --- decideAsk at tool.check ---

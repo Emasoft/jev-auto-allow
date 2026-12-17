@@ -740,6 +740,12 @@ export function failedCheckAnswer(decision: string | undefined, removal: boolean
   return "decision"
 }
 
+// A wall-clock timer that fires long after the moment it was due means the host was frozen or starved, not that the work it guards ran out of time (owner order 2026-12-17; TRDD-ZOEYK9W5). WHY false on an unreadable clock: with no way to tell, the timer answers as it always did.
+export const FREEZE_SLACK_MS = 120_000
+export function firedAfterFreeze(now: number, due: number): boolean {
+  return Number.isFinite(now) && Number.isFinite(due) && now - due > FREEZE_SLACK_MS
+}
+
 // Orchestrator correction 2026-12-06: the nudge offers "a different way", so a hard floor deny adds right after it that a different way must not do the same forbidden thing.
 export const FLOOR_NO_BYPASS =
   "This is a hard safety rule: a different way must not do the same forbidden thing. Do not force-push, delete, or change settings through another tool, API, script or interpreter."
