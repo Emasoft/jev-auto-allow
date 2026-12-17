@@ -24,7 +24,7 @@ def make(root, version):
 
 
 def commits(repo):
-    return int(subprocess.run(["git", "-C", str(repo), "rev-list", "--count", "HEAD"], capture_output=True, text=True, check=True).stdout)
+    return int(subprocess.run([moddev.exe("git"), "-C", str(repo), "rev-list", "--count", "HEAD"], capture_output=True, text=True, check=True).stdout)
 
 
 with tempfile.TemporaryDirectory() as tmp:
@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
     make(repo, "0.3.1")
     make(clone, "0.3.3")
     for step in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "init"]):
-        subprocess.run(["git", "-C", str(repo), *step], check=True, capture_output=True)
+        subprocess.run([moddev.exe("git"), "-C", str(repo), *step], check=True, capture_output=True)
     moddev.REPO = repo
     before = commits(repo)
     moddev.sync_source_version(clone)
