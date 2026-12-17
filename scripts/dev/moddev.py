@@ -401,14 +401,22 @@ def sync_source_version(clone):
     version = json.loads((clone / ".claude-plugin" / "plugin.json").read_text())["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         sys.exit("the release IS published, but the release clone has an odd version {!r}; the source version was not synced (fix the three version fields by hand)".format(version))
+    old = {}
+    new = {}
     for name, pattern in VERSION_FILES:
-        path = REPO / name
-        text = path.read_text()
-        new, count = re.subn(pattern, lambda m: m.group(1) + version + m.group(2), text, count=1)
+        old[name] = (REPO / name).read_text()
+        new[name], count = re.subn(pattern, lambda m: m.group(1) + version + m.group(2), old[name], count=1)
         if not count:
             sys.exit("the release IS published, but no version field was found in {}; the source version was not synced (fix the three version fields by hand)".format(name))
-        if new != text:
-            path.write_text(new)
+    # Each write names its file as a literal. A path computed from a loop variable has an unresolved final component, which the CPV RC-164 gate refuses (it cannot prove that no script lands in the plugin tree). These three names are data files, so the gate has nothing to refuse.
+    if new[".claude-plugin/plugin.json"] != old[".claude-plugin/plugin.json"]:
+        (REPO / ".claude-plugin" / "plugin.json").write_text(new[".claude-plugin/plugin.json"])
+    if new["README.md"] != old["README.md"]:
+        (REPO / "README.md").write_text(new["README.md"])
+    if new["pyproject.toml"] != old["pyproject.toml"]:
+        (REPO / "pyproject.toml").write_text(new["pyproject.toml"])
+    for name, _pattern in VERSION_FILES:
+        if new[name] != old[name]:
             git("add", "--", name, repo=REPO)
             git("commit", "-q", "-m", "chore: sync the source version to the published {} ({}, TRDD-YGBE7R57)".format(version, name), "--", name, repo=REPO)
             print("synced {} to {}".format(name, version))
