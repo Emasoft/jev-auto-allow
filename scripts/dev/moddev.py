@@ -397,7 +397,7 @@ VERSION_FILES = (
 
 
 def sync_source_version(clone):
-    """After a published release, write the published version into the three source files, one commit per file."""
+    """After a published release, write the published version into the three source files and refresh uv.lock, one commit per file."""
     version = json.loads((clone / ".claude-plugin" / "plugin.json").read_text())["version"]
     if not re.fullmatch(r"\d+\.\d+\.\d+", version):
         sys.exit("the release IS published, but the release clone has an odd version {!r}; the source version was not synced (fix the three version fields by hand)".format(version))
@@ -415,11 +415,20 @@ def sync_source_version(clone):
         (REPO / "README.md").write_text(new["README.md"])
     if new["pyproject.toml"] != old["pyproject.toml"]:
         (REPO / "pyproject.toml").write_text(new["pyproject.toml"])
-    for name, _pattern in VERSION_FILES:
-        if new[name] != old[name]:
-            git("add", "--", name, repo=REPO)
-            git("commit", "-q", "-m", "chore: sync the source version to the published {} ({}, TRDD-YGBE7R57)".format(version, name), "--", name, repo=REPO)
-            print("synced {} to {}".format(name, version))
+    changed = [name for name, _pattern in VERSION_FILES if new[name] != old[name]]
+    # uv.lock repeats the version of pyproject.toml. uv writes it: a regex here would hit the version of the first package listed. It stayed stale after 0.3.3 and 0.3.4. --offline only stops network use: a changed dependency list can still rewrite other entries, and they land in this commit.
+    lock = REPO / "uv.lock"
+    if lock.is_file():
+        before = lock.read_text()
+        done = subprocess.run([exe("uv"), "lock", "--offline", "--directory", str(REPO)], capture_output=True, text=True)
+        if done.returncode:
+            print("uv lock failed, so uv.lock was not synced; run it by hand\n" + done.stderr)
+        elif lock.read_text() != before:
+            changed.append("uv.lock")
+    for name in changed:
+        git("add", "--", name, repo=REPO)
+        git("commit", "-q", "-m", "chore: sync the source version to the published {} ({}, TRDD-YGBE7R57)".format(version, name), "--", name, repo=REPO)
+        print("synced {} to {}".format(name, version))
 
 
 def cmd_release(args):

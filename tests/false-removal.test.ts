@@ -26,3 +26,24 @@ test("issue 1: a removal inside those forms is still read", () => {
   ]
   expect(loud.filter((command) => !removal(command))).toEqual([])
 })
+
+test("issue 1: a comparison in arithmetic with a nested command is not a redirect", () => {
+  const quiet = [
+    "echo $(( $(date +%s)>3?1:0 ))",
+    "n=$(($(nproc)>4?4:1))",
+    "n=$((\"$first\">3?first-3:1))",
+    "echo $(( `date +%s`>3?1:0 ))",
+    "cat <<EOF\n$(( $(nproc)>4?4:1 ))\nEOF",
+  ]
+  expect(quiet.filter(removal)).toEqual([])
+})
+
+test("issue 1: what arithmetic runs is still read", () => {
+  const loud = [
+    "echo $(( $(git clean -fdx)>3 ))",
+    "echo $(( `git clean -fdx`>3 ))",
+    "echo $(( $(echo \")\"; git clean -fdx)>3 ))",
+    "echo $(( $(a #)\ngit clean -fdx)>3 ))",
+  ]
+  expect(loud.filter((command) => !removal(command))).toEqual([])
+})

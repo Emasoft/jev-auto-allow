@@ -1468,7 +1468,7 @@ function parseSegment(result: RmParse, text: string, depth: number, cd: CdState,
   const inTextSub = (at: number) => textSubs.some((sub) => at >= sub.start && at < sub.start + sub.body.length + 3)
   if (mentionOffsets(text).some((at) => !read(at) && !(textOnly && !inHead(at) && !inSub(at) && (!live || inTextSub(at))))) result.unread = true
   // WHY (C1 substitution bodies): a $( ) or backtick body runs, so it is parsed (depth + 1, at most two levels like a bash -c payload) to give its removal an operand line; its mention stays unread above, because the substitution runs before the command around it and the radius alone must not read as the whole picture. Bodies inside a span already read (a payload that gets its own pass, a segment described by one strict line) are skipped.
-  if (depth < 2) for (const sub of subs) if (!read(sub.start) && !textSubs.includes(sub) && !isArithmetic(sub.body)) parseInto(result, sub.body, depth + 1, cd)
+  if (depth < 2) for (const sub of subs) if (!read(sub.start) && !textSubs.includes(sub)) for (const command of commandsIn(sub.body)) parseInto(result, command, depth + 1, cd)
   return wasCd
 }
 
@@ -1711,7 +1711,7 @@ function parseInto(result: RmParse, command: string, depth: number, start: CdSta
     } else if (!doc.quoted) {
       for (const sub of substitutionBodies(body, false)) {
         if (mentionOffsets(sub.body).length > 0) result.unread = true
-        if (depth < 2) parseInto(result, sub.body, depth + 1, start)
+        if (depth < 2) for (const command of commandsIn(sub.body)) parseInto(result, command, depth + 1, start)
       }
     }
   }
@@ -1776,6 +1776,18 @@ function isArithmetic(body: string): boolean {
     else if (body[i] === ")" && --open === 0) return i === body.length - 1
   }
   return false
+}
+
+// What a substitution body runs. For $(( ... )) that is only the commands nested in it: parsed as a command, its ">" comparison read as a truncating redirect (issue #1). Only simple nested forms are taken out, a $( ) or backtick with no paren, quote, backslash, ";", "|", "&", redirect, "#" or newline, and a quoted plain variable; the rest must then pass isArithmetic. Anything else is parsed whole, as before: guessing where a nested body ends could skip a command.
+function commandsIn(body: string): string[] {
+  const nested: string[] = []
+  const rest = body
+    .replace(/\$\(([^()"\x27`\\;|&<>#\n]*)\)|`([^()"\x27`\\;|&<>#\n$]*)`/g, (_all, dollar?: string, tick?: string) => {
+      nested.push(dollar ?? tick ?? "")
+      return "0"
+    })
+    .replace(/"\$[A-Za-z_]\w*"/g, "0")
+  return isArithmetic(rest) && mentionOffsets(body).length === 0 ? nested : [body]
 }
 
 export function parseRemoval(command: string): RmParse {

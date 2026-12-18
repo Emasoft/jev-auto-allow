@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""moddev.py release writes the published version back into the three source files, one commit each, and does nothing when they already match. Run: python3 tests/moddev-sync.test.py"""
+"""moddev.py release writes the published version back into the three source files and uv.lock, one commit each, and does nothing when they already match. Run: python3 tests/moddev-sync.test.py"""
 
 import json
 import os
@@ -27,18 +27,23 @@ def commits(repo):
     return int(subprocess.run([moddev.exe("git"), "-C", str(repo), "rev-list", "--count", "HEAD"], capture_output=True, text=True, check=True).stdout)
 
 
+def lock(repo):
+    subprocess.run([moddev.exe("uv"), "lock", "--offline", "--directory", str(repo)], check=True, capture_output=True)
+
+
 with tempfile.TemporaryDirectory() as tmp:
     repo, clone = Path(tmp) / "src", Path(tmp) / "clone"
     repo.mkdir()
     make(repo, "0.3.1")
     make(clone, "0.3.3")
+    lock(repo)
     for step in (["init", "-q"], ["add", "."], ["commit", "-q", "-m", "init"]):
         subprocess.run([moddev.exe("git"), "-C", str(repo), *step], check=True, capture_output=True)
     moddev.REPO = repo
     before = commits(repo)
     moddev.sync_source_version(clone)
-    if commits(repo) - before != 3:
-        bad.append("expected 3 commits, got {}".format(commits(repo) - before))
+    if commits(repo) - before != 4:
+        bad.append("expected 4 commits, got {}".format(commits(repo) - before))
     if json.loads((repo / ".claude-plugin" / "plugin.json").read_text())["version"] != "0.3.3":
         bad.append("plugin.json not synced")
     readme = (repo / "README.md").read_text()
@@ -46,6 +51,8 @@ with tempfile.TemporaryDirectory() as tmp:
         bad.append("README badge not synced, or another version text was changed")
     if 'version = "0.3.3"' not in (repo / "pyproject.toml").read_text():
         bad.append("pyproject.toml not synced")
+    if 'version = "0.3.3"' not in (repo / "uv.lock").read_text():
+        bad.append("uv.lock not synced")
     again = commits(repo)
     moddev.sync_source_version(clone)
     if commits(repo) != again:
@@ -56,7 +63,7 @@ with tempfile.TemporaryDirectory() as tmp:
         bad.append("an odd version did not stop the sync")
     except SystemExit:
         pass
-print("1 scenario, 6 assertions, {} failed".format(len(bad)))
+print("1 scenario, 7 assertions, {} failed".format(len(bad)))
 for line in bad:
     print("  " + line)
 sys.exit(1 if bad else 0)
