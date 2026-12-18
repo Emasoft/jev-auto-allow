@@ -44,6 +44,15 @@ test("issue 1: what arithmetic runs is still read", () => {
     "echo $(( `git clean -fdx`>3 ))",
     "echo $(( $(echo \")\"; git clean -fdx)>3 ))",
     "echo $(( $(a #)\ngit clean -fdx)>3 ))",
+    // No delete-verb word here, so these are flagged only if the nested command is taken out and parsed.
+    "echo $(( $(mv a /tmp/b)>3 ))",
+    "echo $(( `mv a /tmp/b`>3 ))",
+    "cat <<EOF\n$(( $(mv a /tmp/b)>3 ))\nEOF",
   ]
+  expect(loud.filter((command) => !removal(command))).toEqual([])
+})
+
+test("a backtick body in parentheses is a subshell, not arithmetic", () => {
+  const loud = ["echo `(mv a /tmp/b)`", "cat <<EOF\n`(mv a /tmp/b)`\nEOF"]
   expect(loud.filter((command) => !removal(command))).toEqual([])
 })
