@@ -15,9 +15,12 @@ const API = 'https://api.github.com/repos/Emasoft/secrets-shield-core/releases/l
 
 // The bridge's protocol for op "jsonl": one request line in, one {t, h} line out. This stand-in hides the token shape as v0.2.1 does (checked against the real bridge).
 function fakeBridge(stdin: string, mode: 'ok' | 'no-mark' | 'loose' = 'ok'): string {
-  const request = JSON.parse(stdin.split('\n')[0] ?? '') as { t: string }
+  const request = JSON.parse(stdin.split('\n')[0] ?? '') as { op: string; t: string }
   let hits = 0
-  const t = request.t.replace(/ghp_[A-Za-z0-9]{36}/g, () => {
+  // As the real bridge does: only op "jsonl" decodes each string first. Any other op scans the raw JSON text, where a newline is the two characters \n and the word boundary before a token is gone.
+  const body = 'ghp_[A-Za-z0-9]{36}'
+  const shape = new RegExp(request.op === 'jsonl' ? body : '\\b' + body, 'g')
+  const t = request.t.replace(shape, () => {
     hits += 1
     return mode === 'ok' ? MARK : mode === 'loose' ? LOOSE : 'hidden'
   })
@@ -98,6 +101,30 @@ function fakeEngine(world: World): EngineInterface {
   }
   return engine as unknown as EngineInterface
 }
+
+// A stand-in reply with the given hit kinds, for the two cases the token fake cannot produce.
+function replying(world: World, t: (sent: string) => string, h: Record<string, number>): EngineInterface {
+  const base = fakeEngine(world)
+  return { ...base, process: { ...base.process, run: async (_argv: readonly string[], opts?: { stdin?: string }) => {
+    world.stdins.push(opts?.stdin ?? '')
+    return ranOk(JSON.stringify({ t: t((JSON.parse((opts?.stdin ?? '').split('\n')[0] ?? '') as { t: string }).t), h }) + '\n')
+  } } } as unknown as EngineInterface
+}
+
+test('a reply that only rewrote home paths leaves the result as it is and is not reported', async () => {
+  const world = makeWorld()
+  installed(world)
+  const $ = replying(world, (sent) => sent.replace('/Users/someone', '~'), { 'home-path': 1 })
+  expect(await redactOutput($, { stdout: 'see /Users/someone/file.txt' }, () => world.time)).toEqual({ kind: 'same' })
+})
+
+test('a secret at the start of a second line is still hidden, and the request keeps the op that decodes each string', async () => {
+  const world = makeWorld()
+  installed(world)
+  const out = await redactOutput(fakeEngine(world), { stdout: 'first line\n' + TOKEN }, () => world.time)
+  expect(out).toEqual({ kind: 'redacted', value: { stdout: 'first line\n' + MARK }, marks: [MARK] })
+  expect((JSON.parse(world.stdins[0] ?? '') as { op: string }).op).toBe('jsonl')
+})
 
 test('a tool result is redacted with the installed copy and no release lookup or download', async () => {
   const world = makeWorld()

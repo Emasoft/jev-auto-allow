@@ -429,6 +429,14 @@ def cmd_release(args):
     clone = Path(args.clone).resolve()
     if not (clone / ".git").is_dir():
         sys.exit("no release clone at {}; clone the public repository there or pass --clone DIR".format(clone))
+    # Owner order 2026-12-16: nothing is pushed without the pre-push hook. The leak-scan hook lives only in a release clone's .git, so a fresh clone has none.
+    # The hook file alone is not enough: git runs it only when core.hooksPath of the clone points at it.
+    if args.publish and subprocess.run([exe("git"), "-C", str(clone), "config", "--local", "core.hooksPath"], capture_output=True, text=True).stdout.strip() != str(clone / ".git" / "leak-hooks"):
+        sys.exit("core.hooksPath of the release clone does not point at its .git/leak-hooks, so the leak scan would not run")
+    if args.publish and not os.access(clone / ".git" / "leak-hooks" / "pre-push", os.X_OK):
+        sys.exit("the release clone has no leak-scan pre-push hook; copy .git/leak-hooks from the previous release clone and set core.hooksPath to it")
+    if args.publish and not (clone / ".git" / "outgoing-private-literals").is_file():
+        sys.exit("the release clone has no .git/outgoing-private-literals, so the leak scan would block the push; copy it from the previous release clone")
     for label, repo in (("this repository", REPO), ("the release clone", clone)):
         dirty = git("status", "--porcelain", "--untracked-files=no", repo=repo).strip()
         if dirty:

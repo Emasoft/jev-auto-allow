@@ -144,8 +144,8 @@ async function libraryPaths($: EngineInterface): Promise<LibraryPaths | undefine
 
 const NO_DATA_FOLDER = "CLAUDE_PLUGIN_DATA is not an absolute path"
 
-// The reply of the last runner tried, read as the result of one redaction (shared by the Jev path and the output path).
-function parseReply(got: Attempt): ShieldResult {
+// The reply of the last runner tried, read as the result of one redaction (shared by the Jev path and the output path). `homeOnly`: every hit was a home-path rewrite, which writes no mark and hides no secret.
+function parseReply(got: Attempt): ShieldResult & { homeOnly?: boolean } {
   // Fixed text on purpose: the error of a child fed secrets must not be echoed.
   if (got.kind === "unrunnable") return { ok: false, reason: "neither node nor bun could run the library" }
   const { reply } = got
@@ -155,12 +155,14 @@ function parseReply(got: Attempt): ShieldResult {
   const counts = asRecord(reply.h)
   if (typeof reply.t !== "string" || counts === undefined) return { ok: false, reason: "the library reply has no t and h" }
   let hits = 0
-  for (const count of Object.values(counts)) {
+  let other = 0
+  for (const [kind, count] of Object.entries(counts)) {
     if (typeof count !== "number" || !Number.isFinite(count)) return { ok: false, reason: "the library reply has a non-numeric hit count" }
     hits += count
+    if (kind !== "home-path") other += count
   }
   try {
-    return { ok: true, value: JSON.parse(reply.t), hits }
+    return { ok: true, value: JSON.parse(reply.t), hits, homeOnly: hits > 0 && other === 0 }
   } catch {
     return { ok: false, reason: "the redacted text is not JSON" }
   }
@@ -192,7 +194,8 @@ async function run($: EngineInterface, input: unknown, now: () => number): Promi
     got = await attempt($, runner, bridge, stdin)
     if (got.kind === "reply") break
   }
-  return parseReply(got)
+  const { homeOnly: _homeOnly, ...result } = parseReply(got)
+  return result
 }
 
 // `now` is injectable for tests only (the clock of the 5 s lookup share); callers pass two arguments.
@@ -250,7 +253,9 @@ export async function redactInstalled($: EngineInterface, input: unknown, now: (
       }
       if (now() - started >= OUTPUT_TIMEOUT_MS) return { ok: false, reason: `the library gave no answer within ${OUTPUT_TIMEOUT_MS / 1000} s` }
     }
-    return parseReply(got)
+    // WHY the input goes back when only home paths were rewritten (issue #2): that rewrite writes no mark, so it was logged as an unredacted result and used up the one warning per cause. The op stays "jsonl": it decodes each string first, while op "all" scans the raw JSON text and misses a secret at the start of a line.
+    const { homeOnly, ...result } = parseReply(got)
+    return homeOnly && result.ok ? { ok: true, value: input, hits: 0 } : result
   } catch (error) {
     return { ok: false, reason: `library redaction failed: ${describe(error)}` }
   }
