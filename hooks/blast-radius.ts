@@ -902,6 +902,11 @@ function commandIndex(tokens: Token[]): number {
   while (i < tokens.length) {
     const token = tokens[i]
     if (token === undefined) break
+    // A case pattern (`*)`, `a|b)`) is not a command word (issue #1). A word that ends in ")" and holds no "(" cannot run; what follows it is read as the command.
+    if (!token.quoted && token.text.endsWith(")") && !token.text.includes("(")) {
+      i++
+      continue
+    }
     if (!token.quoted && KEYWORDS.has(token.text)) {
       i++
       continue
@@ -1463,7 +1468,7 @@ function parseSegment(result: RmParse, text: string, depth: number, cd: CdState,
   const inTextSub = (at: number) => textSubs.some((sub) => at >= sub.start && at < sub.start + sub.body.length + 3)
   if (mentionOffsets(text).some((at) => !read(at) && !(textOnly && !inHead(at) && !inSub(at) && (!live || inTextSub(at))))) result.unread = true
   // WHY (C1 substitution bodies): a $( ) or backtick body runs, so it is parsed (depth + 1, at most two levels like a bash -c payload) to give its removal an operand line; its mention stays unread above, because the substitution runs before the command around it and the radius alone must not read as the whole picture. Bodies inside a span already read (a payload that gets its own pass, a segment described by one strict line) are skipped.
-  if (depth < 2) for (const sub of subs) if (!read(sub.start) && !textSubs.includes(sub)) parseInto(result, sub.body, depth + 1, cd)
+  if (depth < 2) for (const sub of subs) if (!read(sub.start) && !textSubs.includes(sub) && !isArithmetic(sub.body)) parseInto(result, sub.body, depth + 1, cd)
   return wasCd
 }
 
@@ -1506,6 +1511,11 @@ function parseTokens(result: RmParse, tokens: Token[], text: string, depth: numb
   while (i < tokens.length) {
     const token = tokens[i]
     if (token === undefined) break
+    // Same case-pattern skip as in commandIndex (issue #1).
+    if (!token.quoted && token.text.endsWith(")") && !token.text.includes("(")) {
+      i++
+      continue
+    }
     if (!token.quoted && KEYWORDS.has(token.text)) {
       i++
       continue
@@ -1755,6 +1765,17 @@ function parseMoveArgs(word: string, rest: Token[]): { sources: Token[]; dest: T
 
 function newParse(): RmParse {
   return { isRemoval: false, tool: null, recursive: false, force: false, operands: [], notes: [], remarks: [], nested: false, unread: false, covered: [] }
+}
+
+// $(( ... )) is arithmetic, not a command (issue #1: its ">" read as a redirect and denied a read-only call). Only the plain form passes: the first "(" closes at the very end, and there is no quote, backslash, ";", backtick, inner $( or mention of a delete verb, any of which could run something.
+function isArithmetic(body: string): boolean {
+  if (!body.startsWith("(") || !body.endsWith(")") || /["\x27`\\;]|\$\(/.test(body) || mentionOffsets(body).length > 0) return false
+  let open = 0
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] === "(") open++
+    else if (body[i] === ")" && --open === 0) return i === body.length - 1
+  }
+  return false
 }
 
 export function parseRemoval(command: string): RmParse {
