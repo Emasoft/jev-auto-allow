@@ -170,6 +170,24 @@ function parseReply(got: Attempt): ShieldResult & { homeOnly?: boolean } {
 
 const requestLine = (serialized: string): string => JSON.stringify({ op: "jsonl", t: serialized, homes: [] }) + "\n"
 
+// WHY (issue #9): the bridge does not see through terminal codes. A token right after one has no word boundary (a code ends in a letter), and a code between KEY= and its value hides the value. So a result with codes is read a second time without them. That second reading replaces the first only when it hides something more: its colours are lost then, and only then.
+const TERMINAL_CODE = new RegExp("(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]|\\x1b\\][^\\x07\\x1b\\r\\n]*(?:\\x07|\\x1b\\\\)", "g")
+// A code that moves the cursor separates what is on screen, so it becomes a space; colour, erase and link codes leave no gap.
+const stripCodes = (_key: string, value: unknown): unknown =>
+  typeof value === "string" ? value.replace(TERMINAL_CODE, (code) => (/[ABCDEFGHSTdf]$/.test(code) ? " " : "")) : value
+
+type Reading = ReturnType<typeof parseReply>
+
+async function readWithoutCodes($: EngineInterface, runner: string, bridge: string, first: Reading, timeoutMs?: number): Promise<Reading> {
+  if (!first.ok) return first
+  const shown = JSON.stringify(first.value, stripCodes)
+  if (shown === JSON.stringify(first.value)) return first
+  const second = parseReply(await attempt($, runner, bridge, requestLine(shown), timeoutMs))
+  // A failed or empty second reading keeps the first: what the first one hid stays hidden.
+  if (!second.ok || second.hits === 0 || second.homeOnly) return first
+  return { ok: true, value: second.value, hits: first.hits + second.hits, homeOnly: false }
+}
+
 async function run($: EngineInterface, input: unknown, now: () => number): Promise<ShieldResult> {
   const serialized = JSON.stringify(input)
   if (serialized === undefined) return { ok: false, reason: "input is not JSON-serializable" }
@@ -190,11 +208,13 @@ async function run($: EngineInterface, input: unknown, now: () => number): Promi
 
   const stdin = requestLine(serialized)
   let got: Attempt = { kind: "unrunnable" }
+  let used: (typeof RUNNERS)[number] = RUNNERS[0]
   for (const runner of RUNNERS) {
+    used = runner
     got = await attempt($, runner, bridge, stdin)
     if (got.kind === "reply") break
   }
-  const { homeOnly: _homeOnly, ...result } = parseReply(got)
+  const { homeOnly: _homeOnly, ...result } = await readWithoutCodes($, used, bridge, parseReply(got))
   return result
 }
 
@@ -254,7 +274,7 @@ export async function redactInstalled($: EngineInterface, input: unknown, now: (
       if (now() - started >= OUTPUT_TIMEOUT_MS) return { ok: false, reason: `the library gave no answer within ${OUTPUT_TIMEOUT_MS / 1000} s` }
     }
     // WHY the input goes back when only home paths were rewritten (issue #2): that rewrite writes no mark, so it was logged as an unredacted result and used up the one warning per cause. The op stays "jsonl": it decodes each string first, while op "all" scans the raw JSON text and misses a secret at the start of a line.
-    const { homeOnly, ...result } = parseReply(got)
+    const { homeOnly, ...result } = await readWithoutCodes($, outputRunner ?? RUNNERS[0], paths.bridge, parseReply(got), OUTPUT_TIMEOUT_MS)
     return homeOnly && result.ok ? { ok: true, value: input, hits: 0 } : result
   } catch (error) {
     return { ok: false, reason: `library redaction failed: ${describe(error)}` }

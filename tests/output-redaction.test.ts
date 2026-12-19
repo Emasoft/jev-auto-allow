@@ -17,13 +17,14 @@ const API = 'https://api.github.com/repos/Emasoft/secrets-shield-core/releases/l
 function fakeBridge(stdin: string, mode: 'ok' | 'no-mark' | 'loose' = 'ok'): string {
   const request = JSON.parse(stdin.split('\n')[0] ?? '') as { op: string; t: string }
   let hits = 0
-  // As the real bridge does: only op "jsonl" decodes each string first. Any other op scans the raw JSON text, where a newline is the two characters \n and the word boundary before a token is gone.
-  const body = 'ghp_[A-Za-z0-9]{36}'
-  const shape = new RegExp(request.op === 'jsonl' ? body : '\\b' + body, 'g')
-  const t = request.t.replace(shape, () => {
-    hits += 1
-    return mode === 'ok' ? MARK : mode === 'loose' ? LOOSE : 'hidden'
-  })
+  // As the real bridge does: op "jsonl" decodes each string first; any other op scans the raw JSON text. A token right after a letter or digit is not seen (measured on v0.3.0: the closing letter of a colour code hides it).
+  const shape = /(?<![A-Za-z0-9])ghp_[A-Za-z0-9]{36}/g
+  const hide = (text: string) =>
+    text.replace(shape, () => {
+      hits += 1
+      return mode === 'ok' ? MARK : mode === 'loose' ? LOOSE : 'hidden'
+    })
+  const t = request.op === 'jsonl' ? JSON.stringify(JSON.parse(request.t), (_key, value: unknown) => (typeof value === 'string' ? hide(value) : value)) : hide(request.t)
   return JSON.stringify({ t, h: { 'github-token': hits } }) + '\n'
 }
 
@@ -124,6 +125,25 @@ test('a secret at the start of a second line is still hidden, and the request ke
   const out = await redactOutput(fakeEngine(world), { stdout: 'first line\n' + TOKEN }, () => world.time)
   expect(out).toEqual({ kind: 'redacted', value: { stdout: 'first line\n' + MARK }, marks: [MARK] })
   expect((JSON.parse(world.stdins[0] ?? '') as { op: string }).op).toBe('jsonl')
+})
+
+test('a token behind terminal colour codes is hidden, and the codes go only then (issue #9)', async () => {
+  const world = makeWorld()
+  installed(world)
+  const esc = String.fromCharCode(27)
+  const text = esc + '[31m' + TOKEN.slice(0, 10) + esc + '[1m' + TOKEN.slice(10) + esc + '[0m kept'
+  const out = await redactOutput(fakeEngine(world), { stdout: text }, () => world.time)
+  expect(out).toEqual({ kind: 'redacted', value: { stdout: MARK + ' kept' }, marks: [MARK] })
+  // hidden by the first reading already: the colours stay
+  const spaced = esc + '[31m ' + TOKEN
+  expect(await redactOutput(fakeEngine(world), { stdout: spaced }, () => world.time)).toEqual({ kind: 'redacted', value: { stdout: esc + '[31m ' + MARK }, marks: [MARK] })
+})
+
+test('coloured output with nothing to hide is left as it is', async () => {
+  const world = makeWorld()
+  installed(world)
+  const esc = String.fromCharCode(27)
+  expect(await redactOutput(fakeEngine(world), { stdout: esc + '[31mred' + esc + '[0m text' }, () => world.time)).toEqual({ kind: 'same' })
 })
 
 test('a tool result is redacted with the installed copy and no release lookup or download', async () => {
