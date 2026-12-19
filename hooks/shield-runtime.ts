@@ -11,7 +11,7 @@ const API_LATEST = `https://api.github.com/repos/${REPO}/releases/latest`
 const TAG_SHAPE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/
 const BRIDGE_ASSET = "redact_bridge.mjs"
 const HEX64 = /^[0-9a-fA-F]{64}$/
-// WHY these limits (owner 2026-12-11: "the system is always overloaded, so the mod must resist any delay"): raised from 10 s, 60 s and 10 s. The bridge run (a node or bun start) is what load slows most, so it got 4x; the lookup 3x; the download, the least load-bound and the largest term, 1.5x. One Bash ask can run all of them twice inside the 20-minute $ limit of tool.check (sized together with the git and Jev limits in register.tsx).
+// WHY these limits (owner 2026-12-11: "the system is always overloaded, so the mod must resist any delay"): raised from 10 s, 60 s and 10 s. The bridge run (a node or bun start) is what load slows most, so it got 4x; the lookup 3x; the download, the least load-bound and the largest term, 1.5x. One Bash ask can run all of them twice, plus one more bridge run each time for text with terminal codes, inside the 20-minute $ limit of tool.check (sized together with the git and Jev limits in register.tsx).
 const API_TIMEOUT_MS = 30_000
 const DOWNLOAD_TIMEOUT_MS = 90_000
 const BRIDGE_TIMEOUT_MS = 40_000
@@ -170,13 +170,13 @@ function parseReply(got: Attempt): ShieldResult & { homeOnly?: boolean } {
 
 const requestLine = (serialized: string): string => JSON.stringify({ op: "jsonl", t: serialized, homes: [] }) + "\n"
 
-// WHY (issue #9): the bridge does not see through terminal codes. A token right after one has no word boundary (a code ends in a letter), and a code between KEY= and its value hides the value. So a result with codes is read a second time without them. That second reading replaces the first only when it hides something more: its colours are lost then, and only then.
-// The text is split on ESC rather than matched with a regex holding control characters. AFTER_ESC is what belongs to the code: a bracket code, a link or title up to its end, or a short code such as the charset switch ESC ( B.
+// WHY (issue #9): the bridge does not see through terminal codes. A token right after one has no word boundary (a code ends in a letter), and a code between KEY= and its value hides the value. So a result with codes is read a second time without them. That second reading replaces the first only when it hides something more: the colors of the whole result are lost then, and only then.
+// The text is split on ESC rather than matched with a regex holding control characters. AFTER_ESC is what belongs to the code: a bracket code, a string code (ESC ] P X ^ _: link, title, device string) with its text up to its end, or a short code such as the charset switch ESC ( B.
 const ESC = String.fromCharCode(27)
 const CSI = String.fromCharCode(0x9b)
-const AFTER_ESC = /^(?:\[[0-?]*[ -/]*[@-~]|\]\P{Cc}*|[ -/]*[0-~])/u
-// A code that moves the cursor separates what is on screen, so it becomes a space; colour, erase, charset and link codes leave no gap.
-const MOVES_CURSOR = /^(?:\[[0-?]*[ -/]*[ABCDEFGHSTdf]|[DEM8])$/
+const AFTER_ESC = /^(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_]\P{Cc}*|[ -/]*[0-~])/u
+// A code that moves the cursor separates what is on screen, so it becomes a space; color, erase, charset and link codes leave no gap.
+const MOVES_CURSOR = /^(?:\[[0-?]*[ -/]*[A-HSTdf]|[DEM8])$/
 function stripText(text: string): string {
   const [head = "", ...pieces] = text.replaceAll(CSI, `${ESC}[`).split(ESC)
   return head + pieces.map((piece) => {
