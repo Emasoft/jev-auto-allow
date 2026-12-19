@@ -171,10 +171,21 @@ function parseReply(got: Attempt): ShieldResult & { homeOnly?: boolean } {
 const requestLine = (serialized: string): string => JSON.stringify({ op: "jsonl", t: serialized, homes: [] }) + "\n"
 
 // WHY (issue #9): the bridge does not see through terminal codes. A token right after one has no word boundary (a code ends in a letter), and a code between KEY= and its value hides the value. So a result with codes is read a second time without them. That second reading replaces the first only when it hides something more: its colours are lost then, and only then.
-const TERMINAL_CODE = new RegExp("(?:\\x1b\\[|\\x9b)[0-?]*[ -/]*[@-~]|\\x1b\\][^\\x07\\x1b\\r\\n]*(?:\\x07|\\x1b\\\\)", "g")
-// A code that moves the cursor separates what is on screen, so it becomes a space; colour, erase and link codes leave no gap.
-const stripCodes = (_key: string, value: unknown): unknown =>
-  typeof value === "string" ? value.replace(TERMINAL_CODE, (code) => (/[ABCDEFGHSTdf]$/.test(code) ? " " : "")) : value
+// The text is split on ESC rather than matched with a regex holding control characters. AFTER_ESC is what belongs to the code: a bracket code, a link or title up to its end, or a short code such as the charset switch ESC ( B.
+const ESC = String.fromCharCode(27)
+const CSI = String.fromCharCode(0x9b)
+const AFTER_ESC = /^(?:\[[0-?]*[ -/]*[@-~]|\]\P{Cc}*|[ -/]*[0-~])/u
+// A code that moves the cursor separates what is on screen, so it becomes a space; colour, erase, charset and link codes leave no gap.
+const MOVES_CURSOR = /^(?:\[[0-?]*[ -/]*[ABCDEFGHSTdf]|[DEM8])$/
+function stripText(text: string): string {
+  const [head = "", ...pieces] = text.replaceAll(CSI, `${ESC}[`).split(ESC)
+  return head + pieces.map((piece) => {
+    const code = AFTER_ESC.exec(piece)?.[0]
+    // a lone ESC stays: the library already reads past it
+    return code === undefined ? ESC + piece : (MOVES_CURSOR.test(code) ? " " : "") + piece.slice(code.length)
+  }).join("")
+}
+const stripCodes = (_key: string, value: unknown): unknown => (typeof value === "string" ? stripText(value) : value)
 
 type Reading = ReturnType<typeof parseReply>
 
@@ -249,6 +260,7 @@ export async function installLibrary($: EngineInterface): Promise<InstallResult>
 }
 
 // WHY 20 s, not the Jev path's 40 s: this runs on every tool result while the mod is on, so a hung library must cost little; a result it cannot redact in time goes on unredacted (the caller logs that once). Raised from 5 s (owner 2026-12-11: the host is always overloaded; a tiny result once took 3.6 s at load 110 to 140).
+// The limit is per run: a result holding terminal codes takes a second run (readWithoutCodes), so up to twice this.
 const OUTPUT_TIMEOUT_MS = 20_000
 // The runner that last answered, tried first next time, so a machine with no node pays the missing node once per load.
 let outputRunner: (typeof RUNNERS)[number] | undefined

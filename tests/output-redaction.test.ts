@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { EngineInterface, On } from 'claude-code'
-import { installLibrary, redactInstalled } from '../hooks/shield-runtime.js'
+import { installLibrary, redactInstalled, redactWithLibrary } from '../hooks/shield-runtime.js'
 import { OUTPUT_MAX_CHARS, redactOutput, writeGuard } from '../hooks/output-redaction.js'
 
 // Output redaction (TRDD-SI80L1C3): while the mod is on, a tool result goes through the installed secrets library before the model reads it; no Edit, Write or NotebookEdit may add a redaction mark to a file; the library is installed at session start, never on a tool call.
@@ -134,6 +134,13 @@ test('a token behind terminal colour codes is hidden, and the codes go only then
   const text = esc + '[31m' + TOKEN.slice(0, 10) + esc + '[1m' + TOKEN.slice(10) + esc + '[0m kept'
   const out = await redactOutput(fakeEngine(world), { stdout: text }, () => world.time)
   expect(out).toEqual({ kind: 'redacted', value: { stdout: MARK + ' kept' }, marks: [MARK] })
+  // a whole token right after a colour code, and after the charset switch that `tput sgr0` writes
+  for (const before of [esc + '[31m', esc + '(B' + esc + '[m', String.fromCharCode(0x9b) + '31m']) {
+    expect(await redactOutput(fakeEngine(world), { stdout: before + TOKEN }, () => world.time)).toEqual({ kind: 'redacted', value: { stdout: MARK }, marks: [MARK] })
+  }
+  // the Jev evidence path reads the same way
+  const evidence = await redactWithLibrary(fakeEngine(world), { command: esc + '[31m' + TOKEN }, () => world.time)
+  expect(evidence.ok && evidence.value).toEqual({ command: MARK })
   // hidden by the first reading already: the colours stay
   const spaced = esc + '[31m ' + TOKEN
   expect(await redactOutput(fakeEngine(world), { stdout: spaced }, () => world.time)).toEqual({ kind: 'redacted', value: { stdout: esc + '[31m ' + MARK }, marks: [MARK] })
