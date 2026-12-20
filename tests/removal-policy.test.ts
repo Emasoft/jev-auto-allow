@@ -1,12 +1,15 @@
 // The removal policy of TRDD-SICC8TLX (USER directives 1-4 of 2026-12-06). Synthetic paths only:
 // every process call, file lookup and store read is stubbed, so no test touches a real repository.
 import { expect, test } from "claude-code/testing"
+import type { Engine } from "claude-code/testing"
 import type { On } from "claude-code"
 import {
   compareSemver,
   gitRmCachedOnly,
   JANITOR_TREE,
   newestSemver,
+  parseChain,
+  parseFasteditWrite,
   parseRemoval,
   parseSafeDelete,
   parseWorktreeList,
@@ -64,6 +67,10 @@ type World = {
   library?: "off"
   // A forced answer of fs.stat for one path ("missing": it does not exist).
   stats?: Record<string, "missing" | { kind: "file" | "dir"; size: number; mtimeMs: number; isLink: boolean; realPath: string }>
+  // Paths that exist although fs.stat refuses them.
+  unreadable?: string[]
+  // Paths whose lookup by fs.exists fails.
+  failedLookups?: string[]
   // The release scripts are untracked (git ls-files --error-unmatch fails) or changed since HEAD (git diff --quiet HEAD fails).
   scriptsUntracked?: boolean
   scriptsDirty?: boolean
@@ -126,7 +133,7 @@ function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on",
   on("http.fetch", () => (world.library === "off"
     ? { deny: "no network in the tests" }
     : { value: { ok: true, status: 200, statusText: "OK", url: "", headers: {}, text: JSON.stringify({ tag_name: "v1.0.0" }) } }))
-  on("fs.exists", (_$, e) => ({ value: (world.library !== "off" && e.path.startsWith(LIB)) || (world.literals !== undefined && e.path === world.literals.path) }))
+  on("fs.exists", (_$, e) => (world.failedLookups?.includes(e.path) ? { deny: "no lookup" } : { value: (world.library !== "off" && e.path.startsWith(LIB)) || (world.literals !== undefined && e.path === world.literals.path) || (world.unreadable ?? []).includes(e.path) }))
   on("fs.read", (_$, e) => {
     if (world.library !== "off" && e.path === `${LIB}/VERSION`) return { value: "v1.0.0" }
     return world.literals !== undefined && e.path === world.literals.path ? { value: world.literals.text } : { deny: "no file" }
@@ -286,7 +293,7 @@ test("a host allow gets the prohibitions only: an outside rm is denied, a temp r
   const outside = await $.tool.check(bash(`rm -rf ${HOME}/Documents/notes`))
   expect([outside.decision, outside.reason]).toEqual(["deny", expect.stringContaining("must not be removed")])
   expect((await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt"))).decision).toBe("allow")
-  expect((await $.tool.check(bash("echo hello"))).decision).toBe("allow")
+  expect((await $.tool.check(bash("make hello"))).decision).toBe("allow")
   expect(jevCalls(calls)).toEqual([])
 })
 
@@ -339,7 +346,7 @@ test("a Bash allow needs two Jev runs that both allow; any other pair refuses wi
     for (const order of [votes, [...votes].reverse()]) {
       world.jevRuns = [...order]
       const before = jevCalls(calls).length
-      const verdict = await $.tool.check(bash("echo hello"))
+      const verdict = await $.tool.check(bash("make hello"))
       expect([name, verdict.decision, verdict.reason ?? ""]).toEqual([name, decision, expect.stringContaining(why)])
       const runs = jevCalls(calls).slice(before)
       expect([name, runs.length, runs[0]?.stdin === runs[1]?.stdin, runs.map((call) => call.timeoutMs)]).toEqual([name, 2, true, [240_000, 240_000]])
@@ -360,7 +367,7 @@ test("the two Bash runs are in flight together; a tool other than Bash takes exa
     for (let turn = 0; turn < 200; turn += 1) await Promise.resolve()
     inFlight -= 1
   }
-  expect((await $.tool.check(bash("echo hello"))).decision).toBe("allow")
+  expect((await $.tool.check(bash("make hello"))).decision).toBe("allow")
   expect([jevCalls(calls).length, most]).toEqual([2, 2])
   for (const ask of [{ tool: "Write", input: { file_path: "/repo-votes-count/a.md", content: "x" } }, { tool: "WebFetch", input: { url: "https://example.com", prompt: "x" } }]) {
     const before = jevCalls(calls).length
@@ -376,7 +383,7 @@ test("Jev off: an unsettled removal is denied even under yes; a plain command ge
   const compound = await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt && ls -la"))
   expect([compound.decision, compound.reason]).toEqual(["deny", expect.stringContaining("Jev judgment is off and its fixed rules cannot settle it")])
   expect((await $.tool.check(bash("rm -rf \"$X\""))).decision).toBe("deny")
-  expect((await $.tool.check(bash("echo hello"))).decision).toBe("allow")
+  expect((await $.tool.check(bash("make hello"))).decision).toBe("allow")
   expect(jevCalls(calls)).toEqual([])
 })
 
@@ -387,9 +394,9 @@ test("Jev on with the secrets library missing: an unsettled removal is denied, a
   const compound = await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt && ls -la"))
   expect([compound.decision, compound.reason]).toEqual(["deny", expect.stringContaining("the secrets library is unavailable, so Jev was not asked, and its fixed rules cannot settle it")])
   expect(compound.reason).toContain("safe-delete")
-  const plain = await $.tool.check(bash("echo hello"))
+  const plain = await $.tool.check(bash("make hello"))
   expect(plain.decision).toBe("allow")
-  await $.tool.check(bash("echo hello /tmp"))
+  await $.tool.check(bash("make hello /tmp"))
   expect(jevCalls(calls)).toEqual([])
   expect(logs).toEqual([
     "Jev check inactive for this ask: the secrets library is unavailable (it could not be used); denying this removal, which its fixed rules cannot settle.",
@@ -487,7 +494,7 @@ test("redaction: a private-literals file that is not owner-only sends nothing to
   const { calls } = kit(on, { root, git: "repo", literals: { path: `${root}/.git/outgoing-private-literals`, text: "SECRET-NAME\n", mode: "-rw-r--r--" }, jev: decide(0.95, 0.05) })
   await $.command.run(run("on"))
   // Directive 5 (USER 2026-12-06): an unverifiable private-literals file denies with a reason naming it, never the person.
-  const verdict = await $.tool.check(bash("echo hello"))
+  const verdict = await $.tool.check(bash("make hello"))
   expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("private-literals file")])
   expect(jevCalls(calls)).toEqual([])
 })
@@ -579,10 +586,10 @@ test("the classic dialog with Jev on and no remembered answer runs the same pipe
   expect((await ask("Bash", { command: `rm -rf ${HOME}/Documents/notes` })).decision?.behavior).toBe("deny")
   expect(jevCalls(calls)).toEqual([])
   // Old: a Bash command was denied without asking Jev. New (orchestrator 2026-12-06): Jev judges it, as at tool.check.
-  expect((await ask("Bash", { command: "echo hello" })).decision?.behavior).toBe("allow")
+  expect((await ask("Bash", { command: "make hello" })).decision?.behavior).toBe("allow")
   expect((await ask("Write", { file_path: "/repo-classic/a.md", content: "x" })).decision?.behavior).toBe("allow")
   world.jev = decide(0.05, 0.95)
-  const refused = (await ask("Bash", { command: "echo hello" })).decision
+  const refused = (await ask("Bash", { command: "make hello" })).decision
   expect([refused?.behavior, refused?.behavior === "deny" ? refused.message?.endsWith(DENY_NUDGE) : false]).toEqual(["deny", true])
   // Was 3: the two Bash commands now take two runs each, the Write one.
   expect(jevCalls(calls).length).toBe(5)
@@ -597,20 +604,20 @@ test("the dialog reuses the answer tool.check gave this call, once, and never fo
   world.during = async () => {
     // From here on Jev refuses, so an allow can only be the remembered one.
     world.jev = decide(0.05, 0.95)
-    seen.push(await ask("echo hello /"), await ask("echo hello"), await ask("echo hello"))
+    seen.push(await ask("make hello /"), await ask("make hello"), await ask("make hello"))
   }
-  await $.tool.call({ tool: "Bash", command: "echo hello" })
+  await $.tool.call({ tool: "Bash", command: "make hello" })
   expect(seen).toEqual(["deny", "allow", "deny"])
   // Was 3: each of the three judged Bash commands now takes two runs.
   expect(jevCalls(calls).length).toBe(6)
   // The call has ended: nothing is left to reuse.
   world.jev = decide(0.99, 0.01)
   world.during = undefined
-  await $.tool.call({ tool: "Bash", command: "echo" })
+  await $.tool.call({ tool: "Bash", command: "make" })
   // The kit raises no PostToolUse, so the end of the turn ends the call (it was the removed tool.call hook).
   await $.turn.complete({ answer: "done", durationMs: 1, isAborted: false, turnId: "t", reason: "answer" })
   world.jev = decide(0.05, 0.95)
-  expect(await ask("echo")).toBe("deny")
+  expect(await ask("make")).toBe("deny")
 })
 
 
@@ -636,7 +643,7 @@ test("the classic dialog with Jev off answers non-removal asks with the yes defa
   await $.command.run(run("on"))
   const ask = (tool_name: string, tool_input: Record<string, unknown>) => $.classic.PermissionRequest({ tool_name, tool_input })
   expect((await ask("Write", { file_path: "/repo-classic-off/a.md", content: "x" })).decision?.behavior).toBe("allow")
-  expect((await ask("Bash", { command: "echo hello" })).decision?.behavior).toBe("allow")
+  expect((await ask("Bash", { command: "make hello" })).decision?.behavior).toBe("allow")
   // New test, directive 5 (USER 2026-12-06): an unsettled removal is denied with Jev off too, never the yes default and never the person.
   expect((await ask("Bash", { command: "rm -f /private/tmp/fixture/a.txt && ls" })).decision?.behavior).toBe("deny")
   expect(jevCalls(calls)).toEqual([])
@@ -681,7 +688,7 @@ test("every deny reason ends with the nudge; floor denies add the no-bypass line
     const reason = (await $.tool.check(bash(command))).reason ?? ""
     expect([command, reason.endsWith(floorEnd)]).toEqual([command, true])
   }
-  for (const input of [bash(`rm ${root}/src/a.ts`), bash("rm -f /private/tmp/fixture/a.txt && ls"), bash("echo hello"), { tool: "Write", input: { file_path: `${root}/a.md`, content: "x" } }]) {
+  for (const input of [bash(`rm ${root}/src/a.ts`), bash("rm -f /private/tmp/fixture/a.txt && ls"), bash("make hello"), { tool: "Write", input: { file_path: `${root}/a.md`, content: "x" } }]) {
     const verdict = await $.tool.check(input)
     expect([verdict.decision, (verdict.reason ?? "").endsWith(DENY_NUDGE)]).toEqual(["deny", true])
   }
@@ -793,7 +800,7 @@ test("a remembered tool.check answer ends with its turn (per loop), its complete
   // Whether the dialog of a call reuses the allow tool.check gave it, after an event: Jev refuses by then, so an allow can only be the old one.
   const reused = async (between: (id: string) => Promise<unknown> | void, agentId?: string) => {
     const id = `expire-${(count += 1)}`
-    const input = { command: `echo hello ${id}` }
+    const input = { command: `make hello ${id}` }
     world.jev = decide(0.99, 0.01)
     expect((await $.tool.check({ tool: "Bash", input, tool_use_id: id, agentId })).decision).toBe("allow")
     world.jev = decide(0.05, 0.95)
@@ -817,7 +824,7 @@ test("a remembered tool.check answer ends with its turn (per loop), its complete
   }
   // A deny and a ceiling do not age out: by now Jev allows, so a deny can only be the remembered one.
   for (const ceiling of [undefined, "ask"] as const) {
-    const input = { command: `echo hello old-${ceiling ?? "deny"}` }
+    const input = { command: `make hello old-${ceiling ?? "deny"}` }
     world.now = 0
     world.verdict = ceiling === undefined ? "deny" : "allow"
     await $.tool.check({ tool: "Bash", input, tool_use_id: `old-${ceiling ?? "deny"}`, ceiling })
@@ -905,8 +912,8 @@ test("presence: an unsure Bash answer is refused, never sent to the host dialog,
   kit(on, world, { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
   const sendPrompt = (origin: Parameters<typeof $.prompt.submit>[0]["origin"]) => $.prompt.submit({ text: "go on", wait: false, origin })
-  const dialog = async () => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command: "echo hello" } })).decision?.behavior
-  const check = async () => (await $.tool.check(bash("echo hello"))).decision
+  const dialog = async () => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command: "make hello" } })).decision?.behavior
+  const check = async () => (await $.tool.check(bash("make hello"))).decision
   expect([await dialog(), await check()]).toEqual(["deny", "deny"])
   await sendPrompt({ kind: "composer" })
   world.now = 1_000_000 + 60_000
@@ -919,7 +926,7 @@ test("presence: a scheduled or plugin prompt is not the person, and an unreadabl
   const world: World = { root: "/repo-present", git: "repo", jev: decide(0.7, 0.3), now: 1_000_000 }
   kit(on, world, { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
-  const dialog = async () => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command: "echo hello" } })).decision?.behavior
+  const dialog = async () => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command: "make hello" } })).decision?.behavior
   await $.prompt.submit({ text: "[janitor-heartbeat]", wait: false, origin: { kind: "scheduled-trigger" } })
   await $.prompt.submit({ text: "go on", wait: false, origin: { kind: "plugin", name: "x", asUser: true } })
   expect(await dialog()).toBe("deny")
@@ -935,10 +942,10 @@ test("presence: a Jev deny, a fixed rule and a secret-free allow are decided the
   await $.prompt.submit({ text: "go on", wait: false, origin: { kind: "composer" } })
   world.now = 1_000_000 + 60_000
   const dialog = async (command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
-  expect(await dialog("echo hello")).toBe("deny")
+  expect(await dialog("make hello")).toBe("deny")
   expect(await dialog("git push --force origin main")).toBe("deny")
   world.jev = decide(0.99, 0.01)
-  expect(await dialog("echo hello")).toBe("allow")
+  expect(await dialog("make hello")).toBe("allow")
 })
 
 test("presence: a secret in the command, or a Jev run that fails, is also refused and never asks the person who is here", async ($, on) => {
@@ -952,7 +959,7 @@ test("presence: a secret in the command, or a Jev run that fails, is also refuse
   const token = ["aB3dE5gH7jK9", "mN1pQ3sT5vX7", "zC9bF2hJ4lM6"].join("")
   expect(await dialog(`mytool --token ${token}`)).toBe("deny")
   world.jevRuns = [null, null]
-  expect(await dialog("echo hello")).toBe("deny")
+  expect(await dialog("make hello")).toBe("deny")
 })
 
 // --- the release command: the project's own moddev.py release is allowed without Jev, only while the scripts are tracked and unchanged (issue 17) ---
@@ -1019,12 +1026,33 @@ test("release rule: a script that is a link, outside the project, untracked or c
   }
 })
 
+const behaviorOf = async ($: Engine, command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
+
+// A test has 5 seconds, and each example here takes two Jev runs, so a long list passes that limit on a busy machine (issue 69). The list is split over several tests; every example is still run and checked.
+const EXAMPLES_PER_TEST = 15
+const everyOneIsJudged = (name: string, world: () => World, examples: () => string[]) => {
+  const commands = examples()
+  for (let start = 0; start < commands.length; start += EXAMPLES_PER_TEST) {
+    const part = commands.slice(start, start + EXAMPLES_PER_TEST)
+    test(`${name} (examples ${start + 1} to ${start + part.length} of ${commands.length})`, async ($, on) => {
+      const { calls } = kit(on, world(), { jev: "on", yesNoDefault: "no" })
+      await $.command.run(run("on"))
+      const wrong: unknown[] = []
+      for (const command of part) {
+        const before = jevCalls(calls).length
+        const behavior = await behaviorOf($, command)
+        if (behavior !== "deny" || jevCalls(calls).length === before) wrong.push([command, behavior])
+      }
+      expect(wrong).toEqual([])
+    })
+  }
+}
+
 // Issues 24, 25, 30, 31 (owner 2026-12-20): a plain read-only command is allowed without Jev. Jev answers a refusal for every call here, so an allow can only come from the fixed rule; a call the rule does not take is still judged (a Jev call is made and its refusal stands).
-test("read-only rule: one plain read-only command is allowed without Jev, anything else is judged", async ($, on) => {
-  const world: World = { root: "/work", git: "repo", jev: refusing }
-  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })
+const readOnlyWorld = (): World => ({ root: "/work", git: "repo", jev: refusing })
+test("read-only rule: one plain read-only command is allowed without Jev", async ($, on) => {
+  const { calls } = kit(on, readOnlyWorld(), { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
-  const ask = async (command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
   const allowed = [
     "ls -laR /work/skills/one",
     "grep -rnE \x27one|two|three\x27 /work/src /tmp/clone --include=\x27*.py\x27 --include=\x27*.md\x27",
@@ -1038,9 +1066,12 @@ test("read-only rule: one plain read-only command is allowed without Jev, anythi
   ]
   for (const command of allowed) {
     const before = jevCalls(calls).length
-    expect([command, await ask(command), jevCalls(calls).length > before]).toEqual([command, "allow", false])
+    expect([command, await behaviorOf($, command), jevCalls(calls).length > before]).toEqual([command, "allow", false])
   }
-  // Each of these is judged (a Jev call is made) and Jev refuses: a secret path, a follow, a write flag, a program the rule never lists, a chain, a pipe, a redirect, a variable, a process file.
+})
+
+// Each of these is judged (a Jev call is made) and Jev refuses: a secret path, a follow, a write flag, a program the rule never lists, a chain, a pipe, a redirect, a variable, a process file.
+everyOneIsJudged("read-only rule: any other command is judged by Jev", readOnlyWorld, () => {
   const judged = [
     "cat /work/.env",
     "cat /work/server.key",
@@ -1059,18 +1090,15 @@ test("read-only rule: one plain read-only command is allowed without Jev, anythi
     "ls /dev/fd",
     "find /work -name x",
     "sed -i s/a/b/ /work/x",
-    "ls /work | wc -l",
-    "ls /work; ls /tmp",
-    "ls /work && ls /tmp",
+    "ls /work | sort",
+    "ls /work; make all",
+    "ls /work && make all",
     "cat /work/a > /work/b",
     "cat $HOME/x",
     "./prog --version",
     "rg --pre ./x a /work",
   ]
-  for (const command of judged) {
-    const before = jevCalls(calls).length
-    expect([command, await ask(command), jevCalls(calls).length > before]).toEqual([command, "deny", true])
-  }
+  return judged
 })
 
 test("read-only rule: git with no -C is judged when the cwd is outside the project", async ($, on) => {
@@ -1081,6 +1109,464 @@ test("read-only rule: git with no -C is judged when the cwd is outside the proje
   expect([behavior, jevCalls(calls).length > 0]).toEqual(["deny", true])
 })
 
+// TRDD-H5R2CF62: a plain command that only writes new things in the temp folder is allowed without Jev. Jev refuses every call here, so an allow can only come from the fixed rule.
+const tempFolderWorld = (): World => {
+  const at = (kind: "file" | "dir", realPath: string, isLink = false) => ({ kind, size: 1, mtimeMs: 0, isLink, realPath })
+  return {
+    root: "/work", git: "repo", jev: refusing,
+    dirs: ["/tmp/a", "/tmp/a/sub", "/tmp/full", "/tmp/full/sub", "/work/src", "/tmp/clone/.git"],
+    files: ["/work/README.md", "/tmp/a/one.txt", "/tmp/full/one.txt", "/elsewhere/notes.txt"],
+    unreadable: ["/tmp/a/hidden.txt"],
+    stats: {
+      "/tmp/out": at("dir", "/work/src", true),
+      "/tmp/gone": { kind: "file", size: 0, mtimeMs: 0, isLink: true } as never,
+      "/work/alias.txt": at("file", "/Users/fixture-user/.ssh/id_rsa", true),
+      "/tmp/a/link": at("dir", "/tmp/a/sub", true),
+      "/dev/zero": at("file", "/dev/zero"),
+    },
+  }
+}
+
+test("temp-folder rule: a plain command that only writes new things in /tmp is allowed without Jev", async ($, on) => {
+  const { calls } = kit(on, tempFolderWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const allowed = [
+    "mkdir /tmp/new",
+    "mkdir -p /tmp/new/deep /tmp/a",
+    "touch /tmp/a/two.txt",
+    "cp /work/README.md /tmp/a/copy.md",
+    "cp -p /elsewhere/notes.txt /tmp/a",
+    "cp -R /tmp/a/sub /tmp/b",
+    "cp -R /tmp/a/sub /tmp/full/other",
+  ]
+  for (const command of allowed) {
+    const before = jevCalls(calls).length
+    expect([command, await behaviorOf($, command), jevCalls(calls).length > before]).toEqual([command, "allow", false])
+  }
+})
+
+everyOneIsJudged("temp-folder rule: any other command is judged by Jev", tempFolderWorld, () => {
+  const judged = [
+    // Outside /tmp, the shared folder itself, a link that leads out or nowhere, a relative path, a path with .. in it.
+    "mkdir /work/new",
+    "mkdir /tmp",
+    "mkdir /tmp/out/new",
+    "touch /tmp/gone",
+    "cp /work/README.md /tmp/out",
+    "cp /work/README.md copy.md",
+    "touch /tmp/../work/x",
+    // Something is there already, by its own name or inside the target folder.
+    "touch /tmp/a/one.txt",
+    "cp /work/README.md /tmp/a/one.txt",
+    "cp /tmp/a/one.txt /tmp/full",
+    "cp -R /tmp/a/sub /tmp/full",
+    "touch /tmp/a/hidden.txt",
+    // A git folder under /tmp, where a hook file runs at the next commit, and folders of programs: the release gate runs one from /tmp.
+    "cp /work/README.md /tmp/clone/.git/post-commit",
+    "cp /work/README.md /tmp/tool/node_modules/.bin/git",
+    "cp /work/README.md /tmp/tool/bin/git",
+    "cp /work/README.md /tmp/moddev-jscpd/x",
+    "mkdir /tmp/tool/node_modules/x",
+    // Secrets, by name or behind a link; a device; a folder that is not in /tmp.
+    "cp /work/.env /tmp/a/x",
+    "cp /work/alias.txt /tmp/a/x",
+    "cp /dev/zero /tmp/a/x",
+    "cp -R /work/src /tmp/b",
+    "cp /work/src /tmp/b",
+    "cp -R /tmp/a/link /tmp/b",
+    "cp -R /tmp/a/sub/ /tmp/b",
+    // A folder into itself; a source that does not exist; a move, which takes the source away from whoever uses it.
+    "cp -R /tmp/a /tmp/a/b",
+    "cp /work/missing /tmp/b",
+    "mv /tmp/a/one.txt /tmp/a/moved.txt",
+    // Options, more sources and anything but one plain command.
+    "cp -f /work/README.md /tmp/b",
+    "cp -s /work/README.md /tmp/b",
+    "cp -t /tmp/a /work/README.md",
+    "mkdir -m 777 /tmp/b",
+    "cp /work/README.md /tmp/a/one.txt /tmp/b",
+    "patch -o /tmp/b /work/README.md /tmp/a/one.txt",
+    "mkdir /tmp/b && make all",
+    "touch /tmp/b > /work/x",
+    "mkdir $HOME/x",
+  ]
+  return judged
+})
+
+test("temp-folder rule: a project or working folder that lies in /tmp is never copied whole", async ($, on) => {
+  const world: World = { root: "/tmp/w/project", cwd: "/tmp/c/here", git: "repo", jev: refusing, dirs: ["/tmp/w", "/tmp/c", "/tmp/c/here", "/tmp/w/project/src", "/tmp/free"], files: ["/tmp/w/project/a.txt"] }
+  kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const ask = async (command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
+  for (const source of ["/tmp/w", "/tmp/w/project", "/tmp/w/project/src", "/tmp/c", "/tmp/c/here"]) {
+    expect([source, await ask(`cp -R ${source} /tmp/new`)]).toEqual([source, "deny"])
+  }
+  // The control: the same command on a folder that holds neither.
+  expect(await ask("cp -R /tmp/free /tmp/new")).toBe("allow")
+  // Into the project: the folder can be a git repository whose config names a program. Single files that make one are judged too.
+  for (const [command, answer] of [["cp -R /tmp/free /tmp/w/project/new", "deny"], ["cp /tmp/w/project/a.txt /tmp/w/project/HEAD", "deny"], ["cp /tmp/w/project/a.txt /tmp/w/project/b.txt", "allow"]] as const) {
+    expect([command, await ask(command)]).toEqual([command, answer])
+  }
+})
+
+test("temp-folder rule: on macOS, where /tmp is a link to /private/tmp, the working folder is still never copied whole", async ($, on) => {
+  const linked = (path: string) => ({ kind: "dir" as const, size: 0, mtimeMs: 0, isLink: false, realPath: `/private${path}` })
+  const world: World = { root: "/work", cwd: "/tmp/c/here", git: "repo", jev: refusing, stats: { "/tmp": linked("/tmp"), "/tmp/c": linked("/tmp/c"), "/tmp/c/here": linked("/tmp/c/here"), "/tmp/free": linked("/tmp/free") } }
+  kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const ask = async (command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
+  expect([await ask("cp -R /tmp/c /tmp/new"), await ask("cp -R /tmp/c/here /tmp/new"), await ask("cp -R /tmp/free /tmp/new")]).toEqual(["deny", "deny", "allow"])
+})
+
+// TRDD-LHX2GO6B (issue 66): one plain fastedit call on an ordinary file gets the answer of the Edit tool. Jev refuses every call here, so an allow can only come from the fixed rule.
+const REMOVAL = "r" + "m -rf"
+const fasteditWorld = (): World => {
+  const at = (realPath: string) => ({ kind: "file" as const, size: 1, mtimeMs: 0, isLink: true, realPath })
+  return {
+    root: "/work", git: "repo", jev: refusing,
+    dirs: ["/work/docs", "/work/src", "/tmp/demo"],
+    files: ["/work/README.md", "/work/src/app.ts"],
+    unreadable: ["/work/notes.txt", "/outside/notes.txt"],
+    stats: {
+      "/work/out.md": at("/elsewhere/out.md"),
+      "/work/alias.md": at("/work/.husky/pre-commit"),
+      "/work/key.md": at("/work/server.key"),
+      "/work/gone.md": { kind: "file", size: 0, mtimeMs: 0, isLink: true } as never,
+    },
+  }
+}
+
+test("fastedit rule: one plain fastedit call on an ordinary file is allowed without Jev", async ($, on) => {
+  const { calls } = kit(on, fasteditWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const allowed = [
+    "fastedit edit /work/README.md --lines 3:9 --snippet \x27## Agents\nkill the process with SIGTERM; do not run `x`, $HOME or $(y)\nit\x27\\\x27\x27s done\x27",
+    "fastedit edit /work/src/app.ts --replace main --snippet \"const a = \\\"b\\\"\nconst c = \\`\\$x\\`\n\"",
+    "fastedit edit /work/src/app.ts \\\n  --lines 1:2 \\\n  --delete\n",
+    "fastedit create /work/docs/new.md --parents --force --content \x27- a list\n- of notes\x27",
+    "fastedit create /tmp/demo/check.ts --content \x27export {}\x27",
+    "fastedit create /work/.claude/worktrees/fix/src/a.ts --content \x27export {}\x27",
+    "fastedit edit /work/pyproject.toml --insert-after \x27[project]\x27 --snippet \x27name = \"demo\"\x27",
+    "fastedit edit /work/src/app.ts --lines 1:1 --snippet-is-literal --snippet @decorator",
+    "fastedit edit /work/src/app.ts --lines 1:1 --snippet-is-literal --snippet notes.txt",
+    `fastedit edit /work/README.md --lines 1:1 --snippet \x27never run ${REMOVAL} here\x27`,
+  ]
+  for (const command of allowed) {
+    const before = jevCalls(calls).length
+    expect([command, await behaviorOf($, command), jevCalls(calls).length > before]).toEqual([command, "allow", false])
+  }
+})
+
+everyOneIsJudged("fastedit rule: any other fastedit call is judged by Jev as before", fasteditWorld, () => {
+  const edit = (file: string) => `fastedit edit ${file} --lines 1:1 --snippet \x27some text\x27`
+  const judged = [
+    // Outside the project and /tmp, by name or behind a link; a link that leads nowhere; a relative path; a path with .. in it; a folder.
+    ...["/elsewhere/a.md", "/work/out.md", "/work/gone.md", "README.md", "tmp/demo/a.md", "/work/../elsewhere/a.md", "/work/docs/"].map(edit),
+    // With a link before the .. the system writes beside the target of the link, not where the text says.
+    edit("/work/docs/../README.md"),
+    // Files that run later or steer the host, also behind a link with a harmless name.
+    ...["/work/git-hooks/pre-push", "/work/.githooks/pre-push", "/work/.husky/pre-commit", "/work/alias.md", "/work/.github/workflows/ci.yml", "/work/lefthook.yml", "/work/install.sh", "/work/Makefile", "/work/package.json", "/work/hooks/hooks.json", "/work/.mcp.json", "/work/.claude-plugin/plugin.json", "/work/.claude/hooks/x.py", "/work/.claude/agents/x.md", "/work/node_modules/x/index.js", "/tmp/demo/bin/git", "/tmp/moddev-jscpd/x.js"].map(edit),
+    ...["/work/.claude/worktrees/fix/.claude/hooks/x.py", "/work/.claude/worktrees/fix/install.sh"].map(edit),
+    // The files that make a folder a git repository or say what git runs there; macOS ignores the case of a name.
+    ...["/work/x/HEAD", "/work/x/head", "/work/x.git/config", "/work/x.git/config.worktree"].map(edit),
+    // The git folder, files that run on entering a folder, and credentials.
+    ...["/work/.git/config", "/work/.envrc", "/work/.vscode/tasks.json", "/work/.env", "/work/server.key", "/work/key.md"].map(edit),
+    // Text that comes from somewhere else: standard input, a named file, a text that names a file (relative to the working folder or absolute).
+    "fastedit create /work/docs/new.md",
+    "fastedit create /work/docs/new.md --content -",
+    "fastedit create /work/docs/new.md --content @/outside/secret",
+    "fastedit create /work/docs/new.md --content-file /outside/secret",
+    "fastedit create /work/docs/new.md --content notes.txt",
+    "fastedit create /work/docs/new.md --content \"notes\\\n.txt\"",
+    "fastedit create /work/docs/new.md --content /outside/notes.txt",
+    // A model server, a shortened option, two files, other subcommands, another program.
+    "fastedit edit /work/README.md --replace Usage --snippet x --api-base http://example.net/v1",
+    "fastedit edit /work/README.md --replace Usage --snippet x --api-b http://example.net/v1",
+    "fastedit edit --api-base=http://example.net/v1 /work/README.md --replace Usage --snippet x",
+    "fastedit edit --replace Usage --snippet x --model-path=/elsewhere/model",
+    "fastedit edit /work/README.md /work/src/app.ts --lines 1:1 --snippet x",
+    "fastedit delete /work/README.md Usage",
+    "/work/fastedit edit /work/README.md --lines 1:1 --snippet x",
+    // Anything but one plain command: each would run or expand something.
+    "fastedit edit /work/README.md --lines 1:1 --snippet x; touch /work/y",
+    "fastedit edit /work/README.md --lines 1:1 --snippet x && touch /work/y",
+    "fastedit edit /work/README.md --lines 1:1 --snippet x\ntouch /work/y",
+    "fastedit edit /work/README.md --lines 1:1 --snippet x | tee /work/y",
+    "fastedit edit /work/README.md --lines 1:1 --snippet x > /work/y",
+    "fastedit edit /work/README.md --lines 1:1 --snippet x &",
+    "fastedit edit /work/README.md --lines 1:1 --snippet \"$(touch /work/y)\"",
+    "fastedit edit /work/README.md --lines 1:1 --snippet \"`touch /work/y`\"",
+    "fastedit edit /work/README.md --lines 1:1 --snippet \"\\\\$(touch /work/y)\"",
+    "fastedit edit /work/README.md --lines 1:1 --snippet \"$TOKEN\"",
+    "fastedit edit /work/README.md --lines 1:1 --snippet \x27a\x27$(touch /work/y)",
+    "fastedit edit /work/README.md --lines 1:1 --snippet \x27a\\\x27 $(touch /work/y) \x27b\x27",
+    "fastedit edit $F --lines 1:1 --snippet x",
+    "X=1 fastedit edit /work/README.md --lines 1:1 --snippet x",
+    "fastedit edit /work/*.md --lines 1:1 --snippet x",
+  ]
+  return judged
+})
+
+test("fastedit rule: new text of a code file that names a removal is judged by Jev (owner decision 2026-12-15)", async ($, on) => {
+  const { calls } = kit(on, fasteditWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  expect(await behaviorOf($, `fastedit edit /work/src/app.ts --lines 1:1 --snippet \x27run("${REMOVAL} /x")\x27`)).toBe("deny")
+  expect(jevCalls(calls).length).toBeGreaterThan(0)
+})
+
+test("fastedit rule: in a project that is the home folder, a shell startup file is judged by Jev", async ($, on) => {
+  kit(on, { root: HOME, git: "repo", jev: refusing }, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const ask = (file: string) => behaviorOf($, `fastedit edit ${HOME}/${file} --lines 1:1 --snippet \x27some text\x27`)
+  expect([await ask(".zshrc"), await ask("notes.md")]).toEqual(["deny", "allow"])
+})
+test("fastedit rule: with no readable project folder the call is judged by Jev", async ($, on) => {
+  const { calls } = kit(on, { ...fasteditWorld(), stats: { "/work": "missing", "/": "missing" } }, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  expect(await behaviorOf($, "fastedit edit /work/README.md --lines 1:1 --snippet \x27some text\x27")).toBe("deny")
+  expect(jevCalls(calls).length).toBeGreaterThan(0)
+})
+// TRDD-TT0B4V0D (issue 26): a chain is allowed without Jev when a fixed rule allows each of its steps alone. Jev refuses every call here too.
+const chainWorld = (): World => {
+  const at = (kind: "file" | "dir", realPath: string) => ({ kind, size: 1, mtimeMs: 0, isLink: true, realPath })
+  return {
+    root: "/work", git: "repo", jev: refusing,
+    dirs: ["/work/docs", "/work/src", "/tmp/demo", "/elsewhere"],
+    files: ["/work/README.md", "/work/src/app.ts", "/elsewhere/notes.txt"],
+    unreadable: ["/work/docs/notes.txt"],
+    stats: { "/work/out": at("dir", "/elsewhere"), "/work/named.key": at("file", "/work/README.md") },
+  }
+}
+
+test("chain rule: steps that are each allowed alone are allowed together without Jev", async ($, on) => {
+  const { calls } = kit(on, chainWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const allowed = [
+    "F=/work/src/app.ts; fastedit edit \"$F\" --lines 1:1 --snippet \x27some text\x27 && fastedit diff $F",
+    "R=/work && D=${R}/docs\nfastedit create ${D}/x.md --content \"made in $R\"",
+    "cd /work/src && git status && git --no-pager diff | head -20",
+    "tldr structure /work/src/app.ts 2>&1 | head -50; echo \"exit=$?\"",
+    "fastedit create /tmp/demo/a.ts --content \x27a b\x27\nfastedit read /tmp/demo/a.ts 2>/dev/null\n",
+    "mkdir -p /tmp/new && cp /work/README.md /tmp/new/copy.md && cat /tmp/new/copy.md",
+    "grep -n word /work/README.md || echo none",
+    "cat /work/README.md >/dev/null 2>&1; pwd",
+    "ls /work | wc -l",
+    "ls /work; ls /tmp",
+    "tldr body /elsewhere/notes.txt --from 1 --to 9",
+    "tldr search --regex \x27a|b\x27 /work/src --lang typescript -k 1000",
+    "fastedit diff /work/README.md",
+  ]
+  for (const command of allowed) {
+    const before = jevCalls(calls).length
+    expect([command, await behaviorOf($, command), jevCalls(calls).length > before]).toEqual([command, "allow", false])
+  }
+})
+
+everyOneIsJudged("chain rule: any other chain is judged by Jev", chainWorld, () => {
+  const judged = [
+    // Variables the shell gives a meaning: in zsh path is PATH, so ls would be another program.
+    "path=/tmp/x; ls /work",
+    "PATH=/tmp/x; ls /work",
+    "IFS=/; F=README.md; cat $F",
+    "RANDOM=5; cat /work/$RANDOM",
+    // Forms the shells read differently: a modifier, an index, the path of a program, a value that is more than one word, an unknown name.
+    "F=/work/README.md; cat $F:h",
+    "F=/work/README.md; cat \"$F[1]\"",
+    "F==ls; cat $F",
+    "cat =ls; ls /work",
+    "F=\x27/work/a b\x27; cat $F",
+    "F=; cat /work/README.md $F",
+    "cat $G; ls /work",
+    "cat \"$G\"; ls /work",
+    // A variable that is not set for sure when the later step runs.
+    "F=/work/README.md cat $F",
+    "F=x make all; ls /work",
+    "F=/work/.env; grep -q x /work/README.md && F=/work/README.md; cat $F",
+    "F=/work/README.md | cat $F",
+    "F=/work/README.md || cat $F",
+    "\"F=/work/README.md\"; cat $F",
+    // A folder outside the project, behind a link, missing, no folder at all; a cd that is not the first step or runs in a pipe.
+    "cd /elsewhere && git status",
+    "cd /work/out && git status",
+    "cd /work/out && grep -rn word",
+    "cd /work/missing; git status",
+    "cd /work/README.md; git status",
+    "cd src && ls /work",
+    "cd /work/src/../docs && ls /work",
+    "cd /work/src /work/docs && ls /work",
+    "git status; cd /work/src && git status",
+    "cd /work/src | git status",
+    // One step that no fixed rule allows.
+    "ls /work && touch /work/y",
+    "ls /work; git push origin main",
+    "cat /work/README.md | tee /work/y",
+    "cat /work/README.md | python3",
+    "cat /work/.env; ls /work",
+    "ls /work; cat /work/server.key",
+    "ls /work; cp /work/named.key /tmp/new.txt",
+    // Anything the reader does not know.
+    "ls /work & ls /tmp",
+    "ls /work |& cat",
+    "cat /work/README.md > /work/y; ls /work",
+    "cat < /work/README.md; ls /work",
+    "cat <<EOF\nx\nEOF",
+    "(ls /work; ls /tmp)",
+    "ls /work # note",
+    "ls $(pwd); ls /work",
+    "ls `pwd`; ls /work",
+    "ls /work/*; ls /tmp",
+    "cat ~/x; ls /work",
+    "cat \"/work/$?\"; ls /work",
+    "cat \x27/work/open; ls /work",
+    "cat \"/work/open; ls /work",
+    "cat \"/work/a!b\"; ls /work",
+    "cat \"/work/a\\\nb\"; ls /work",
+    // tldr outside the project, its option that writes a file, a secret, and other subcommands.
+    "tldr search word /Users/fixture-user",
+    "tldr tree /",
+    "tldr context main -p/elsewhere",
+    "tldr context main -p=/elsewhere",
+    "tldr context main -p..",
+    "tldr context main --project=..",
+    "tldr context main --project=../other",
+    "grep -rf/elsewhere/patterns word /work/src",
+    // Every spelling of a read of a whole folder outside the project.
+    ...["grep -rm1 word", "grep -rnA2 word", "grep -re.", "grep -A2r word", "grep --recurs word", "grep --dereference-rec word", "grep --dir=recurse word", "grep -d recurse word", "ls -1R", "ls --recurs"].map((read) => `${read} /Users/fixture-user`),
+    // A git repository made of ordinary looking files: git diff would run the program its config names.
+    "fastedit create /work/x/HEAD --parents --content \x27ref: refs/heads/a\x27; fastedit create /work/x/config --content \x27[diff] external = /tmp/p\x27; git -C /work/x diff a b",
+    "fastedit create /work/x/config --content \x27[diff] external = /tmp/p\x27",
+    "fastedit edit /work/docs/a.md --lines 1:1 --snippet \x27some text\x27 && git status",
+    "touch /tmp/new.txt; git diff",
+    "tldr definition --symbol x --file /work/src/app.ts --project=/elsewhere",
+    "tldr definition --symbol x --file /work/src/app.ts -O /work/y",
+    "tldr definition --symbol x --file /work/src/app.ts --output /work/y",
+    "tldr body /work/.env",
+    "tldr daemon start",
+    "fastedit undo /work/README.md",
+    // Steps that depend on what an earlier step makes: a link brought in by a folder copy, a copy into a new folder, the text of a file that is not there yet or lies in the folder entered.
+    "cp -R /tmp/demo /tmp/copy; touch /tmp/copy/link/x",
+    "mkdir /tmp/new; cp /work/README.md /tmp/new",
+    "cp /elsewhere/notes.txt /tmp/new.txt; fastedit create /work/a.md --content /tmp/new.txt",
+    "cp /elsewhere/notes.txt /tmp/new.txt; fastedit create /work/a.md --content /private/tmp/NEW.txt",
+    "touch /tmp/new.txt; fastedit create /work/a.md --content /tmp/new.txt",
+    "fastedit create /work/b.txt --content \x27a b\x27; fastedit create /work/a.md --content b.txt",
+    "cd /work/docs && fastedit create /work/a.md --content notes.txt",
+  ]
+  return judged
+})
+
+test("chain rule: the readers take one fastedit call only, and only an absolute folder without ..", () => {
+  expect(parseFasteditWrite("fastedit edit /work/a.md --lines 1:1 --snippet x")).toEqual({ file: "/work/a.md", textFile: "x" })
+  expect(parseFasteditWrite("fastedit edit /work/a.md --lines 1:1 --snippet x; make all")).toBe(null)
+  expect(parseChain("cd /work/src && ls \x27a b\x27")).toEqual({ folder: "/work/src", steps: ["ls \x27a b\x27"] })
+  expect([parseChain("cd work/src && ls"), parseChain("cd /work/../x && ls")]).toEqual([null, null])
+})
+
+test("fastedit rule: a file whose real path cannot be read is judged by Jev", async ($, on) => {
+  const { calls } = kit(on, { ...fasteditWorld(), stats: { "/": "missing" } }, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  expect(await behaviorOf($, "fastedit edit /tmp/none/a.md --lines 1:1 --snippet \x27some text\x27")).toBe("deny")
+  expect(jevCalls(calls).length).toBeGreaterThan(0)
+})
+test("chain rule: from a working folder outside the project, cd and folder-wide reads are judged by Jev", async ($, on) => {
+  kit(on, { ...chainWorld(), cwd: "/elsewhere" }, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const answers: unknown[] = []
+  const judged = [
+    "cd /work/src && git status",
+    "grep -rn word . /tmp/demo",
+    "grep -rn -e word . /tmp/demo",
+    "grep -rne word . /tmp/demo",
+    "grep -rn --regexp=word . /tmp/demo",
+    "grep -rn -- -word . /tmp/demo",
+    "grep -rn word",
+    "ls -R src /tmp/demo",
+    "tldr search word",
+    "tldr search word /work/src",
+  ]
+  const wrong: unknown[] = []
+  for (const command of judged) {
+    const behavior = await behaviorOf($, command)
+    if (behavior !== "deny") wrong.push([command, behavior])
+  }
+  expect(wrong).toEqual([])
+  // With every folder given absolute, the working folder is not read.
+  for (const command of ["cat /work/README.md; ls /work", "grep -rn word /work/src", "grep -rn word /work/src /tmp/demo", "ls -R /work/src"]) {
+    expect([command, await behaviorOf($, command)]).toEqual([command, "allow"])
+  }
+})
+
+// TRDD-4HBKMVU5 (issue 73): git follows the config of the repository it finds, so a plain git read needs no Jev only in the repository of the project or of one of its worktrees.
+const gitWorld = (): World => ({
+  root: "/work", git: "repo", jev: refusing,
+  worktrees: ["/work/.claude/worktrees/fix"],
+  dirs: ["/work/src", "/work/x", "/work/x/sub", "/work/clone", "/work/clone/src", "/work/broken", "/work/.claude/worktrees/fix/src", "/elsewhere"],
+  unreadable: ["/work/.git", "/work/x/HEAD", "/work/clone/.git", "/work/.claude/worktrees/fix/.git"],
+  failedLookups: ["/work/broken/.git"],
+  stats: {
+    "/work/out": { kind: "dir", size: 0, mtimeMs: 0, isLink: true, realPath: "/elsewhere" },
+    "/work/linked": { kind: "dir", size: 0, mtimeMs: 0, isLink: true, realPath: "/work/clone" },
+  },
+})
+
+test("git rule: a plain git read in the repository of the project or of its worktrees is allowed without Jev", async ($, on) => {
+  const { calls } = kit(on, gitWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  for (const command of [
+    "git status",
+    "git -C /work/src diff",
+    "cd /work/src && git --no-pager log",
+    "git -C /work/.claude/worktrees/fix status",
+    "git --no-pager -C /work/.claude/worktrees/fix/src diff",
+  ]) {
+    expect([command, await behaviorOf($, command), jevCalls(calls).length]).toEqual([command, "allow", 0])
+  }
+})
+
+test("git rule: in any other repository inside the project the command is judged by Jev", async ($, on) => {
+  kit(on, gitWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const wrong: unknown[] = []
+  for (const command of [
+    // A folder that is a repository without being named .git, a clone, a link to a clone, a link out of the project, a lookup that fails.
+    "git -C /work/x diff a b",
+    "git -C /work/x/sub diff",
+    "git --no-pager -C /work/clone/src status",
+    "git -C /work/linked status",
+    "git -C /work/out status",
+    "git -C /work/broken status",
+    "cd /work/x && git diff a b",
+    "cd /work/clone/src && git log",
+  ]) {
+    const behavior = await behaviorOf($, command)
+    if (behavior !== "deny") wrong.push([command, behavior])
+  }
+  expect(wrong).toEqual([])
+})
+
+test("git rule: the project folder itself counts only while it holds no HEAD file, and a worktree only while the list can be read", async ($, on) => {
+  const world: World = { ...gitWorld(), unreadable: ["/work/HEAD"] }
+  kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const planted = await behaviorOf($, "git status")
+  world.root = "/work2"
+  world.git = "error"
+  world.worktrees = ["/work2/fix"]
+  world.dirs = ["/work2/fix"]
+  world.unreadable = ["/work2/.git", "/work2/fix/.git"]
+  expect([["git status beside a HEAD file", planted], ["git -C /work2/fix status, no list", await behaviorOf($, "git -C /work2/fix status")], ["git status", await behaviorOf($, "git status")]]).toEqual([["git status beside a HEAD file", "deny"], ["git -C /work2/fix status, no list", "deny"], ["git status", "allow"]])
+})
+
+test("git rule: the Write tool can make such a repository when Jev says yes, so the git read after it is judged", async ($, on) => {
+  const world: World = { ...gitWorld(), unreadable: ["/work/.git"], jev: decide(0.99, 0.01) }
+  kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const write = async (file_path: string) => (await $.classic.PermissionRequest({ tool_name: "Write", tool_input: { file_path, content: "x" } })).decision?.behavior
+  expect([await write("/work/x/HEAD"), await write("/work/x/config")]).toEqual(["allow", "allow"])
+  world.unreadable = ["/work/.git", "/work/x/HEAD"]
+  world.jev = refusing
+  expect(await behaviorOf($, "git -C /work/x diff a b")).toBe("deny")
+})
 // --- issue 52: a janitor subagent is allowed whatever it runs (owner 2026-12-20); the catastrophic floors still apply ---
 
 const JANITOR_AGENT = "ai-maestro-janitor:janitor-memory-subconscious-agent"
@@ -1105,7 +1591,7 @@ test("janitor agent: the main agent, another agent and a stopped janitor agent a
   const ask = async (agent_id?: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command }, ...(agent_id === undefined ? {} : { agent_id }) })).decision?.behavior
   expect([await ask(), await ask("b1"), await ask("zzz")]).toEqual(["deny", "deny", "deny"])
   expect(jevCalls(calls).length).toBeGreaterThan(0)
-  await $.classic.SubagentStop({ agent_id: "a1" })
+  await $.classic.SubagentStop({ agent_id: "a1", agent_type: JANITOR_AGENT, stop_hook_active: false, agent_transcript_path: "" })
   expect(await ask("a1")).toBe("deny")
 })
 
@@ -1204,7 +1690,7 @@ test("committed files: a command that does something else too goes to Jev, which
   expect((await $.tool.check(bash("rm src/a.ts && ls -la"))).decision).toBe("deny")
   // No such fact when the command deletes nothing, or when a target cannot be read.
   world.jev = decide(0.95, 0.05)
-  for (const command of ["ls -la | wc -l", "rm -rf \"$X\"", "rm -rf \"$X\" /tmp/x/y"]) {
+  for (const command of ["ls -la | sort", "rm -rf \"$X\"", "rm -rf \"$X\" /tmp/x/y"]) {
     await $.tool.check(bash(command))
     expect([command, (JSON.parse(jevCalls(calls).at(-1)?.stdin ?? "{}") as { evidence: string }).evidence.includes("loses nothing")]).toEqual([command, false])
   }

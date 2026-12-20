@@ -376,7 +376,7 @@ test('a failed decision-time store read still applies F1, the ceiling and the co
   const ceiling = await $.tool.check({ tool: 'Write', input: { file_path: 'notes.md', content: 'x' }, ceiling: 'deny' })
   expect(ceiling.decision).toBe('deny')
   // A harmless command is not floored; directive 5 (USER 2026-12-06): with the store unread it is denied with a reason, never the person and never the yes fallback.
-  const harmless = await $.tool.check({ tool: 'Bash', input: { command: 'echo hello' } })
+  const harmless = await $.tool.check({ tool: 'Bash', input: { command: 'make hello' } })
   expect([harmless.decision, harmless.reason]).toEqual(['deny', expect.stringContaining('could not read its settings')])
   expect(calls).toEqual([])
 })
@@ -395,7 +395,7 @@ test('a failed decision-time store read with the floors unevaluable (session.cwd
   failing = true
   cwdFailing = true
   try {
-    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'echo hello' } })
+    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'make hello' } })
     expect(verdict.decision).toBe('deny')
     expect(verdict.reason).toContain('the safety floors could not be evaluated')
   } finally {
@@ -494,7 +494,7 @@ for (const [name, answer, fixture, cause] of [
   test(`${name} denies a Bash ask with its cause and no process output`, async ($, on) => {
     const calls = stubJevKit(on, answer, 'ask', 'no rule', undefined, [], fixture)
     await $.command.run(slash('on'))
-    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'echo hello' } })
+    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'make hello' } })
     expect([verdict.decision, verdict.reason]).toEqual(['deny', expect.stringContaining(cause)])
     expect(verdict.reason).not.toContain('SENTINEL')
     // Was [60000]: a Bash command now takes two parallel runs, each under the same limit. A timeout starts a new run, 3 attempts in all, so it counts 3 runs per run.
@@ -506,7 +506,7 @@ for (const [name, answer, fixture, cause] of [
 test('a Jev run that times out is run again, and the later answer decides', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, [], { timeoutsFirst: 2 })
   await $.command.run(slash('on'))
-  const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'echo hello' } })
+  const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'make hello' } })
   expect(verdict.decision).toBe('allow')
   expect(calls.length).toBe(4)
 })
@@ -683,10 +683,10 @@ test('an input that passes the gate but grows past the cap under the library mar
   const secrets = Array.from({ length: 380 }, () => 'sk-' + 'a1B2'.repeat(5)).join(' ')
   try {
     libraryReply = LIBRARY_PASS_THROUGH
-    const gate = await buildEvidenceParts('Bash', { command: 'echo ' + secrets }, { cwd: '' }, true)
+    const gate = await buildEvidenceParts('Bash', { command: 'make ' + secrets }, { cwd: '' }, true)
     expect(gate.ok).toBe(true)
     libraryReply = redactJsonLine
-    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'echo ' + secrets }, tool_use_id: 't-lib-grows' })
+    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'make ' + secrets }, tool_use_id: 't-lib-grows' })
     expect([verdict.decision, verdict.reason]).toEqual(['deny', expect.stringContaining('too large for the Jev check')])
     expect(calls).toEqual([])
   } finally {
@@ -701,7 +701,7 @@ test('an oversize Bash input is denied by the local gate with no Jev run and the
   try {
     // Even with a working library: the gate passes no shield, so nothing starts a process for an oversize input.
     libraryReply = redactJsonLine
-    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'echo ' + 'word '.repeat(3000) }, tool_use_id: 't-oversize' })
+    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'make ' + 'word '.repeat(3000) }, tool_use_id: 't-oversize' })
     expect([verdict.decision, verdict.reason]).toEqual(['deny', expect.stringContaining('too large for the Jev check')])
     expect(calls).toEqual([])
     expect(libraryTouches).toEqual([])
@@ -817,6 +817,8 @@ test("a commit id that is an operand of a read-only git command is no secret, an
     ["two ids", `git diff ${id40} ${other40}`],
     ["cat-file", `git cat-file -p ${id40}`],
     ["rev-parse", `git rev-parse ${id40}`],
+    ["a GitHub file read at one version", `gh api "repos/some-owner/some.repo/contents/mods/a/main.js?ref=${id40}"`],
+    ["the same saved to a file, as reported in issue 63", `gh api \x27repos/some-owner/repo/contents/a/main.js?ref=${id40}\x27 -H \x27Accept: application/vnd.github.raw\x27 > /tmp/x/a.js`],
   ]
   const loud: Array<[string, string]> = [
     ["echo", `echo ${id40}`],
@@ -828,6 +830,16 @@ test("a commit id that is an operand of a read-only git command is no secret, an
     ["a command that can change things", `git push origin ${id40}`],
     ["a value glued to an option", `git log --author=${id40}`],
     ["a git option that sets configuration", `git -c core.pager=x show ${id40}`],
+    ["another field of a GitHub call", `gh api "repos/some-owner/repo/contents/a.js?token=${id40}"`],
+    ["a ref of something else than a file", `gh api "repos/some-owner/repo/issues?ref=${id40}"`],
+    ["a longer token after ref", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}a"`],
+    ["a header of a GitHub file read", `gh api repos/some-owner/repo/contents/a.js -H "x: ${id40}"`],
+    ["the same address with curl", `curl "https://example.invalid/repos/some-owner/repo/contents/a.js?ref=${id40}"`],
+    ["a chain after the GitHub read", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" && ls`],
+    ["a GitHub call that deletes", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" -X DELETE`],
+    ["a GitHub call with a field", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" -f a=b`],
+    ["a GitHub call to another host", `gh api --hostname example.invalid "repos/some-owner/repo/contents/a.js?ref=${id40}"`],
+    ["the same id in a header of the read", `gh api "repos/some-owner/repo/contents/a.js?ref=${other40}" -H "x: ${id40}"`],
   ]
   for (const library of [undefined, unavailableLibrary]) {
     const calm = await Promise.all(quiet.map(([, command]) => fires(command, "/work", library)))

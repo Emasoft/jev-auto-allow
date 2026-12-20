@@ -2851,13 +2851,16 @@ export function parseReleaseCall(command: string, root: string): string | null {
 }
 
 // A plain read-only command (issues 24, 25, 30, 31; owner 2026-12-20: refused reads are false positives, "i hope you fixed jev because it is unbearable that it blocks so many false positives"). WHY a fixed list and no Jev: these heads only print what they open, and register.tsx puts the call behind the floors, the gap floor and the secret-path check (unjudgedRisk), which a key or credential path still trips and then goes to Jev as before. WHY exact: ONE simple command (plainWords: no chain, pipe, redirect, substitution, glob or variable) whose head is on READ_ONLY_HEADS, or git with --no-pager and, when it names a folder, -C <dir> inside the project, and a safe subcommand. NOT recognised: find, sed, awk, sort, tee, xargs, rg (it has --pre), an arbitrary `prog --version` (it would run any script by that name), tail -f or --follow (never ends), --output (git writes the file), --ext-diff and --textconv (they run a configured program), any word under /proc, /dev or /sys (they expose the environment of running programs), git outside the project (its config can run a program), and a recursive ls or grep outside the project and /tmp. LIMIT: inside the project a git config an agent wrote earlier could still run a program on git diff (writes into .git are a protected path already), and a recursive listing or search inside the project can reach a file of stored secrets; the printed output is cleaned afterwards by the PostToolUse hook of register.tsx, which is no guarantee.
-const READ_ONLY_HEADS = new Set(["ls", "cat", "head", "tail", "wc", "cmp", "grep", "stat", "pwd"])
+const READ_ONLY_HEADS = new Set(["echo", "ls", "cat", "head", "tail", "wc", "cmp", "grep", "stat", "pwd"])
+// WHY (TRDD-TT0B4V0D): the subcommands of tldr that print what they read. By the help of tldr 0.4.1 their only option that writes a file is -O, --output (of definition), which is refused below. body and logs open one file like cat; the others can walk a folder, so they keep the limit of a recursive read.
+const READ_ONLY_TLDR = new Set(["body", "logs", "tree", "structure", "search", "references", "definition", "impact", "slice", "extract", "imports", "importers", "context", "calls"])
 const READ_ONLY_GIT = new Set(["diff", "log", "show", "status", "blame", "ls-files", "rev-parse", "rev-list", "for-each-ref", "merge-base", "describe", "cat-file"])
 export function parseReadOnlyCall(command: string, root: string, cwd: string, home: string): boolean {
   const words = plainWords(command)
   if (words === null || words.length === 0) return false
   const head = words[0] as string
-  const dotdot = (text: string) => /(^|\/)\.\.(\/|$)/.test(text)
+  // WHY also after an =: tldr context main --project=.. names the folder above too.
+  const dotdot = (text: string) => /(^|[/=])\.\.(\/|$)/.test(text)
   const inside = (path: string, base: string) => path === base || path.startsWith(`${base}/`)
   // WHY rootOk: a project folder that is the home folder or holds it would put .ssh, .aws and token files inside every folder the rule allows (review 2026-12-20).
   const rootOk = root.startsWith("/") && root !== "/" && !dotdot(root) && !(home !== "" && inside(home, root))
@@ -2874,6 +2877,10 @@ export function parseReadOnlyCall(command: string, root: string, cwd: string, ho
     const sub = words[i]
     if (sub === undefined || !READ_ONLY_GIT.has(sub)) return false
     i++
+  } else if (head === "tldr") {
+    if (!READ_ONLY_TLDR.has(words[1] ?? "") || words.some((word) => /^-[A-Za-z]*O/.test(word))) return false
+  } else if (head === "fastedit") {
+    if (words[1] !== "read" && words[1] !== "diff") return false
   } else if (!READ_ONLY_HEADS.has(head)) return false
   for (const word of words) {
     if (/^\/(?:proc|dev|sys)(?:\/|$)/.test(word) || word.startsWith("--output")) return false
@@ -2883,18 +2890,227 @@ export function parseReadOnlyCall(command: string, root: string, cwd: string, ho
     if (head === "tail" && (word.startsWith("--follow") || /^-[A-Za-z0-9]*[fF][A-Za-z0-9]*$/.test(word))) return false
   }
   // WHY a recursive read stays inside the project or /tmp (review 2026-12-20): the secret-path check looks at the operands as written, so grep -r or ls -R of a parent folder such as the home folder would reach .ssh, .aws and token files inside it. With no absolute operand the folder is the cwd, which must then be inside the project or /tmp. ls -r (reverse) counts as recursive too: it is only more cautious.
-  const recursive = (head === "ls" || head === "grep") && words.slice(1).some(word => /^-[A-Za-z]*[rR][A-Za-z]*$/.test(word) || word === "--recursive" || word === "--dereference-recursive" || word === "recurse" || word.startsWith("--directories=recurse"))
+  // WHY any r among the first letters and digits, and shortened long options: grep -rm1, grep -re. , ls -1R and grep --recurs read a whole folder too (found 2026-12-20; the former pattern took only letters up to the end of the word).
+  const recursive = (head === "tldr" && words[1] !== "body" && words[1] !== "logs") || (head === "ls" || head === "grep") && words.slice(1).some(word => /^-[A-Za-z0-9]*[rR]|^--(?:rec|deref|dir)/.test(word) || word === "recurse")
   if (recursive) {
     const scratch = ["/tmp", "/private/tmp"]
     const place = (path: string) => (rootOk && inside(path, root)) || scratch.some(base => inside(path, base))
     if (words.some(dotdot)) return false
-    const absolute = words.slice(1).filter(word => word.startsWith("/"))
+    // WHY no path glued to a short option: tldr context main -p/elsewhere and -p.. name a folder that the checks below do not see.
+    if (words.some(word => /^-[^-].*(?:\/|\.\.)/.test(word))) return false
+    const absolute = words.slice(1).map(word => word.replace(/^--[a-z-]+=/, "")).filter(word => word.startsWith("/"))
     if (absolute.some(path => !place(path))) return false
-    if (absolute.length === 0 && !place(cwd)) return false
+    // The cwd is walked too, unless every folder is given absolute: grep -r word . /tmp/x walks both. The first word of grep is its pattern, unless an option gives the pattern or -- ends the options. tldr always needs the cwd here, since its subcommand counts as a relative word.
+    const operands = words.slice(1).filter(word => !word.startsWith("-"))
+    const patternFirst = head === "grep" && !words.some(word => word === "--" || /^-[A-Za-z]*[ef]|^--(?:reg|file)/.test(word))
+    const folders = patternFirst ? operands.slice(1) : operands
+    if ((folders.length === 0 || folders.some(folder => !folder.startsWith("/"))) && !place(cwd)) return false
   }
   return true
 }
 
+// One plain command that makes or copies something in the temp folder (TRDD-H5R2CF62). Here only the words are read: register.tsx (tempWriteIsHarmless) checks on disk that every path it writes is new and really under /tmp. WHY so few forms: absolute paths only, two operands for cp, and no option that overwrites (-f), links (-l, -s) or names the target elsewhere (-t). NOT recognised: mv, because it takes the source away from a session or tool that uses it, and patch -o (issue 62), because a patch file can name further files to write.
+export type TempWrite = { head: "mkdir" | "touch"; paths: string[] } | { head: "cp"; source: string; target: string; recursive: boolean }
+export function parseTempWrite(command: string): TempWrite | null {
+  const words = plainWords(command)
+  if (words === null) return null
+  const [head, ...rest] = words
+  const flags = rest.filter((word) => word.startsWith("-"))
+  const paths = rest.filter((word) => !word.startsWith("-"))
+  if (paths.length === 0 || paths.some((path) => !path.startsWith("/") || hasDotComponent(path))) return null
+  if (head === "mkdir" && flags.every((flag) => flag === "-p")) return { head, paths }
+  if (head === "touch" && flags.length === 0) return { head, paths }
+  const [source, target] = paths
+  // WHY no slash at the end of the source: the macOS cp then copies what is inside the folder and not the folder, so the names it writes are not known here.
+  if (paths.length !== 2 || source === undefined || target === undefined || source.endsWith("/")) return null
+  if (head === "cp" && flags.every((flag) => /^-[aprR]+$/.test(flag))) return { head, source, target, recursive: flags.some((flag) => /[arR]/.test(flag)) }
+  return null
+}
+// Variables a command may set for its own steps: names the shells give no meaning. WHY a short list: in zsh path is tied to PATH (as are fpath, cdpath and module_path), so path=/tmp/x chooses which program ls runs; IFS splits words, and RANDOM or SECONDS never hold what was put in.
+const STEP_VARIABLE = /^(?:[A-Za-z]|[A-Z][A-Z0-9]|FILE|DIR|ROOT|REPO|OUT|BODY)$/
+const VARIABLE_SET = /([A-Za-z_][A-Za-z0-9_]*)=/y
+const VARIABLE_USE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)|\?)/y
+// A redirect that stores nothing.
+const QUIET_REDIRECT = /(?:2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t\n;|&]|$)/y
+
+// The steps of a command as lists of words (TRDD-LHX2GO6B, TRDD-TT0B4V0D): split at ; && || | and line breaks outside quotes, quotes and escapes read as the shell reads them, variables the command itself set to plain text filled in, QUIET_REDIRECT left out. null for everything else: a substitution, another redirect, a heredoc, a glob, a ~, a &, a group, an unknown variable, a comment. WHY its own reader: plainWords guards removals, where a name with a line break or a second step must never pass.
+export function shellSteps(command: string): string[][] | null {
+  const text = command.replace(/^[ \t\n]+|[ \t\n]+$/g, "")
+  if (text.includes("\0")) return null
+  const steps: string[][] = []
+  const variables = new Map<string, string>()
+  let words: string[] = []
+  let word: string | null = null
+  let setting: string | null = null
+  let hasStatus = false
+  let i = 0
+  const endStep = (separator: string): boolean => {
+    const done = word === null ? words : [...words, word]
+    const [name, showsStatus] = [setting, hasStatus]
+    words = []
+    word = null
+    setting = null
+    hasStatus = false
+    // WHY first and before no pipe: after another step a variable or a cd may not take effect (false && F=x), and next to a pipe it can run in a shell of its own. Later steps would then mean something else than what was checked.
+    const first = steps.length === 0 && !separator.startsWith("|")
+    if (name !== null) {
+      if (!first || done.length !== 1) return false
+      variables.set(name, done[0] as string)
+    } else if (done.length > 0) {
+      if ((done[0] === "cd" && !first) || (showsStatus && done[0] !== "echo")) return false
+      steps.push(done)
+    }
+    return true
+  }
+  const valueAt = (): string | null => {
+    VARIABLE_USE.lastIndex = i
+    const found = VARIABLE_USE.exec(text)
+    if (found === null) return null
+    i = VARIABLE_USE.lastIndex
+    const name = found[1] ?? found[2]
+    if (name === undefined) {
+      // The exit status, a number: only echo may show it.
+      hasStatus = true
+      return "0"
+    }
+    // WHY: zsh reads $F:h as the folder of the value and $F[1] as its first character.
+    return text[i] === ":" || text[i] === "[" ? null : (variables.get(name) ?? null)
+  }
+  while (i < text.length) {
+    const c = text[i] as string
+    const next = text[i + 1]
+    const separator = c === ";" || c === "\n" ? c : (c === "&" || c === "|") && next === c ? c + c : c === "|" ? c : null
+    if (separator !== null) {
+      if (!endStep(separator)) return null
+      i += separator.length
+      continue
+    }
+    if (c === " " || c === "\t") {
+      if (word !== null) words.push(word)
+      word = null
+      i++
+      continue
+    }
+    if (word === null) {
+      QUIET_REDIRECT.lastIndex = i
+      if (QUIET_REDIRECT.test(text)) {
+        i = QUIET_REDIRECT.lastIndex
+        continue
+      }
+      VARIABLE_SET.lastIndex = i
+      const set = words.length === 0 && setting === null ? VARIABLE_SET.exec(text) : null
+      // WHY no = at the start of a word or a value: zsh reads =ls as the path of the program ls.
+      if (c === "=" || (set !== null && (!STEP_VARIABLE.test(set[1] as string) || text[VARIABLE_SET.lastIndex] === "="))) return null
+      if (set !== null) {
+        setting = set[1] as string
+        word = ""
+        i = VARIABLE_SET.lastIndex
+        continue
+      }
+    }
+    if (c === "\\") {
+      if (next !== "\n" && next !== "\x27" && next !== "\"") return null
+      if (next !== "\n") word = (word ?? "") + next
+      i += 2
+    } else if (c === "\x27") {
+      const end = text.indexOf("\x27", i + 1)
+      if (end < 0) return null
+      word = (word ?? "") + text.slice(i + 1, end)
+      i = end + 1
+    } else if (c === "\"") {
+      word ??= ""
+      i++
+      while (text[i] !== "\"") {
+        const d = text[i]
+        if (d === undefined || d === "`" || d === "!") return null
+        if (d === "$") {
+          const value = valueAt()
+          if (value === null) return null
+          word += value
+        } else if (d === "\\") {
+          const escaped = text[i + 1]
+          if (escaped === undefined || escaped === "\n") return null
+          word += "\"\\$`".includes(escaped) ? escaped : "\\" + escaped
+          i += 2
+        } else {
+          word += d
+          i++
+        }
+      }
+      i++
+    } else if (c === "$") {
+      const value = valueAt()
+      // Outside quotes a value with a space or a pattern in it would not stay one word in every shell.
+      if (value === null || !PLAIN_WORD.test(value)) return null
+      word = (word ?? "") + value
+    } else if (PLAIN_CHAR.test(c)) {
+      word = (word ?? "") + c
+      i++
+    } else return null
+  }
+  return endStep("") ? steps : null
+}
+
+// One plain fastedit call that changes or creates one file (TRDD-LHX2GO6B, issue 66). Here only the words are read: register.tsx (fasteditWriteIsOrdinary) checks the file. WHY only these options: the others name a model server (--api-base) or a file to read (--content-file), and argparse takes a shortened option name too, so an unknown word starting with - is never let through. textFile: a one-line text that fastedit reads as a file when a file of that name exists (its limit is 1024 characters), else null.
+export type FasteditWrite = { file: string; textFile: string | null }
+const FASTEDIT_VALUES = new Set(["--snippet", "--content", "--lines", "--replace", "--replace-literal", "--insert-after", "--insert-before", "--after", "--occurrence", "--indent"])
+const FASTEDIT_SWITCHES = new Set(["--delete", "--after-imports", "--force", "--parents", "--snippet-is-literal", "--content-is-literal"])
+export function parseFasteditWrite(command: string): FasteditWrite | null {
+  const steps = shellSteps(command)
+  const words = steps?.length === 1 ? (steps[0] as string[]) : null
+  if (words === null || words[0] !== "fastedit" || (words[1] !== "edit" && words[1] !== "create")) return null
+  let file: string | null = null
+  let text: string | null = null
+  let literal = false
+  for (let i = 2; i < words.length; i++) {
+    const word = words[i] as string
+    if (FASTEDIT_SWITCHES.has(word)) {
+      if (word.endsWith("-is-literal")) literal = true
+    } else if (FASTEDIT_VALUES.has(word)) {
+      const value = words[++i]
+      // WHY no short word that starts with -: a lone - takes the text from standard input, and an option in the place of a value means the call was misread.
+      if (value === undefined || (value.startsWith("-") && !/\s/.test(value))) return null
+      if (word === "--snippet" || word === "--content") text = value
+    } else if (file !== null) return null
+    else file = word
+  }
+  // An option that is not listed above was read as a file, so it ends here or at the second file.
+  if (file === null || !file.startsWith("/") || file.endsWith("/") || hasDotComponent(file)) return null
+  // A create without --content takes its text from standard input.
+  if (words[1] === "create" && text === null) return null
+  if (text === null || literal) return { file, textFile: null }
+  if (text.startsWith("@")) return null
+  return { file, textFile: text !== "" && text.length < 1024 && !/[\r\n]/.test(text) ? text : null }
+}
+
+// Whether a file can make the folder it is in a git repository, or set what git runs there (review 2026-12-20, shown by a real run). WHY by name: HEAD, refs, objects and config in any ordinary folder are a repository, and git diff there runs the program its config names; without a HEAD file git sees none. Files under .git are refused by the floors already.
+export function isRepositoryFile(path: string): boolean {
+  return /\/(?:HEAD|config(?:\.worktree)?)$/i.test(path)
+}
+
+// Whether the text of a file runs later by itself or steers the host (TRDD-LHX2GO6B): the repository files, the planted and config targets above, the .claude folder of a project (its hooks, agents, skills and rules), and folders of programs.
+export function runsTextLater(path: string): boolean {
+  // WHY without the worktree part: .claude/worktrees/<name> is a whole checkout, so its files are ordinary, and a .claude folder inside it still counts.
+  const inCheckout = path.replace(/\/\.claude\/worktrees\/[^/]+(?=\/)/gi, "")
+  return isRepositoryFile(path) || PLANTED_TARGET.test(path) || CONFIG_TARGET.test(path) || /\/(?:\.claude|\.?bin|node_modules|moddev-jscpd)\//i.test(inCheckout)
+}
+
+// A command whose steps are checked one by one (TRDD-TT0B4V0D, issue 26): the project folder a first cd enters, or null, and each step written as one plain command, so that it meets the same checks as a command typed alone. null when shellSteps cannot read it.
+export type Chain = { folder: string | null; steps: string[] }
+export function parseChain(command: string): Chain | null {
+  const steps = shellSteps(command)
+  const first = steps?.[0]
+  if (steps === null || first === undefined) return null
+  const written = steps.map((words) => words.map(literalWord).join(" "))
+  if (first[0] !== "cd") return { folder: null, steps: written }
+  const folder = first[1]
+  if (first.length !== 2 || folder === undefined || !folder.startsWith("/") || hasDotComponent(folder)) return null
+  return { folder, steps: written.slice(1) }
+}
+// A word that shellSteps reads back unchanged. plainWords does not read the last form, so a read-only step with such a word goes to Jev.
+function literalWord(word: string): string {
+  return word.includes("\x27") && /["$`\\!]/.test(word) ? "\x27" + word.replace(/\x27/g, "\x27\\\x27\x27") + "\x27" : shellWord(word)
+}
 // Words of a command made only of plain characters: bare words of PLAIN_CHAR, single-quoted text with no newline, double-quoted text without $, backquote, backslash or !. Anything else (a pipe, a chain, a redirect, a substitution, a variable, a glob, a ~, a newline) returns null, so only one exact simple command is ever recognised.
 const PLAIN_CHAR = /[A-Za-z0-9_./@%+,:=-]/
 const PLAIN_WORD = /^[A-Za-z0-9_./@%+,:=-]+$/

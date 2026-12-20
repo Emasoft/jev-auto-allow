@@ -422,9 +422,20 @@ function gitCommitIds(text: string): ReadonlySet<string> {
   return new Set(words.slice(i + 1).filter((word) => GIT_COMMIT_ID.test(word)))
 }
 
+// The id a plain `gh api` read of a repository file names as its version (issue 63): `gh api repos/<owner>/<repo>/contents/<path>?ref=<id>`. WHY only there: GitHub takes nothing but a branch, a tag or a commit id in that place. WHY a closing redirect is cut off first: plainWords reads no redirect, the reported command had one, and where the answer is saved does not change what the id is.
+const GITHUB_FILE_VERSION = /^\/?repos\/[\w.-]+\/[\w.-]+\/contents\/[^?]*\?ref=([0-9a-fA-F]{40})$/
+function githubCommitIds(text: string): ReadonlySet<string> {
+  const words = plainWords(text.replace(PLACEHOLDER, "PLACEHOLDER").replace(/\s>\s*[\w./~-]+\s*$/, ""))
+  if (words === null || words[0] !== "gh" || words[1] !== "api") return NO_COMMIT_IDS
+  const id = GITHUB_FILE_VERSION.exec(words[2] ?? "")?.[1]
+  // WHY nothing but headers may follow: a method, a field or another host would make it more than a read of a file on GitHub.
+  const onlyHeaders = words.slice(3).every((word, at) => at % 2 === 1 || word === "-H")
+  return id !== undefined && onlyHeaders ? new Set([id]) : NO_COMMIT_IDS
+}
+
 function netRedact(text: string): string {
-  const commitIds = gitCommitIds(text)
-  return text.split(NET_SPLIT).map((part, index) => (index % 2 === 1 || commitIds.has(part) ? part : netToken(part))).join('')
+  const commitIds = new Set([...gitCommitIds(text), ...githubCommitIds(text)])
+  return text.split(NET_SPLIT).map((part, index) => (index % 2 === 1 || commitIds.has(part) ? part : netToken(part))).join("")
 }
 
 function mapLeaves(value: unknown, change: (text: string) => string): unknown {

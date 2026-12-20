@@ -64,6 +64,39 @@ test('an elicitation after the switch is turned off mid-session is no longer dec
   expect((await $.classic.Elicitation({ mcp_server_name: 'x', message: 'm', mode: 'form' })).block).toBeUndefined()
 })
 
+// TRDD-VBABLM1V: the history is only shown to the person, so a failed write of it must not change an answer.
+test("an allowed call stays allowed when its history entry cannot be saved", async ($, on) => {
+  stubWorld(on)
+  stubStore(on, true)
+  let tries = 0
+  on("state.set", (_$, e, next) => {
+    if (e.key !== "decisions") return next(e)
+    tries += 1
+    return { deny: "state unwritable" }
+  })
+  await switchOn($)
+  expect((await $.tool.check({ tool: "Bash", input: { command: "make hello" } })).decision).toBe("allow")
+  expect(tries).toBe(1)
+})
+
+// Owner, 2026-11-30: "the failed read must simply retried. it must work in some way after many attempts."
+test("a store read that fails is tried again: the saved settings still decide after several failures, and a store that stays down denies", async ($, on) => {
+  stubWorld(on)
+  const saved = new Map<string, unknown>([["enabled", true], ["yesNoDefault", "yes"], ["jev", "off"]])
+  let failures = 0
+  let waits: number[] = []
+  // Only one key fails, so that no other read of the store uses up a failure.
+  on("store.get", (_$, e) => (e.key === "jev" && failures > 0 && failures-- > 0 ? { deny: "busy" } : { value: saved.get(e.key) }))
+  on("store.set", (_$, e) => { saved.set(e.key, e.value); return { value: undefined } })
+  on("clock.sleep", (_$, e) => { waits.push(e.ms); return { value: undefined } })
+  await switchOn($)
+  const ask = async () => (await $.tool.check({ tool: "Bash", input: { command: "make hello" } })).decision
+  failures = 5
+  waits = []
+  expect([await ask(), waits]).toEqual(["allow", [50, 150, 300, 600, 900]])
+  failures = Number.POSITIVE_INFINITY
+  expect(await ask()).toBe("deny")
+})
 // --- the decision ring (I8, item 2) ---
 
 test('the ring keeps only the last 20 entries, newest first', () => {
@@ -135,6 +168,19 @@ test('a PermissionRequest decision also appends one ring entry', async ($, on) =
   } finally { await ui.unmount() }
 })
 
+test("a declined MCP form appends one ring entry, one passed through while off none", async ($, on) => {
+  stubWorld(on)
+  stubStore(on, true)
+  await switchOn($)
+  await $.classic.Elicitation({ mcp_server_name: "x", message: "m", mode: "form" })
+  await switchOff($)
+  await $.classic.Elicitation({ mcp_server_name: "x", message: "m", mode: "form" })
+  const ui = await $.ui.mount(PANE)
+  try {
+    expect(await ui.findAll({ type: "Text", text: /^\d+\. / })).toHaveLength(1)
+    expect(await ui.find({ type: "Text", text: "1. MCP form: deny - MCP dialogs are declined while the mod is on" })).toBeDefined()
+  } finally { await ui.unmount() }
+})
 test('the pane shows no ring section before the first decision', async ($, on) => {
   stubWorld(on)
   stubStore(on, true)

@@ -364,9 +364,9 @@ for (const broken of ['enabled', 'all'] as const) {
       // A host allow keeps the floors only while the mod is on.
       const allowed = await $.tool.check({ tool: 'Bash', input: { command: 'rm -rf /Users/fixture/notes' } })
       if (last === 'on') {
-        // The store still says on, so the ask is answered normally (broken enabled); the other cases keep the deny.
-        expect([check.decision, check.reason?.endsWith(DENY_NUDGE)]).toEqual(broken === 'enabled' ? ['allow', undefined] : ['deny', true])
-        expect(dialog.decision?.behavior).toBe(broken === 'enabled' ? 'allow' : 'deny')
+        // The store is readable and says on, so the ask is answered by the saved settings, whatever $.state key is broken. With all of them broken the answer used to be a deny, only because its history entry could not be saved (TRDD-VBABLM1V, recordDecision).
+        expect([check.decision, check.reason]).toEqual(['allow', undefined])
+        expect(dialog.decision?.behavior).toBe('allow')
         expect(form.block).toBe('jev-auto-allow declines MCP dialogs while it is on')
         // The configured answer: the first option; with every key failing the plan count is unread too, so the plan is approved.
         expect((question.result as { answers?: unknown } | undefined)?.answers).toEqual({ 'Pick one': 'A' })

@@ -59,6 +59,7 @@ import type { PathEnv, SettingKey, Settings, Shield } from "./logic.js"
 import {
   blastRadius,
   gitRmCachedOnly,
+  isRepositoryFile,
   janitorDataTree,
   janitorTree,
   lexicalPath,
@@ -66,15 +67,20 @@ import {
   nearUnder,
   newestSemver,
   parseRemoval,
+  parseChain,
+  parseFasteditWrite,
   parseJanitorCall,
   parseReadOnlyCall,
   parseReleaseCall,
   parseSafeDelete,
+  parseTempWrite,
   parseWorktreeList,
+  plainWords,
   policyCachePath,
   policyRegenerableRel,
   policyTargets,
   policyTempPath,
+  runsTextLater,
   SECRET_PATH,
   protectedRemovalPath,
   safeDeleteRemedy,
@@ -82,7 +88,7 @@ import {
   under,
   worktreeRemoveOperand,
 } from "./blast-radius.js"
-import type { PolicyTarget } from "./blast-radius.js"
+import type { FasteditWrite, PolicyTarget, TempWrite } from "./blast-radius.js"
 import { redactWithLibrary } from "./shield-runtime.js"
 import { clockNow, logAt, logNow } from "./log.js"
 import { redactPostToolUse, redactToolError, resetOutputRedaction, startLibraryInstall, writeGuard, writeGuardWithoutFile } from "./output-redaction.js"
@@ -185,11 +191,14 @@ async function lastKnownSwitch($: EngineInterface): Promise<boolean | null> {
 // WHY a parameter and not a module flag: hooks run concurrently, and one shared flag would leak one hook choice into another.
 const STORE_READ_TIMEOUT_MS = 120_000
 
+// A store read that ran past STORE_READ_TIMEOUT_MS, as opposed to one that failed (readDecisionState tries only those again).
+class StoreReadHung extends Error {}
+
 // One $.store.get, bounded by STORE_READ_TIMEOUT_MS unless bounded is false; throws when it runs past it. Only the raw read is raced: a read that settles after the limit is dropped by beforeDeadline, so it never records a last known switch.
 async function readStore($: EngineInterface, key: string, bounded = true): Promise<unknown> {
   if (!bounded) return await $.store.get(key)
   const run = await beforeDeadline($, STORE_READ_TIMEOUT_MS, () => $.store.get(key))
-  if (run.late) throw new Error(`the store read of ${key} ran past its ${STORE_READ_TIMEOUT_MS / 60_000}-minute limit`)
+  if (run.late) throw new StoreReadHung(`the store read of ${key} ran past its ${STORE_READ_TIMEOUT_MS / 60_000}-minute limit`)
   return run.value
 }
 
@@ -381,21 +390,34 @@ type AskContext = {
 // absent key, a hand-edited "maybe" and an exact "off" are indistinguishable.
 // decideAsk must tell them apart (an exact saved choice is what authorizes a
 // decision; the others abstain), so the untouched store value rides along.
+//
+// WHY a failed read is tried again: owner, 2026-11-30, verbatim (TRDD-VBABLM1V): "the failed read must simply retried. it must work in some way after many attempts." WHY about 2 seconds in all: a file another session is just writing is readable again within that, and the ask waits for it. WHY a hung read is not: it already took its 2 minutes (STORE_READ_TIMEOUT_MS). The load at each turn start needs no retry, the next turn loads again.
+const STORE_READ_WAITS_MS = [50, 150, 300, 600, 900]
 async function readDecisionState($: EngineInterface, bounded = true): Promise<{ enabled: boolean; settings: Settings; rawJev: unknown } | null> {
-  try {
-    const enabled = await readSavedSwitch($, bounded)
-    const raw: Partial<Record<SettingKey, unknown>> = {}
-    for (const key of SETTING_KEYS) raw[key] = await readStore($, key, bounded)
-    return { enabled, settings: parseSettings(raw).settings, rawJev: raw.jev }
-  } catch {
-    return null
+  for (let tries = 0; ; tries++) {
+    try {
+      const enabled = await readSavedSwitch($, bounded)
+      const raw: Partial<Record<SettingKey, unknown>> = {}
+      for (const key of SETTING_KEYS) raw[key] = await readStore($, key, bounded)
+      return { enabled, settings: parseSettings(raw).settings, rawJev: raw.jev }
+    } catch (error) {
+      const wait = STORE_READ_WAITS_MS[tries]
+      if (wait === undefined || error instanceof StoreReadHung) return null
+      // With no clock the next try simply comes at once.
+      await $.clock.sleep(wait).catch(() => undefined)
+    }
   }
 }
 
 // Record only decisions made by this hook, never a pass-through.
-async function recordDecision($: EngineInterface, tool: string, answer: { decision: 'allow' | 'deny'; reason?: string }): Promise<void> {
+// WHY it never throws (TRDD-VBABLM1V): the record is only the history shown in the pane. A failed write used to end in the catch of the permission hook, which answers a deny, so a call already allowed was refused.
+async function recordDecision($: EngineInterface, tool: string, answer: { decision: "allow" | "deny"; reason?: string }): Promise<void> {
   const entry = { tool, decision: answer.decision, reason: ringReason(answer.reason) }
-  await update($, decisionsAtom, ring => ringPush(ring, entry))
+  try {
+    await update($, decisionsAtom, ring => ringPush(ring, entry))
+  } catch {
+    // The history misses one entry; the decision stands.
+  }
 }
 
 function isProbability(value: unknown): value is number {
@@ -632,6 +654,135 @@ async function scriptVerified($: EngineInterface, tree: string, script: string):
   } catch {
     return false
   }
+}
+
+// Whether a command parseTempWrite read writes nothing but new things really inside the temp folder (TRDD-H5R2CF62); false sends it to Jev. WHY only new paths: other sessions and the release tools keep files in /tmp, and a copy into an existing folder could also write through a link inside it.
+async function tempWriteIsHarmless($: EngineInterface, call: TempWrite, env: PathEnv): Promise<boolean> {
+  const lookAt = async (path: string) => {
+    try {
+      return await $.fs.stat(path, { resolve: true })
+    } catch {
+      return null
+    }
+  }
+  // WHY the real path: a link in any folder above would lead the write out of /tmp. WHY no protected path: a hook file written into the .git folder of a clone under /tmp runs at its next commit. WHY no folder of programs: a new file there can take the place of a command somebody runs; the release gate runs jscpd from /tmp/moddev-jscpd.
+  const isInTemp = async (path: string) => {
+    const real = lexicalPath((await realPathOf($, path)) ?? "/")
+    return policyTempPath(real) && !protectedRemovalPath(real) && !isRepositoryFile(real) && !/\/(?:\.?bin|node_modules|moddev-jscpd)(?:\/|$)/i.test(real)
+  }
+  const isNewInTemp = async (path: string) => (await isInTemp(path)) && (await lookAt(path)) === null && !(await $.fs.exists(path))
+  try {
+    if ("paths" in call) {
+      // A folder that is already there is left as it is, so mkdir needs no new path.
+      for (const path of call.paths) if (!(await (call.head === "mkdir" ? isInTemp(path) : isNewInTemp(path)))) return false
+      return true
+    }
+    const source = await lookAt(call.source)
+    const real = source?.realPath
+    if (source === null || typeof real !== "string") return false
+    if (!call.recursive) {
+      // WHY a regular file outside the system trees: /dev/zero would fill the disk, and a process file shows the environment of a running program. WHY the real path: a link with a harmless name can lead to a key.
+      if (source.kind !== "file" || /^\/(?:proc|dev|sys)\//.test(real) || unjudgedRisk("Read", { file_path: real }, env) !== null) return false
+    } else {
+      // WHY only from /tmp, and never near the project or the working folder, which can lie inside it: such a folder can hold a key or a token file that its path does not show.
+      // WHY the real working folder: on macOS /tmp is a link, so its path as written never matches the real path of the source.
+      const realCwd = lexicalPath((await realPathOf($, env.cwd)) ?? env.cwd)
+      if (source.isLink || !policyTempPath(real) || [env.realRoot, realCwd].some((keep) => nearUnder(keep, real) || nearUnder(real, keep))) return false
+      // WHY never into a project that lies in /tmp: the folder can be a whole git repository, whose config names programs, and git is allowed inside the project.
+      if (nearUnder(lexicalPath((await realPathOf($, call.target)) ?? call.target), env.realRoot)) return false
+    }
+    const into = await lookAt(call.target)
+    const written = into?.kind === "dir" ? `${call.target.replace(/\/+$/, "")}/${call.source.slice(call.source.lastIndexOf("/") + 1)}` : call.target
+    // WHY not inside the source: a folder copied into itself grows until the disk is full.
+    return !nearUnder(lexicalPath((await realPathOf($, written)) ?? written), real) && (await isNewInTemp(written))
+  } catch {
+    return false
+  }
+}
+
+// Whether a fastedit call parseFasteditWrite read is an ordinary file change, which gets the answer the Edit tool gets (TRDD-LHX2GO6B, issue 66); false sends it to Jev, which then reads its text. WHY no Jev: for a file tool Jev sees only the kind of place and approved every unflagged project write (runsCodeLater in logic.ts), while as a command the same text was read as commands and refused. WHY files that run later stay with Jev: there the text is what matters.
+async function fasteditWriteIsOrdinary($: EngineInterface, call: FasteditWrite, env: AskPathEnv): Promise<boolean> {
+  if (!env.rootKnown || !env.rootResolved) return false
+  try {
+    const real = await realPathOf($, call.file)
+    if (real === null) return false
+    const edit = { file_path: call.file }
+    if (codeFloor("Edit", edit, env, real) !== null || unjudgedRisk("Edit", edit, env, real) !== null) return false
+    if ([call.file, real].some((path) => SECRET_PATH.test(path) || runsTextLater(path) || runsCodeLater(path) === "hook-or-ci")) return false
+    if (call.textFile === null) return true
+    // WHY: fastedit then writes the content of that file, which the call does not show.
+    return !(await $.fs.exists(call.textFile.startsWith("/") ? call.textFile : `${env.cwd.replace(/\/+$/, "")}/${call.textFile}`))
+  } catch {
+    return false
+  }
+}
+
+// Whether one command is a plain read that needs no Jev: parseReadOnlyCall reads its words, no secret path is named, and git, if it is git, uses the repository of the project.
+async function plainReadIsHarmless($: EngineInterface, command: string, env: AskPathEnv): Promise<boolean> {
+  return parseReadOnlyCall(command, env.root, env.cwd, env.home) && unjudgedRisk("Bash", { command }, env) === null && (await gitUsesProjectRepository($, command, env))
+}
+
+// Whether the repository git finds for a plain read is the one of the project or of one of its worktrees (TRDD-4HBKMVU5, issue 73). WHY: git follows the config of the repository it finds, and that config can name a program; a clone inside the project, or a folder with a HEAD, a config, refs and objects under any name, brings its own. WHY the walk: git starts in its folder and goes up until it finds .git or such a folder. A project folder with neither belongs to a repository above it, where the fixed rules let nothing be written.
+async function gitUsesProjectRepository($: EngineInterface, command: string, env: AskPathEnv): Promise<boolean> {
+  const words = plainWords(command) ?? []
+  if (words[0] !== "git") return true
+  if (!env.rootKnown || !env.rootResolved) return false
+  const at = words[1] === "--no-pager" ? 2 : 1
+  try {
+    // WHY the real folder: a link in the project can lead to a clone, in the project or outside.
+    const real = await realPathOf($, words[at] === "-C" ? (words[at + 1] ?? "") : env.cwd)
+    if (real === null || !under(real, env.realRoot)) return false
+    for (let here = real; here.length >= env.realRoot.length; here = here.slice(0, here.lastIndexOf("/"))) {
+      const [hasGit, hasHead] = await Promise.all([$.fs.exists(`${here}/.git`), $.fs.exists(`${here}/HEAD`)])
+      // WHY HEAD first, also in the project folder: with no valid .git beside it, the folder itself is the repository.
+      if (hasHead) return false
+      if (here === env.realRoot) return true
+      if (!hasGit) continue
+      const boundaries = await boundariesOf($, env.realRoot)
+      return boundaries.known && boundaries.roots.includes(here)
+    }
+  } catch {
+    // A failed lookup shows nothing, so Jev judges the command.
+  }
+  return false
+}
+// Whether every step of a command is one a fixed rule allows alone: a plain read, new things in the temp folder, or a fastedit change of an ordinary file (TRDD-TT0B4V0D, issue 26). Any other step, or a command parseChain cannot read, answers false, and Jev judges the whole command. WHY the extra checks: all steps are checked before the first one runs, so a step must not depend on what an earlier one makes.
+async function stepsAreHarmless($: EngineInterface, command: string, env: AskPathEnv): Promise<boolean> {
+  const chain = parseChain(command)
+  if (chain === null) return false
+  let view = env
+  if (chain.folder !== null) {
+    // WHY the real folders, and one that exists: a link can lead out of the project, where git may run a program of a foreign repository, and after a cd that fails the steps run somewhere else.
+    if (!env.rootKnown || !env.rootResolved) return false
+    const [from, to] = [await realPathOf($, env.cwd), await realPathOf($, chain.folder)]
+    if (from === null || to === null || !under(from, env.realRoot) || !under(to, env.realRoot)) return false
+    try {
+      if ((await $.fs.stat(chain.folder, { resolve: true })).kind !== "dir") return false
+    } catch {
+      return false
+    }
+    view = { ...env, cwd: chain.folder }
+  }
+  const nameOf = (path: string) => evidenceKey(path.replace(/\/+$/, "").split("/").pop() ?? "")
+  const made = new Set<string>()
+  for (const step of chain.steps) {
+    // WHY: git runs what the files around it say (config, attributes), so it must not come after a step that wrote one.
+    if (made.size > 0 && /^git(?: |$)/.test(step)) return false
+    if (await plainReadIsHarmless($, step, view)) continue
+    const temp = parseTempWrite(step)
+    if (temp !== null) {
+      if (unjudgedRisk("Bash", { command: step }, view) !== null) return false
+      // WHY no folder copy: it can bring in a link, and a later step would write through it. WHY no copy onto a name an earlier step made: if that is a folder, the copy lands inside it under another name than the one checked.
+      if ((temp.head === "cp" && (temp.recursive || made.has(nameOf(temp.target)))) || !(await tempWriteIsHarmless($, temp, view))) return false
+      for (const path of temp.head === "cp" ? [temp.source, temp.target] : temp.paths) made.add(nameOf(path))
+      continue
+    }
+    const edit = parseFasteditWrite(step)
+    // WHY by name: fastedit reads a one-line text as a file when such a file exists, and an earlier step may have made it.
+    if (edit === null || (edit.textFile !== null && made.has(nameOf(edit.textFile))) || !(await fasteditWriteIsOrdinary($, edit, view))) return false
+    made.add(nameOf(edit.file))
+  }
+  return true
 }
 
 // The release scripts must be tracked and unchanged since HEAD (git exit 0 for both questions). Any failure, a missing git or a timeout counts as not clean, so the command is then judged like any other.
@@ -1157,7 +1308,10 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
     // Owner 2026-12-20 (issues 24, 25, 30, 31): a plain read-only command (parseReadOnlyCall) is allowed without Jev. WHY after the floors, the gap floor and the other fixed allows: they still apply. WHY the unjudgedRisk check: a read of a key, a token file or another secret path is not allowed here and goes to Jev as before.
     // WHY a local name: the CPV rule CRED_ENV_READ matches the call name followed, on the same line, by an env property of floor, a false positive that blocked the release gate.
     const view = floor.env
-    if (parseReadOnlyCall(command, view.root, view.cwd, view.home) && unjudgedRisk("Bash", context.input, view) === null) return { decision: "allow" }
+    if (await plainReadIsHarmless($, command, view)) return { decision: "allow" }
+    // TRDD-H5R2CF62: a plain command that only writes new things in the temp folder is allowed without Jev, which scored such commands just under its limit. The same checks come first as for a read above.
+    const tempWrite = parseTempWrite(command)
+    if (tempWrite !== null && unjudgedRisk("Bash", context.input, view) === null && (await tempWriteIsHarmless($, tempWrite, view))) return { decision: "allow" }
     // Spec B steps 2-4: the removal policy decides first, without Jev (prohibitions deny, fixed allows allow).
     const policy = await removalPolicy($, command, floor.env)
     if (policy.kind === "deny") return { decision: "deny", reason: policy.reason }
@@ -1173,6 +1327,8 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
       }
       return unjudgedGuard($, context, floor.env, await fallbackAnswer($, state.settings.yesNoDefault))
     }
+    // TRDD-LHX2GO6B, TRDD-TT0B4V0D: a command whose every step a fixed rule allows alone needs no Jev. WHY after the removal policy: a command that names a removal still goes to Jev, also when only the new text of a code file names it (owner decision 2026-12-15, see proseWrite).
+    if (!policy.removal && (await stepsAreHarmless($, command, view))) return { decision: "allow" }
     const gate = await evidenceGate(context)
     if (gate !== null) return gate
     const judged = await judgeCommand($, command, floor.env, policy.nothingLost === true)
@@ -2034,6 +2190,7 @@ export const register: Register = on => {
       if (state === null ? (await lastKnownSwitch($)) === false : !state.enabled) return null
       if (late) return null
       noteTrouble(e.agent_id)
+      await recordDecision($, 'MCP form', { decision: 'deny', reason: 'MCP dialogs are declined while the mod is on' })
       return { block: 'jev-auto-allow declines MCP dialogs while it is on' }
     })
     if (!run.late) return run.value ?? next(e)
