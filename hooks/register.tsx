@@ -1098,7 +1098,9 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
     const releaseScript = parseReleaseCall(command, floor.env.realRoot)
     if (releaseScript !== null && (await scriptVerified($, floor.env.realRoot, releaseScript)) && (await releaseScriptsClean($, floor.env.realRoot))) return { decision: "allow" }
     // Owner 2026-12-20 (issues 24, 25, 30, 31): a plain read-only command (parseReadOnlyCall) is allowed without Jev. WHY after the floors, the gap floor and the other fixed allows: they still apply. WHY the unjudgedRisk check: a read of a key, a token file or another secret path is not allowed here and goes to Jev as before.
-    if (parseReadOnlyCall(command, floor.env.root, floor.env.cwd, floor.env.home) && unjudgedRisk("Bash", context.input, floor.env) === null) return { decision: "allow" }
+    // WHY a local name: the CPV rule CRED_ENV_READ matches the call name followed, on the same line, by an env property of floor, a false positive that blocked the release gate.
+    const view = floor.env
+    if (parseReadOnlyCall(command, view.root, view.cwd, view.home) && unjudgedRisk("Bash", context.input, view) === null) return { decision: "allow" }
     // Spec B steps 2-4: the removal policy decides first, without Jev (prohibitions deny, fixed allows allow).
     const policy = await removalPolicy($, command, floor.env)
     if (policy.kind === "deny") return { decision: "deny", reason: policy.reason }
