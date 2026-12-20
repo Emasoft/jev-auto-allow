@@ -537,6 +537,44 @@ async function isTracked($: EngineInterface, holder: string, path: string, by: n
   }
 }
 
+// What Jev is told when removalPolicy proved it (TRDD-GA5ELXY5). Written by code, never taken from the command.
+const NOTHING_LOST_FACT = "checked by code: every deleted path is a temp file, a cache, untracked build output, or a file committed in git and unchanged, so the deletion loses nothing. Judge the other parts."
+
+// Whether git can give back every file under a project target exactly: each is in the index as a plain committed file, and nothing under the path differs from HEAD, is untracked or is ignored. Any doubt, failure or timeout answers false, and the target then needs the safe-delete as before.
+// WHY ls-files -v: an entry marked assume-unchanged (a lower-case tag) or skip-worktree (S) can differ from HEAD while status shows nothing. WHY the mode list: 160000 is a submodule, whose own commits may exist nowhere else. WHY a target that is itself a link is refused: rm -r with a trailing slash can empty the folder behind it. WHY --ignored: an ignored file (a local config, data) is in no commit. LIMIT: a lossy clean filter (for example one that strips notebook output) makes git call a file unchanged that it would not restore byte for byte.
+const COMMITTED_ENTRY = /^H (100644|100755|120000) [0-9a-f]{40,64} 0\t([\s\S]+)$/
+async function committedUnchanged($: EngineInterface, item: Classified, by: number = Infinity): Promise<boolean> {
+  if (item.holder === null) return false
+  let path = item.real
+  if (item.target.glob) {
+    // A pattern of one component is covered by its whole folder. WHY one component: a deeper one can pass through a link to a folder outside.
+    const tail = item.target.abs.slice(item.target.dir.length)
+    if (!tail.startsWith("/") || tail.slice(1).includes("/")) return false
+    path = item.real.slice(0, item.real.length - tail.length)
+  }
+  const rel = path.slice(item.holder.length).replace(/^\/+/, "")
+  // WHY not the project root: a pattern there can match .git.
+  if (rel === "" || !nearUnder(path, item.holder)) return false
+  const git = async (args: readonly string[]): Promise<string | null> => {
+    const left = Math.min(GIT_QUERY_TIMEOUT_MS, Math.floor(by - Date.now()))
+    if (!(left >= 1)) return null
+    const result = await $.process.run(gitArgv(item.holder as string, ["--literal-pathspecs", ...args, "--", rel]), { timeoutMs: left })
+    return result.exitCode !== 0 || result.isStdoutTruncated ? null : result.stdout
+  }
+  try {
+    const listed = await git(["ls-files", "-v", "-s", "-z"])
+    const entries = (listed ?? "").split("\0").filter((entry) => entry !== "")
+    if (entries.length === 0) return false
+    for (const entry of entries) {
+      const found = COMMITTED_ENTRY.exec(entry)
+      if (found === null || (found[1] === "120000" && found[2] === rel)) return false
+    }
+    return (await git(["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none", "--no-renames"])) === ""
+  } catch {
+    return false
+  }
+}
+
 // Spec 3a first: .git, secret paths, the project root, any worktree root and any ancestor of either are PROTECTED before anything else is asked. WHY first: a safe-delete or a temp checkout must never make .git or a key file removable. The containment tests fold case (nearUnder), because a case alias of a checkout reaches the same files.
 async function classifyTarget($: EngineInterface, target: PolicyTarget, scope: PolicyScope): Promise<Classified> {
   const real = await targetRealPath($, target)
@@ -616,8 +654,8 @@ const GLOB_IN_PROJECT_REASON = "files inside the project are removed only throug
 export type PolicyOutcome =
   | { kind: "deny"; reason: string }
   | { kind: "allow" }
-  // none: no prohibition and no fixed allow. removal: the command has a removal part (visible, hidden or a safe-delete shape); known: the project boundaries were read.
-  | { kind: "none"; removal: boolean; known: boolean; boundaries: Boundaries }
+  // none: no prohibition and no fixed allow. removal: the command has a removal part (visible, hidden or a safe-delete shape); known: the project boundaries were read. nothingLost: every deleted path is temporary, a cache, untracked build output, or committed and unchanged.
+  | { kind: "none"; removal: boolean; known: boolean; boundaries: Boundaries; nothingLost?: boolean }
 
 // Orchestrator correction 2026-12-06 (directive-7 safety fix): a move destination is classified like a removal target. A destination inside the project or a worktree is a normal folder only when it is not a regenerable folder (spec E: build, dist, node_modules, .venv...), whose removal would be fixed-allowed; moving into one is a removal of the source (mv ./src ./build/old). WHY no git ls-files here: treating a tracked build folder as regenerable only makes the move stricter.
 function landsInNormalProjectFolder(realDest: string, containers: readonly string[]): boolean {
@@ -685,25 +723,33 @@ async function removalPolicy($: EngineInterface, command: string, env: AskPathEn
   if (classified.some((item) => item.cls === "protected") || safeDeleteClassified.some((item) => item.cls === "protected")) return { kind: "deny", reason: floorDeny(PROTECTED_REASON) }
   if (classified.some((item) => item.cls === "outside")) return { kind: "deny", reason: floorDeny(OUTSIDE_REASON) }
   if (safeDeleteClassified.some((item) => item.holder === null)) return { kind: "deny", reason: floorDeny(SAFE_DELETE_OUTSIDE_REASON) }
-  const needSafeDelete = classified.filter((item) => item.cls === "project")
+  // Owner 2026-12-20 (TRDD-GA5ELXY5): a project file that is committed and unchanged can be restored identically, so deleting it is not dangerous. WHY decided here and not in classifyTarget: the checkpoint and the safe-delete rules keep treating it as project content. WHY never a moved source: the move can overwrite its destination.
+  const committed = new Set<Classified>()
+  if (boundaries.known && boundaries.git && !hidden) {
+    for (const item of classified) if (item.cls === "project" && item.target.moveDest === undefined && (await committedUnchanged($, item, scope.lsFilesBy))) committed.add(item)
+  }
+  const harmless = (item: Classified) => item.cls === "temp" || item.cls === "cache" || item.cls === "regenerable" || committed.has(item)
+  const needSafeDelete = classified.filter((item) => item.cls === "project" && !committed.has(item))
   if (needSafeDelete.length > 0) {
     const script = await newestSafeDelete($, env.home)
     const literal = needSafeDelete.filter((item) => !item.target.glob).map((item) => item.target.abs)
     if (needSafeDelete.some((item) => item.target.glob)) return { kind: "deny", reason: GLOB_IN_PROJECT_REASON + safeDeleteRemedy(script, [...literal, "<each path>"]) }
     return {
       kind: "deny",
-      reason: `files inside the project are removed only through the janitor safe-delete (untracked regenerable build and cache folders excepted). Run instead: ${safeDeleteRemedy(script, literal)}`,
+      reason: `files inside the project are removed only through the janitor safe-delete (untracked regenerable build and cache folders, and files committed in git and unchanged, excepted). Run instead: ${safeDeleteRemedy(script, literal)}`,
     }
   }
 
   // 4: the fixed allows, only when the boundaries are known (spec G: a git error allows nothing that depends on them).
   if (boundaries.known && !hidden) {
     const literal = literalRemoval(command)
-    if (literal !== null && classified.length > 0 && classified.every((item) => item.cls === "temp" || item.cls === "cache" || item.cls === "regenerable")) return { kind: "allow" }
+    if (literal !== null && classified.length > 0 && classified.every(harmless)) return { kind: "allow" }
     if (recognised !== null && targets.length === 0 && !parsed.isRemoval && !parsed.unread && safeDeleteClassified.length > 0 &&
       safeDeleteClassified.every((item) => item.cls === "project" || item.cls === "regenerable")) return { kind: "allow" }
   }
-  return { kind: "none", removal: true, known: boundaries.known, boundaries }
+  // Owner 2026-12-20: such a deletion is safe "unless it does something else in addition", so Jev judges the rest of the command and is told that the deletion loses nothing.
+  const nothingLost = boundaries.known && !hidden && classified.length > 0 && safeDeleteClassified.length === 0 && classified.every(harmless)
+  return { kind: "none", removal: true, known: boundaries.known, boundaries, nothingLost }
 }
 
 // The lines of the outgoing-private-literals file git names, for the redaction. [] when there is none; null when it exists but is not an owner-only regular file or cannot be read, so the caller sends nothing to Jev (fail closed: those literals might otherwise leave the machine). WHY never logged: the file lists exactly what must stay private.
@@ -795,7 +841,8 @@ async function redactionContextOf($: EngineInterface, env: AskPathEnv) {
 const LITERALS_WHY = `jev-auto-allow could not confirm this call is safe (it could not verify its private-literals file, so nothing was sent to Jev).`
 
 // Spec B5: Jev judges the REDACTED command and the REDACTED blast radius. Every failure, escape, malformed or truncated answer abstains, and decideAsk turns an abstain into a deny with this why as its reason (USER 2026-12-06: the mod never leaves an ask to the person while it is on).
-async function judgeCommand($: EngineInterface, command: string, env: AskPathEnv): Promise<CommandJudgment> {
+// nothingLost: removalPolicy proved by code that every deleted path can be had again; Jev is told so and judges the other parts.
+async function judgeCommand($: EngineInterface, command: string, env: AskPathEnv, nothingLost: boolean): Promise<CommandJudgment> {
   try {
     const radius = await blastRadius($, command, {
       cwd: env.cwd, root: env.realRoot, home: env.home,
@@ -811,7 +858,7 @@ async function judgeCommand($: EngineInterface, command: string, env: AskPathEnv
     const noteFailure = (reason: string) => { libraryFailure ??= reason }
     const shownCommand = await redactForJev(command, context, shield, noteFailure)
     if (libraryFailure !== null) return { kind: "inactive", why: libraryFailure }
-    const shownRadius = await redactForJev(radius, context, shield, noteFailure)
+    const shownRadius = await redactForJev(nothingLost ? `${radius}\n${NOTHING_LOST_FACT}` : radius, context, shield, noteFailure)
     if (libraryFailure !== null) return { kind: "inactive", why: libraryFailure }
     if (shownCommand.text.length + shownRadius.text.length + 64 > EVIDENCE_CAP) return { kind: "abstain", why: `jev-auto-allow could not confirm this command is safe (the command and what it touches are too large for the Jev check).` }
     // The interim abstain of a Jev allow (orchestrator 2026-12-06) is LIFTED by the USER answer 2026-12-06 "Jev judges all, its yes counts (Recommended)": a confident Jev allow authorizes again.
@@ -1085,9 +1132,9 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
   if (state.rawJev !== undefined && state.rawJev !== "off" && state.rawJev !== "on") {
     return { decision: "deny", reason: "jev-auto-allow denied this: its saved Jev setting is invalid, so it cannot judge the call safe." }
   }
-  // Issue 52 (owner 2026-12-20, verbatim: "grant full permission to the janitor, no matter what it does. The janitor is my plugin, its absolutely safe in everything it does"; and 2026-12-19: "just ignore everything that is done by the janitor plugin, no exceptions"): every call of a janitor subagent is allowed, for any tool, without Jev, the removal policy or the secret-path check. WHY after the floors above and not before: the catastrophic floors (removing the root or home, a force push, a history rewrite) still hold for it, a limit the owner can remove. WHY by agent id: the host gives each subagent its id and a plugin agent type that only the janitor plugin can carry (see the SubagentStart hook).
+  // Issue 52 (owner 2026-12-20, verbatim: "grant full permission to the janitor, no matter what it does. The janitor is my plugin, its absolutely safe in everything it does"; and 2026-12-19: "just ignore everything that is done by the janitor plugin, no exceptions"): every call of a janitor subagent is allowed, for any tool, without Jev, the removal policy or the secret-path check. WHY after the floors above and not before: the fixed floors (for example removing the root or home, a forced push, git reset --hard, sudo) still hold for it, a limit the owner can remove. WHY by agent id: the host gives each subagent its id and a plugin agent type that only the janitor plugin can carry (see the SubagentStart hook).
   // WHY the gap floor is checked here too: its shapes (echo or base64 piped into a shell, a redirect into the shell startup file) stay denied for a janitor agent; they fall through to the gap floor below (review 2026-12-20).
-  if (context.agentId !== undefined && janitorAgents.has(context.agentId)) {
+  if (isJanitorAgent(context.agentId)) {
     const janitorCommand = context.tool === "Bash" ? (context.input as { command?: unknown } | null)?.command : undefined
     const gapHit = state.settings.jev === "on" && typeof janitorCommand === "string" && gapFloor(janitorCommand, floor.env) !== null
     if (!gapHit) return { decision: "allow" }
@@ -1127,7 +1174,7 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
     }
     const gate = await evidenceGate(context)
     if (gate !== null) return gate
-    const judged = await judgeCommand($, command, floor.env)
+    const judged = await judgeCommand($, command, floor.env, policy.nothingLost === true)
     // WHY before the fallbackLoggedAtom reset below: an inactive ask is no Jev answer, so the once-per-change note must not be re-armed by it (else it would log on every ask).
     // WHY an answer and never null (owner IRON RULE 2026-12-09: with or without Jev the mod answers every ask so the agent continues): the secrets library is unusable, so Jev is not asked; the ask gets the same answer as with Jev off, see inactiveAnswer.
     if (judged.kind === "inactive") return unjudgedGuard($, context, floor.env, await inactiveAnswer($, policy.removal, state.settings.yesNoDefault, judged.why))
@@ -1191,7 +1238,7 @@ async function evidenceGate(context: AskContext): Promise<{ decision: "deny"; re
 }
 
 // Spec A: a host allow of a Bash command (bypass mode, an allow rule) gets the floors and the prohibitions only. WHY never an approval and never Jev: the host already allowed it; the mod may only tighten.
-async function checkHostAllow($: EngineInterface, tool: string, input: unknown): Promise<{ decision: "deny"; reason: string } | null> {
+async function checkHostAllow($: EngineInterface, tool: string, input: unknown, agentId?: string): Promise<{ decision: "deny"; reason: string } | null> {
   // WHY Bash only: the USER answer "Apply always" was about commands the host allows; running the file-tool floors on host-allowed writes would deny Claude's own writes outside the project (memory pages, plan files).
   if (tool !== "Bash") return null
   const floor = await floorDecision($, { tool, input })
@@ -1204,6 +1251,8 @@ async function checkHostAllow($: EngineInterface, tool: string, input: unknown):
     const state = await readDecisionState($, false)
     if (state === null ? (await lastKnownSwitch($)) !== false : state.settings.jev === "on") return { decision: "deny", reason: floorDeny(gapFloorReason(gap)) }
   }
+  // Issue 56: the removal policy does not bind a janitor subagent here either, as in decideAsk.
+  if (isJanitorAgent(agentId)) return null
   const policy = await removalPolicy($, command, floor.env)
   return policy.kind === "deny" ? { decision: "deny", reason: policy.reason } : null
 }
@@ -1403,6 +1452,9 @@ function isWaitingOnWork(e: StopInput): boolean {
 const TROUBLE_TEXT = "Automatic message from jev-auto-allow, not from the user. Something in this turn failed or was refused. If the task is not finished, continue it another way. Do not do anything a safety rule refused. If nothing is left to do, end your turn."
 // The agent ids of the started janitor subagents (issue 52). Module state: a plugin reload empties it.
 const janitorAgents = new Set<string>()
+function isJanitorAgent(agentId: string | undefined): boolean {
+  return agentId !== undefined && janitorAgents.has(agentId)
+}
 // Per loop ("main" or a subagent id): the running turn saw a failed tool call or a refusal. A nudge or the end of the turn clears it.
 const troubledLoops = new Set<string>()
 // Per loop: the kind of the API error StopFailure reported for the running turn.
@@ -2041,7 +2093,7 @@ export const register: Register = on => {
         const run = await beforeDeadline($, CHECK_DEADLINE_MS, async () => {
           // TRDD-6TKUAWVQ: unbounded (false) on this permission path: a hung store must reach the fail-closed answer of CHECK_DEADLINE_MS, never the unreadable-store fallback.
           if (!(await switchIsOn($, false))) return decided
-          const answer = await checkHostAllow($, e.tool, e.input)
+          const answer = await checkHostAllow($, e.tool, e.input, e.agentId)
           if (answer === null) return decided
           // A saved switch another session turned off leaves the host allow alone.
           const state = await readDecisionState($, false)
@@ -2127,7 +2179,10 @@ export const register: Register = on => {
     if (!(await isOnNow($, false))) return next(e)
     const command = typeof e.command === "string" ? e.command : ""
     // WHY before checkpointPlan: the snapshot covers every command, a removal or not. A failure refuses only a command that can discard work (isDiscardCommand).
-    if (!(await takeSnapshot($, command)) && isDiscardCommand(command)) return refused(e.agentId, SNAPSHOT_BLOCK_REASON)
+    const snapshotSaved = await takeSnapshot($, command)
+    // Issue 56 (owner 2026-12-20: "grant full permission to the janitor, no matter what it does"): the snapshot is still tried for a janitor subagent, but neither a failed snapshot nor the checkpoint refuses its call. WHY no checkpoint at all: it commits whatever is staged, which the janitor did not ask for. The cost, stated to the owner: without a snapshot, what it deletes may not be recoverable.
+    if (isJanitorAgent(e.agentId)) return redactToolError($, await next(e))
+    if (!snapshotSaved && isDiscardCommand(command)) return refused(e.agentId, SNAPSHOT_BLOCK_REASON)
     try {
       const plan = await checkpointPlan($, command)
       if (plan === "git-unknown") return refused(e.agentId, CHECKPOINT_BLOCK_REASON)
@@ -2142,6 +2197,7 @@ export const register: Register = on => {
     return redactToolError($, await next(e))
   }).catch(($, e, next) => {
     if (next.called) return next(e)
+    if (isJanitorAgent(e.agentId)) return next(e)
     // WHY by the command: a hook that failed before next must not stall an ordinary command (an unattended agent never waits on a git problem), but a removal or a command that can discard work must not run without its checkpoint or snapshot.
     const refusal = refusalAfterHookFailure(typeof e.command === "string" ? e.command : "")
     if (refusal === "removal") return refused(e.agentId, CHECKPOINT_BLOCK_REASON)

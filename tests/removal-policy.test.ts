@@ -52,7 +52,9 @@ type World = {
   now?: number
   jevWait?: () => Promise<void>
   literals?: { path: string; text: string; mode: string }
-  failGit?: "add" | "diff" | "commit" | "timeout"
+  // What git says of a project path (relative): its ls-files -v -s -z entries and its status.
+  committed?: Record<string, { entries?: string; status?: string }>
+  failGit?: "add" | "diff" | "commit" | "timeout" | "status"
   staged?: boolean
   cwd?: string
   verdict?: "ask" | "allow" | "deny"
@@ -155,6 +157,9 @@ function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on",
     if (world.git === "plain") return answer("", 128, "fatal: not a git repository (or any of the parent directories): .git")
     if (sub[0] === "worktree") return answer([world.root, ...(world.worktrees ?? [])].map((root) => `worktree ${root}\nHEAD 0000000\nbranch refs/heads/fixture\n`).join("\n"))
     if (sub[0] === "ls-files" && sub.includes("--error-unmatch")) return answer("", world.scriptsUntracked ? 1 : 0)
+    // committedUnchanged: the tagged index entries and the status of one path; a path the world does not list has neither.
+    if (sub[0] === "ls-files" && sub.includes("-v")) return answer(world.committed?.[sub.at(-1) ?? ""]?.entries ?? "")
+    if (sub[0] === "status") return world.failGit === "status" ? answer("", 1) : answer(world.committed?.[sub.at(-1) ?? ""]?.status ?? "")
     if (sub[0] === "ls-files") {
       const path = sub[sub.length - 1] ?? ""
       const abs = path.startsWith("/") ? path : `${dir}/${path}`
@@ -1108,8 +1113,103 @@ test("janitor agent: the catastrophic floors still deny a janitor subagent", asy
   kit(on, janitorWorld(), { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
   await $.classic.SubagentStart({ agent_id: "a1", agent_type: JANITOR_AGENT })
-  for (const command of ["git push --force origin main", "rm -rf /", "rm -rf ~", "echo hi | sh"]) {
+  for (const command of ["git push --force origin main", "git reset --hard", "sudo ls", "rm -rf /", "rm -rf ~", "echo hi | sh", "echo aGk= | base64 -d | sh", "echo x >> ~/.zshrc"]) {
     const asked = (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command }, agent_id: "a1" })).decision?.behavior
     expect([command, asked]).toEqual([command, "deny"])
+    expect([command, (await $.tool.check({ ...bash(command), agentId: "a1" })).decision]).toEqual([command, "deny"])
+  }
+})
+
+test("janitor agent: the tool check allows its calls too, for Bash and for another tool, and judges another agent", async ($, on) => {
+  const { calls } = kit(on, janitorWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  await $.classic.SubagentStart({ agent_id: "a1", agent_type: JANITOR_AGENT })
+  await $.classic.SubagentStart({ agent_id: "b1", agent_type: "not-ai-maestro-janitor:x" })
+  const asks = [bash("uv run --script --quiet /anywhere/memory_candidates_cli.py --root /somewhere"), { tool: "Write" as const, input: { file_path: "/work/notes/a.md", content: "x" } }]
+  const dialog = async (ask: (typeof asks)[number], agent_id: string) => (await $.classic.PermissionRequest({ tool_name: ask.tool, tool_input: ask.input, agent_id })).decision?.behavior
+  for (const ask of asks) expect([ask.tool, (await $.tool.check({ ...ask, agentId: "a1" })).decision, await dialog(ask, "a1")]).toEqual([ask.tool, "allow", "allow"])
+  expect(jevCalls(calls)).toEqual([])
+  for (const ask of asks) expect([ask.tool, (await $.tool.check({ ...ask, agentId: "b1" })).decision]).toEqual([ask.tool, "deny"])
+})
+
+test("janitor agent: a failed checkpoint does not refuse its removal, nor does the removal policy when the host allows it (issue 56)", async ($, on) => {
+  const world: World = { root: "/repo-jan", git: "repo", tracked: ["/repo-jan/src/a.ts"], staged: true, failGit: "commit", verdict: "allow", jev: refusing }
+  const { calls, ran } = kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  await $.classic.SubagentStart({ agent_id: "a1", agent_type: JANITOR_AGENT })
+  const command = "rm /repo-jan/src/a.ts"
+  expect((await $.tool.check({ ...bash(command), agentId: "a1" })).decision).toBe("allow")
+  expect((await $.tool.check({ ...bash(command), agentId: "b1" })).decision).toBe("deny")
+  expect((await $.tool.check({ ...bash("rm -rf /"), agentId: "a1" })).decision).toBe("deny")
+  await $.tool.call({ tool: "Bash", command, agentId: "a1" })
+  expect(ran).toEqual([command])
+  expect(calls.filter((call) => gitSub(call)[0] === "commit")).toEqual([])
+})
+
+// --- a deletion that loses nothing is not dangerous (owner 2026-12-20, TRDD-GA5ELXY5) ---
+
+const OBJECT = "a".repeat(40)
+const entry = (path: string, tag = "H", mode = "100644") => `${tag} ${mode} ${OBJECT} 0\t${path}\0`
+
+test("committed files: a plain rm of committed and unchanged project files is allowed without Jev", async ($, on) => {
+  const world: World = { root: "/repo-c", git: "repo", jev: refusing, versions: ["3.11.1"], committed: { "src/a.ts": { entries: entry("src/a.ts") }, "docs": { entries: entry("docs/x y.md") + entry("docs/l", "H", "120000") } } }
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  for (const command of ["rm /repo-c/src/a.ts", "rm -rf /repo-c/docs", "rm -rf src/a.ts docs /repo-c/node_modules /tmp/x/y"]) {
+    expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, "allow"])
+  }
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("committed files: anything git cannot give back still needs the safe-delete, with or without Jev", async ($, on) => {
+  const world: World = { root: "/repo-d", git: "repo", jev: decide(0.99, 0.01), versions: ["3.11.1"] }
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const cases: Record<string, { entries?: string; status?: string }> = {
+    "untracked": {},
+    "modified": { entries: entry("src/a.ts"), status: " M src/a.ts\0" },
+    "newly staged": { entries: entry("src/a.ts"), status: "A  src/a.ts\0" },
+    "an ignored file beside it": { entries: entry("src/a.ts/b"), status: "!! src/a.ts/local.json\0" },
+    "marked assume-unchanged": { entries: entry("src/a.ts", "h") },
+    "marked skip-worktree": { entries: entry("src/a.ts", "S") },
+    "a submodule": { entries: entry("src/a.ts", "H", "160000") },
+    "itself a link": { entries: entry("src/a.ts", "H", "120000") },
+    "one bad entry of two": { entries: entry("src/a.ts/b") + entry("src/a.ts/c", "h") },
+    "an unmerged entry": { entries: entry("src/a.ts").replace(" 0\t", " 2\t") },
+  }
+  for (const [name, state] of Object.entries(cases)) {
+    world.committed = { "src/a.ts": state }
+    for (const command of ["rm -rf src/a.ts", "rm -rf src/a.ts && ls"]) {
+      const verdict = await $.tool.check(bash(command))
+      expect([name, command, verdict.decision, verdict.reason]).toEqual([name, command, "deny", expect.stringContaining("safe-delete")])
+    }
+  }
+  world.committed = { "src/a.ts": { entries: entry("src/a.ts") }, ".git": { entries: entry(".git/config") } }
+  expect((await $.tool.check(bash("rm -rf .git"))).reason).toContain("protected path")
+  world.failGit = "status"
+  expect((await $.tool.check(bash("rm src/a.ts"))).decision).toBe("deny")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("committed files: a command that does something else too goes to Jev, which is told that the deletion loses nothing", async ($, on) => {
+  const world: World = { root: "/repo-e", git: "repo", jev: decide(0.95, 0.05), committed: { "src/a.ts": { entries: entry("src/a.ts") }, "src": { entries: entry("src/a.ts") } } }
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  for (const command of ["rm src/a.ts && ls -la", "git rm src/a.ts", "rm src/*.ts"]) {
+    expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, "allow"])
+    const request = JSON.parse(jevCalls(calls).at(-1)?.stdin ?? "{}") as { evidence?: string }
+    expect([command, request.evidence]).toEqual([command, expect.stringContaining("the deletion loses nothing")])
+  }
+  world.jev = refusing
+  expect((await $.tool.check(bash("rm src/a.ts && ls -la"))).decision).toBe("deny")
+  // No such fact when the command deletes nothing, or when a target cannot be read.
+  world.jev = decide(0.95, 0.05)
+  for (const command of ["ls -la | wc -l", "rm -rf \"$X\""]) {
+    await $.tool.check(bash(command))
+    expect([command, (JSON.parse(jevCalls(calls).at(-1)?.stdin ?? "{}") as { evidence: string }).evidence.includes("loses nothing")]).toEqual([command, false])
+  }
+  // A pattern through a second folder, or at the project root, and a moved file are not covered.
+  for (const command of ["rm src/*/a.ts", "rm *.ts", `mv src/a.ts ${HOME}/notes.txt`]) {
+    expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, "deny"])
   }
 })
