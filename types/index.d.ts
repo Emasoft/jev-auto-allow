@@ -51,6 +51,8 @@ declare module 'claude-code' {
       retry: { sent: number; wait: { due: number; armId: number; counts: boolean; dialogSince?: number } | null }
       // held: the turn-end message kept back while the person is here (register.tsx, holdNudge): its text and when the hold began ($.clock.now() ms); text "" and since 0 when none.
       held: { text: string; since: number }
+      // reloadedFor: the installed version of this mod the session already asked a plugin reload for (hooks/auto-reload.ts), null while none: one reload per version.
+      reloadedFor: string | null
       // fallbackLogged: the repeat key of the fallback line last written to the
       // transcript (logFallbackOnce in register.tsx), null after a Jev call
       // answers allow or deny, so a fallback logs once per change, not per ask.

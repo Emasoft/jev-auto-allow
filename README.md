@@ -51,6 +51,19 @@ The settings and the on/off switch are shared by every session. A session reads 
 
 If the settings cannot be read, jev-auto-allow retains the switch and settings values the session already has and retries at each turn. `/jev-auto-allow status` shows the read error, and the mod logs a transcript notice and another when the store becomes readable again. A session reset can make the notice recur. The decision path does not use a cached yes/no answer when its store read fails: while the switch is on it denies the ask after the floors, cancels a question and follows the default plan path. A session that has never been enabled by a good load leaves asks alone. If a change cannot be saved, `/jev-auto-allow` answers with that and changes nothing; a failed pane save is logged in the transcript.
 
+## Updating itself
+
+While the mod is on, it keeps the copy installed from the `emasoft-plugins` marketplace at user scope current, so you do not have to run `/reload-plugins` yourself (TRDD-6Q32XYCM).
+
+1. **Update.** When the marketplace offers a version newer than the installed one, the mod runs `claude plugin update jev-auto-allow@emasoft-plugins --scope user`. When the local copy of the marketplace list shows nothing newer, it refreshes that list first. It starts `claude` for this at most once an hour, counted over all your open sessions.
+2. **Reload.** When the installed version is newer than the one the session runs, the mod runs `/reload-plugins --force`, at most once per version in each session. This also happens when Claude Code did the update.
+
+- **When:** 5 seconds after a turn ends, and every 5 minutes. Both steps wait until no turn, dialog or agent is active and the prompt box is empty. A permission decision never waits for them.
+- **Never after a first install:** only a copy that is already loaded looks for a newer one.
+- **Cost:** the reload applies the pending changes of every plugin, not only this one, and the next request may have to read the whole conversation again at full price.
+- **To stop it:** turn the mod off. `DISABLE_UPDATES`, `DISABLE_AUTOUPDATER` or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` stops step 1 only, unless `FORCE_AUTOUPDATE_PLUGINS` is set. The automatic-update choice of the marketplace in `/plugin` is not read.
+- **Not covered:** Windows, and a copy loaded from a folder or from another marketplace. If the reload is refused, the transcript says so once and names the command to run by hand.
+- **Checked live on 2026-12-20:** a small test mod ran `/reload-plugins --force` this way in a terminal session on Claude Code 2.1.353. The update step, and the two steps together, have only been tested with stand-ins.
 ## How an ask is judged
 
 At `tool.check`, jev-auto-allow preserves settled host denials and answers every open ask, from any origin (USER directive 7): an ask with or without a host reason, one attributed to another plugin, a hook or a setting (your own `ask` rules included), and one whose ceiling the host did not read. The subagent hand-back review, the question tool and the plan tool are left to their own hooks below. While jev-auto-allow is ON, every ask uses this order:
@@ -228,7 +241,7 @@ While jev-auto-allow is on, a tool result goes through the `Emasoft/secrets-shie
 
 ## What it can reach
 
-The mod makes network calls only to fetch the secret-redaction library: at every session start, and for each Bash command it redacts for Jev (see Output redaction and Hiding secrets before Jev). Jev itself is reached through the `llm-ext` subprocess.
+The mod itself makes network calls only to fetch the secret-redaction library: at every session start, and for each Bash command it redacts for Jev (see Output redaction and Hiding secrets before Jev). Jev itself is reached through the `llm-ext` subprocess, and the marketplace through the `claude` subprocess (see Updating itself).
 
 | Reach | Where | Why |
 |---|---|---|
@@ -238,6 +251,7 @@ The mod makes network calls only to fetch the secret-redaction library: at every
 | the redacted command text and blast radius; for other tools metadata only (tool name, target path class, input size, a settings or credential file name flag, a git hook or CI workflow flag, a package or build manifest flag) | `llm-ext classify decide --json` | sent through the active profile only with Jev on, for asks the fixed rules did not settle; no file content, no edit strings and no raw path are sent for a non-Bash ask; Jev off sends nothing |
 | the latest `Emasoft/secrets-shield-core` release: its version, its `redact_bridge.mjs` and the `.sha256` | `$.http.fetch` (the version lookup on `api.github.com`, the `.sha256` on `github.com`) and `$.http.stream` (the bridge from `github.com`, redirected to `release-assets.githubusercontent.com`); `$.fs.write`, `$.fs.rename`, `$.fs.read` and `$.fs.remove` (the temp file) in the plugin data folder; `$.process.hookEnv` for that folder's path; `$.process.run` of `node` or `bun` | hiding secrets before evidence goes to Jev and in tool results (see Hiding secrets before Jev and Output redaction); the lookup and download at every session start and for each Bash command sent to Jev, the run for each tool result while the mod is on |
 | every tool result while the mod is on; the file an Edit, Write or NotebookEdit would change | the `classic.PostToolUse` hook and the Bash `tool.run` hook; `$.fs.read` | output redaction; the write guard reads the file only when the new text holds a redaction mark |
+| the install record and the marketplace list of Claude Code; whether the session is idle (its state, its agents, whether the prompt box is empty); five environment variables | `$.fs.read`, `$.session.info`, `$.agent.list`, `$.prompt.read`, `$.env.get`; `$.process.run` of `claude plugin marketplace update` and `claude plugin update`; `$.command.run` of `/reload-plugins --force` | keeping itself current (see Updating itself) |
 | its own store and session state, pane, status line and logs | `$.store`, `$.state`, `$.ui.*`, `$.clock.every` | switch, settings, decision ring and animation |
 | the session, as a new prompt; your typing in the prompt box, as a signal only | `$.prompt.submit`, `$.clock.after`; the `prompt.edit` hook | one fixed continue text after an API error; your typing holds a waiting one back for 10 minutes, and the text passes unchanged and is never read |
 | the usage windows of your account (percent used, reset time) and whether a prompt of Claude Code waits on you | `$.session.usage`, read only after a `rate_limit` error; the `session.state` hook | when to send that continue text, and holding it back while a dialog is open |
@@ -305,6 +319,8 @@ To remove it, run `claude plugin marketplace remove jev-auto-allow`; this also u
 - `hooks/shield-runtime.ts` — downloads the latest `Emasoft/secrets-shield-core` release into the plugin data folder and runs it as a child process to hide secrets before a command is sent to Jev (see Hiding secrets before Jev); the mod holds none of that library's code
 - `hooks/output-redaction.ts` — redacts tool results with the installed library while the mod is on, starts the install at session start, and holds the write guard against redaction marks (see Output redaction)
 - `types/index.d.ts` — the values the mod keeps in session state
+- `hooks/auto-reload.ts` — updates the installed copy of the mod and reloads the plugins when a newer version is installed (see Updating itself)
+- `tests/auto-reload.test.ts` — tests of that: once per version, only while idle, never after a first install, and what happens when the update or the reload fails
 - `tests/jev-auto-allow.test.ts` — tests of the switch and the permission hooks
 - `tests/settings.test.ts` — tests of the settings and the command forms
 - `tests/jev-check.test.ts` — tests of the judge chain

@@ -1113,7 +1113,7 @@ test("janitor agent: the catastrophic floors still deny a janitor subagent", asy
   kit(on, janitorWorld(), { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
   await $.classic.SubagentStart({ agent_id: "a1", agent_type: JANITOR_AGENT })
-  for (const command of ["git push --force origin main", "git reset --hard", "sudo ls", "rm -rf /", "rm -rf ~", "echo hi | sh", "echo aGk= | base64 -d | sh", "echo x > ~/.zshrc"]) {
+  for (const command of ["git push --force origin main", "git reset --hard", "sudo ls", "rm -rf /", "rm -rf ~", "echo hi | sh", "echo aGk= | base64 -d | sh", "echo x > ~/.zshrc", `echo x >> ${HOME}/.zshrc`]) {
     const asked = (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command }, agent_id: "a1" })).decision?.behavior
     expect([command, asked]).toEqual([command, "deny"])
     expect([command, (await $.tool.check({ ...bash(command), agentId: "a1" })).decision]).toEqual([command, "deny"])

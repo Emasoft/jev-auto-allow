@@ -86,6 +86,7 @@ import type { PolicyTarget } from "./blast-radius.js"
 import { redactWithLibrary } from "./shield-runtime.js"
 import { clockNow, logAt, logNow } from "./log.js"
 import { redactPostToolUse, redactToolError, resetOutputRedaction, startLibraryInstall, writeGuard, writeGuardWithoutFile } from "./output-redaction.js"
+import { checkAfterTurn, resetAutoReload, startAutoReload } from "./auto-reload.js"
 import { foldersNamed, isDiscardCommand, refusalAfterHookFailure, SNAPSHOT_SCRIPT } from "./snapshot.js"
 import { actionOf, answerModeRequest, ASK_REASON as MODE_ASK_REASON, FAILED_REASON as MODE_FAILED_REASON, MODE_TOOL, modeChanged, modeCheckRefusal, modeTurnComplete, modeTurnStart, registerModeTool, runModeTool, withModeNudge } from "./mode-switch.js"
 
@@ -1815,6 +1816,7 @@ export const register: Register = on => {
   lastPromptAt = null
   dropHeldTimer()
   resetOutputRedaction()
+  resetAutoReload()
   // The self-test permission mode switch (mode-switch.ts). WHY first: hooks run in the order register calls on, so these sit outside this module's own in each chain: the mode tool's ask and permission request are answered here and never reach the ask pipeline.
   // WHY the tool name written out in each matcher, not MODE_TOOL: claude plugin validate lists a literal matcher (it shows a constant as "?"), so the audit shows what these hooks hear. It must equal MODE_TOOL; tests/mode-switch.test.ts calls the tool by that name.
   // A hook ask, so the call goes to the permission request below in every mode: no classifier settles it (engine docs, ToolCheckResult.plugin).
@@ -1846,6 +1848,8 @@ export const register: Register = on => {
     await rearmHeldNudge($)
     // WHY one second: every tick redraws the pane and a redraw costs CPU; the moon need not hurry.
     $.clock.every(1000, () => update($, tickAtom, t => (t + 1) % SKY_WIDTH))
+    // The slow check for a newer version of this mod (auto-reload.ts, TRDD-6Q32XYCM).
+    startAutoReload($, () => isOnNow($))
     // The self-test permission mode tool (mode-switch.ts). registerModeTool contains its own failure, so the command below is still registered.
     await registerModeTool($)
 
@@ -2007,6 +2011,8 @@ export const register: Register = on => {
         if (await isOnNow($)) await planRetry($, kind)
       } else await cancelRetry($)
     }
+    // A main turn ended: look for a newer version of this mod once the session is idle (auto-reload.ts, TRDD-6Q32XYCM).
+    if (e.agentId === undefined) checkAfterTurn($, () => isOnNow($), e.reason === "aborted")
     return next(e)
   }).catch((_$, e, next) => next(e))
 
