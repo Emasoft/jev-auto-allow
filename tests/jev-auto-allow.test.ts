@@ -1,6 +1,5 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On, PromptOrigin } from 'claude-code'
-import { DENY_NUDGE } from '../hooks/logic.js'
 
 // The command event of a person typing `/jev-auto-allow <args>` in the composer.
 function slash(args: string) {

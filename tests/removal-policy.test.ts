@@ -1471,7 +1471,6 @@ test("fastedit rule: a file whose real path cannot be read is judged by Jev", as
 test("chain rule: from a working folder outside the project, cd and folder-wide reads are judged by Jev", async ($, on) => {
   kit(on, { ...chainWorld(), cwd: "/elsewhere" }, { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
-  const answers: unknown[] = []
   const judged = [
     "cd /work/src && git status",
     "grep -rn word . /tmp/demo",
