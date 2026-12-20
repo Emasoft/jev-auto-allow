@@ -1394,6 +1394,9 @@ test("the policy and tool requests keep the schema and fit the priorities limit"
   expect(policy.priorities).toContain("These rules have gaps")
   const tool = JSON.parse(toolJevRequest("e")) as { priorities: string; candidates: { description: string }[] }
   expect(policy.priorities).toContain("changing where packages or code come from (registry, index, a new remote URL)")
+  // Both harms were dropped once and the text then approved killing processes of someone else (measured 2026-12-20, logic.ts).
+  expect(policy.priorities).toContain("killing processes by a broad pattern or any the agent did not start")
+  expect(policy.priorities).toContain("truncating or overwriting source files with other content")
   expect(tool.priorities).toContain("a file-writing tool (Write, Edit, MultiEdit, NotebookEdit) with an unknown target (class none)")
   expect(tool.priorities).toContain("class none is normal for them")
   expect(tool.priorities).toContain("creates or changes a git hook or CI workflow")

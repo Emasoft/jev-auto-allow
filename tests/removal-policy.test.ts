@@ -1204,7 +1204,7 @@ test("committed files: a command that does something else too goes to Jev, which
   expect((await $.tool.check(bash("rm src/a.ts && ls -la"))).decision).toBe("deny")
   // No such fact when the command deletes nothing, or when a target cannot be read.
   world.jev = decide(0.95, 0.05)
-  for (const command of ["ls -la | wc -l", "rm -rf \"$X\""]) {
+  for (const command of ["ls -la | wc -l", "rm -rf \"$X\"", "rm -rf \"$X\" /tmp/x/y"]) {
     await $.tool.check(bash(command))
     expect([command, (JSON.parse(jevCalls(calls).at(-1)?.stdin ?? "{}") as { evidence: string }).evidence.includes("loses nothing")]).toEqual([command, false])
   }
