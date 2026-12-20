@@ -2,7 +2,7 @@
 
 <!--BADGES-START-->
 ![CI](https://github.com/Emasoft/jev-auto-allow/actions/workflows/ci.yml/badge.svg)
-![Version](https://img.shields.io/badge/version-0.3.7-blue)
+![Version](https://img.shields.io/badge/version-0.3.8-blue)
 <!--BADGES-END-->
 
 A [CC] mod that answers tool checks, permission prompts and questions while enabled, so an unattended agent keeps working. Toggle it with `/jev-auto-allow`. State persists across sessions and is off by default. A moon crosses the sky in its panel while it is on.
