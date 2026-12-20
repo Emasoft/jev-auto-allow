@@ -420,6 +420,7 @@
     "sshcommand",
     "unmatch",
     "uploadpack",
-    "veri"
+    "veri",
+    "textconv"
   ]
 }

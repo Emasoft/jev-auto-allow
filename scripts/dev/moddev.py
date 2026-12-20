@@ -432,11 +432,11 @@ def sync_source_version(clone):
 
 
 def release_env():
-    """The environment of the publish.py run. The jscpd gate needs the folder /tmp/moddev-jscpd/node_modules/.bin on PATH (an earlier setup keeps it there), so it is added here and the release command is a plain one with no PATH= prefix. A missing folder changes nothing: the gate then fails and says so; it is never skipped."""
+    """The environment of the publish.py run. The jscpd gate needs the folder reports_dev/moddev-jscpd/node_modules/.bin of this project on PATH (gitignored, one jscpd install kept there), so it is added here and the release command is a plain one with no PATH= prefix. A missing folder changes nothing: the gate then fails and says so; it is never skipped. WHY inside the project: a hardcoded folder under the system temp folder fails the bandit gate (B108) and is cleared by a reboot."""
     env = dict(os.environ)
-    tools = Path("/tmp/moddev-jscpd/node_modules/.bin")
+    tools = REPO / "reports_dev" / "moddev-jscpd" / "node_modules" / ".bin"
     if tools.is_dir():
-        env["PATH"] = env.get("PATH", "") + os.pathsep + str(tools)  # APPENDED: a folder in /tmp must never shadow git, uv or node for a process that holds push credentials
+        env["PATH"] = env.get("PATH", "") + os.pathsep + str(tools)  # APPENDED: an added tool folder must never shadow git, uv or node for a process that holds push credentials
     return env
 
 
