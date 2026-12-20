@@ -2782,6 +2782,117 @@ export function safeDeleteScriptPath(tree: string, version: string): string {
   return `${tree}/${version}/scripts/safe_delete.py`
 }
 
+// Everything the janitor plugin runs. Owner orders 2026-12-19: an explicit bypass for the janitor dispatcher (a false positive that must never be blocked), then "just ignore everything that is done by the janitor plugin, no exceptions" because its commands and skills change at every release. WHY by path, not by a list of commands: the janitor tree and data folder of this home are the only place its scripts live. ONE simple command is recognised: optionally `uv run [--script] [--quiet]`, then a script of the data folder or of a semver folder of the cache tree, then any plain arguments. A chain, a pipe, a redirect, a substitution or a lookalike folder is an ordinary command. register.tsx also checks that the script is a regular file, not a link, whose real path stays in its folder. The one carve-out: the recognised safe-delete call keeps its removal policy, because its operands are what it deletes.
+export const JANITOR_DATA = ".claude/plugins/data/ai-maestro-janitor-ai-maestro-plugins"
+export function janitorDataTree(home: string): string | null {
+  if (!home.startsWith("/") || home === "/" || hasDotComponent(home)) return null
+  return `${collapseSlashes(home).replace(/\/+$/, "")}/${JANITOR_DATA}`
+}
+export function parseJanitorCall(command: string, home: string): string | null {
+  const data = janitorDataTree(home)
+  const cache = janitorTree(home)
+  const words = plainWords(command)
+  if (data === null || cache === null || words === null) return null
+  const i = afterUvRun(words)
+  if (i === null) return null
+  const script = words[i]
+  if (script === undefined || hasDotComponent(script) || words.slice(i + 1).some((word) => hasDotComponent(word))) return null
+  // The recognised safe-delete call keeps its removal policy: its operands are what it deletes (3c), so it is never allowed here.
+  if (parseSafeDelete(command, home) !== null) return null
+  if (script.startsWith(data + "/")) return script
+  // A script of the cache tree must sit in a semver folder: a lookalike folder is an ordinary command.
+  if (script.startsWith(cache + "/") && SEMVER.test(script.slice(cache.length + 1).split("/")[0] ?? "")) return script
+  return null
+}
+
+// Skips an optional `uv run [--script] [--quiet]` prefix (each flag at most once). Returns the index of the first word after it, or null when the prefix is malformed.
+function afterUvRun(words: readonly string[]): number | null {
+  if (words[0] !== "uv") return 0
+  if (words[1] !== "run") return null
+  let i = 2
+  const seen = new Set<string>()
+  for (let w = words[i]; w === "--script" || w === "--quiet"; w = words[i]) {
+    if (seen.has(w)) return null
+    seen.add(w)
+    i++
+  }
+  return i
+}
+
+// The release command (issue 17; owner order 2026-12-17: a push or PR is fine once the publish.py gates pass, and the gates run inside the script this recognises). WHY exact: ONE simple command, the project's own `<root>/scripts/dev/moddev.py release`, optionally behind `uv run [--script] [--quiet]`, with only `--publish`, `--bump patch|minor|major` and `--clone <folder under <root>/reports_dev/>`. Any other word, a chain, a pipe, a redirect, a substitution or a dot segment makes it an ordinary command. register.tsx also requires that the script is a regular file inside the project, tracked and unchanged since HEAD, because the allow names a file an agent can edit.
+export function parseReleaseCall(command: string, root: string): string | null {
+  if (!root.startsWith("/") || root === "/" || hasDotComponent(root)) return null
+  const base = collapseSlashes(root).replace(/\/+$/, "")
+  const words = plainWords(command)
+  if (words === null) return null
+  const i = afterUvRun(words)
+  if (i === null) return null
+  const script = `${base}/scripts/dev/moddev.py`
+  if (words[i] !== script || words[i + 1] !== "release") return null
+  const flags = words.slice(i + 2)
+  for (let k = 0; k < flags.length; k++) {
+    const flag = flags[k]
+    if (flag === "--publish") continue
+    if (flag === "--bump") {
+      const kind = flags[++k]
+      if (kind !== "patch" && kind !== "minor" && kind !== "major") return null
+      continue
+    }
+    if (flag === "--clone") {
+      const folder = flags[++k]
+      if (folder === undefined || !folder.startsWith(`${base}/reports_dev/`) || hasDotComponent(folder)) return null
+      continue
+    }
+    return null
+  }
+  return script
+}
+
+// A plain read-only command (issues 24, 25, 30, 31; owner 2026-12-20: refused reads are false positives, "i hope you fixed jev because it is unbearable that it blocks so many false positives"). WHY a fixed list and no Jev: these heads only print what they read, and register.tsx puts the call behind the floors, the gap floor and the secret-file check (unjudgedRisk), which a read of a key still trips and then goes to Jev as before. WHY exact: ONE simple command (plainWords: no chain, pipe, redirect, substitution, glob or variable) whose head is on READ_ONLY_HEADS, or git with --no-pager and, when it names a folder, -C <dir> inside the project, and a read-only subcommand. NOT recognised: find, sed, awk, sort, tee, xargs, rg (it has --pre), an arbitrary `prog --version` (it would run any script by that name), tail -f or --follow (never ends), --output (git writes the file), --ext-diff and --textconv (they run a configured program), any word under /proc, /dev or /sys (a read of the process environment holds tokens), git outside the project (its config can run a program), and a recursive ls or grep outside the project and /tmp. LIMIT: inside the project a git config an agent wrote earlier could still run a program on git diff (writes into .git are a protected path already), and a recursive read inside the project can reach a .env file; the output of the call is redacted by the secrets library afterwards (the PostToolUse hook of register.tsx), which is not a guarantee.
+const READ_ONLY_HEADS = new Set(["ls", "cat", "head", "tail", "wc", "cmp", "grep", "stat", "pwd"])
+const READ_ONLY_GIT = new Set(["diff", "log", "show", "status", "blame", "ls-files", "rev-parse", "rev-list", "for-each-ref", "merge-base", "describe", "cat-file"])
+export function parseReadOnlyCall(command: string, root: string, cwd: string, home: string): boolean {
+  const words = plainWords(command)
+  if (words === null || words.length === 0) return false
+  const head = words[0] as string
+  const dotdot = (text: string) => /(^|\/)\.\.(\/|$)/.test(text)
+  const inside = (path: string, base: string) => path === base || path.startsWith(`${base}/`)
+  // WHY rootOk: a project folder that is the home folder or holds it would put .ssh, .aws and token files inside every folder the rule allows (review 2026-12-20).
+  const rootOk = root.startsWith("/") && root !== "/" && !dotdot(root) && !(home !== "" && inside(home, root))
+  const cwdOk = rootOk && inside(cwd, root)
+  let i = 1
+  if (head === "git") {
+    if (words[i] === "--no-pager") i++
+    // WHY only inside the project (review 2026-12-20, blocker): git reads the config of the repository it runs in, and a repository an agent downloaded or extracted can carry core.fsmonitor or diff.external, which run a program. The project folder is the owner's own; any other folder, such as a clone under /tmp, goes to Jev.
+    if (words[i] === "-C") {
+      const dir = words[i + 1]
+      if (dir === undefined || !rootOk || !dir.startsWith("/") || dotdot(dir) || !inside(dir, root)) return false
+      i += 2
+    } else if (!cwdOk) return false
+    const sub = words[i]
+    if (sub === undefined || !READ_ONLY_GIT.has(sub)) return false
+    i++
+  } else if (!READ_ONLY_HEADS.has(head)) return false
+  for (const word of words) {
+    if (/^\/(?:proc|dev|sys)(?:\/|$)/.test(word) || word.startsWith("--output")) return false
+  }
+  for (const word of words.slice(i)) {
+    if (head === "git" && (word === "--ext-diff" || word === "--textconv")) return false
+    if (head === "tail" && (word.startsWith("--follow") || /^-[A-Za-z0-9]*[fF][A-Za-z0-9]*$/.test(word))) return false
+  }
+  // WHY a recursive read stays inside the project or /tmp (review 2026-12-20): the secret-path check looks at the operands as written, so grep -r or ls -R of a parent folder such as the home folder would reach .ssh, .aws and token files inside it. With no absolute operand the folder is the cwd, which must then be inside the project or /tmp. ls -r (reverse) counts as recursive too: it is only more cautious.
+  const recursive = (head === "ls" || head === "grep") && words.slice(1).some(word => /^-[A-Za-z]*[rR][A-Za-z]*$/.test(word) || word === "--recursive" || word === "--dereference-recursive" || word === "recurse" || word.startsWith("--directories=recurse"))
+  if (recursive) {
+    const scratch = ["/tmp", "/private/tmp"]
+    const place = (path: string) => (rootOk && inside(path, root)) || scratch.some(base => inside(path, base))
+    if (words.some(dotdot)) return false
+    const absolute = words.slice(1).filter(word => word.startsWith("/"))
+    if (absolute.some(path => !place(path))) return false
+    if (absolute.length === 0 && !place(cwd)) return false
+  }
+  return true
+}
+
 // Words of a command made only of plain characters: bare words of PLAIN_CHAR, single-quoted text with no newline, double-quoted text without $, backquote, backslash or !. Anything else (a pipe, a chain, a redirect, a substitution, a variable, a glob, a ~, a newline) returns null, so only one exact simple command is ever recognised.
 const PLAIN_CHAR = /[A-Za-z0-9_./@%+,:=-]/
 const PLAIN_WORD = /^[A-Za-z0-9_./@%+,:=-]+$/

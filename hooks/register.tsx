@@ -59,12 +59,16 @@ import type { PathEnv, SettingKey, Settings, Shield } from "./logic.js"
 import {
   blastRadius,
   gitRmCachedOnly,
+  janitorDataTree,
   janitorTree,
   lexicalPath,
   literalRemoval,
   nearUnder,
   newestSemver,
   parseRemoval,
+  parseJanitorCall,
+  parseReadOnlyCall,
+  parseReleaseCall,
   parseSafeDelete,
   parseWorktreeList,
   policyCachePath,
@@ -589,6 +593,19 @@ async function scriptVerified($: EngineInterface, tree: string, script: string):
   }
 }
 
+// The release scripts must be tracked and unchanged since HEAD (git exit 0 for both questions). Any failure, a missing git or a timeout counts as not clean, so the command is then judged like any other.
+const RELEASE_SCRIPTS = ["scripts/dev/moddev.py", "scripts/publish.py"]
+async function releaseScriptsClean($: EngineInterface, root: string): Promise<boolean> {
+  try {
+    const tracked = await $.process.run(["git", "-C", root, "ls-files", "--error-unmatch", "--", ...RELEASE_SCRIPTS], { timeoutMs: 15_000 })
+    if (tracked.exitCode !== 0) return false
+    const same = await $.process.run(["git", "-C", root, "diff", "--quiet", "HEAD", "--", ...RELEASE_SCRIPTS], { timeoutMs: 15_000 })
+    return same.exitCode === 0
+  } catch {
+    return false
+  }
+}
+
 const PROTECTED_REASON = "this removal reaches a protected path (.git, a secret file, the project root, a worktree root, or a folder holding one of them), which jev-auto-allow never lets be removed. Do not remove it; if it truly must go, ask the person."
 const OUTSIDE_REASON = "files outside the project and its worktrees must not be removed, unless they are temporary files or caches. Do not remove them; if they truly must go, ask the person."
 const SAFE_DELETE_OUTSIDE_REASON = "the janitor safe-delete is for files inside the project and its worktrees; one of its paths is outside them or protected. Do not run it on that path; ask the person."
@@ -755,7 +772,7 @@ async function runJevDecide($: EngineInterface, stdin: string, secret: boolean, 
   if (!parsed.ok || parsed.verdict.status !== "selected") return { kind: "abstain", why: JEV_FAILED_WHY }
   const { allow, deny } = parsed.verdict.probabilities
   if (!isProbability(allow) || !isProbability(deny)) return { kind: "abstain", why: JEV_FAILED_WHY }
-  if (deny >= allow) return { kind: "deny", reason: `Jev judged the ${what} not safe to run unattended (p(allow) ${allow.toFixed(2)}).` }
+  if (deny >= allow) return { kind: "deny", reason: `Jev judged the ${what} not safe to run (p(allow) ${allow.toFixed(2)}).` }
   // An allow needs the selection to agree with the probabilities; an inconsistent answer is malformed.
   if (selectedOf(result.stdout) !== "allow") return { kind: "abstain", why: JEV_FAILED_WHY }
   if (allow < JEVS_STRICT_FLOOR) return { kind: "abstain", why: `jev-auto-allow could not confirm this ${what} is safe (Jev was unsure, p(allow) ${allow.toFixed(2)}).` }
@@ -1073,6 +1090,15 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
       const gap = gapFloor(command, floor.env)
       if (gap !== null) return { decision: "deny", reason: floorDeny(gapFloorReason(gap)) }
     }
+    // Owner orders 2026-12-19: ignore everything the janitor plugin does, no exceptions, and its dispatcher is never blocked. WHY after the floors and the gap floor: they still apply, only the Jev judgment is skipped. WHY the file check: the allow names a path, so it must be a regular file, not a link, whose real path stays in the janitor folder it sits in; a lookalike is an ordinary command (parseJanitorCall).
+    const janitorScript = parseJanitorCall(command, floor.env.home)
+    const janitorFolder = janitorScript === null ? undefined : [janitorDataTree(floor.env.home), janitorTree(floor.env.home)].find((tree) => tree !== null && janitorScript.startsWith(tree + "/"))
+    if (janitorScript !== null && janitorFolder != null && (await scriptVerified($, janitorFolder, janitorScript))) return { decision: "allow" }
+    // Owner order 2026-12-17 (a push is fine once the publish.py gates pass) and issue 17: the exact release command is allowed without Jev, because the gates run inside the script. WHY the checks: the allow names a script an agent can edit, so it must be a regular file inside the project (scriptVerified) and unchanged since HEAD (releaseScriptsClean); otherwise it is an ordinary command.
+    const releaseScript = parseReleaseCall(command, floor.env.realRoot)
+    if (releaseScript !== null && (await scriptVerified($, floor.env.realRoot, releaseScript)) && (await releaseScriptsClean($, floor.env.realRoot))) return { decision: "allow" }
+    // Owner 2026-12-20 (issues 24, 25, 30, 31): a plain read-only command (parseReadOnlyCall) is allowed without Jev. WHY after the floors, the gap floor and the other fixed allows: they still apply. WHY the unjudgedRisk check: a read of a key, a token file or another secret path is not allowed here and goes to Jev as before.
+    if (parseReadOnlyCall(command, floor.env.root, floor.env.cwd, floor.env.home) && unjudgedRisk("Bash", context.input, floor.env) === null) return { decision: "allow" }
     // Spec B steps 2-4: the removal policy decides first, without Jev (prohibitions deny, fixed allows allow).
     const policy = await removalPolicy($, command, floor.env)
     if (policy.kind === "deny") return { decision: "deny", reason: policy.reason }
@@ -1096,7 +1122,12 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
     if (judged.kind === "inactive") return unjudgedGuard($, context, floor.env, await inactiveAnswer($, policy.removal, state.settings.yesNoDefault, judged.why))
     if (judged.kind !== "abstain") await update($, fallbackLoggedAtom, () => null)
     // WHY an abstain denies: USER 2026-12-06 ("it should simply answer no"), when neither the rules nor Jev can decide. The why names the cause and a remedy Claude can act on.
-    if (judged.kind === "abstain") return { decision: "deny", reason: judged.why }
+    // WHY an abstain asks the person when they are here (owner answer 2026-12-19, card JNRGTSQH; it narrows the 2026-12-06 order "it should simply answer no" and the iron rule of 2026-12-09, for a Bash abstain only): an unsure, failed or secret-holding Jev answer is not a verdict on danger, so a person who typed or sent a prompt in the last 10 minutes (usedThisSession: cron, janitor and the mod's own prompts do not count) is asked through the host dialog by answering null. Not here, or the clock cannot be read: deny with the why, as before. Presence never changes the danger verdict: a Jev deny, a floor, the removal policy and every fixed allow are decided before this line.
+    if (judged.kind === "abstain") {
+      const now = await clockOrNull($)
+      if (now !== null && usedThisSession(now)) return null
+      return { decision: "deny", reason: judged.why }
+    }
     return judged.kind === "allow" ? { decision: "allow" } : { decision: "deny", reason: judged.reason }
   }
   if (state.settings.jev === "off") return unjudgedGuard($, context, floor.env, await fallbackAnswer($, state.settings.yesNoDefault))
@@ -1936,7 +1967,7 @@ export const register: Register = on => {
       if (state === null ? (await lastKnownSwitch($)) === false : !state.enabled) return null
       if (late) return null
       noteTrouble(e.agent_id)
-      return { block: 'jev-auto-allow: the user is away' }
+      return { block: 'jev-auto-allow declines MCP dialogs while it is on' }
     })
     if (!run.late) return run.value ?? next(e)
     late = true
@@ -1948,13 +1979,13 @@ export const register: Register = on => {
     }
     if ((await lastKnownSwitch($)) !== true) return next(e)
     noteTrouble(e.agent_id)
-    return { block: 'jev-auto-allow: the user is away' }
+    return { block: 'jev-auto-allow declines MCP dialogs while it is on' }
     // WHY the catch declines (directive-7 correction C): a thrown hook must never leave an MCP form to the person while the mod is on.
   }).catch(async ($, e, next) => {
     // WHY lastKnownSwitch and not isOnAtThrow: the $ calls of a .catch handler carry no time limit (engine HookBudget, catchMs) and isOnAtThrow reads the store, so a hung store would stall the form with no limit; off or never read, the form goes to the host.
     if ((await lastKnownSwitch($)) !== true) return next(e)
     noteTrouble(e.agent_id)
-    return { block: 'jev-auto-allow: the user is away' }
+    return { block: 'jev-auto-allow declines MCP dialogs while it is on' }
   })
 
   // tool.check preserves settled verdicts and answers every ask, from any origin

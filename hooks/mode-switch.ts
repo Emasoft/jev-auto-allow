@@ -214,7 +214,7 @@ function allow(input: unknown, mode?: SavedMode | typeof MANUAL) {
   return { decision: mode === undefined ? { behavior: "allow" as const, updatedInput } : { behavior: "allow" as const, updatedInput, updatedPermissions: [setMode(mode)] } }
 }
 
-// The permission request of the mode tool (register.tsx), answered here always: it never reaches the person (the user is away).
+// The permission request of the mode tool (register.tsx), answered here always: it never reaches the person.
 export async function answerModeRequest($: EngineInterface, e: { tool_input: unknown; permission_mode?: string; agent_id?: string }, isOn: boolean) {
   const action = actionOf(e.tool_input)
   if (action === null) return deny(BAD_ACTION)

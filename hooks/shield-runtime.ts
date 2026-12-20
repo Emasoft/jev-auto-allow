@@ -177,12 +177,17 @@ const CSI = String.fromCharCode(0x9b)
 const AFTER_ESC = /^(?:\[[0-?]*[ -/]*[@-~]|[\]PX^_]\P{Cc}*|[ -/]*[0-~])/u
 // A code that moves the cursor separates what is on screen, so it becomes a space; color, erase, charset and link codes leave no gap.
 const MOVES_CURSOR = /^(?:\[[0-?]*[ -/]*[A-HSTdf]|[DEM8])$/
+const STRING_CODE = /^[\]PX^_]/
+const BEL = String.fromCharCode(7)
 function stripText(text: string): string {
   const [head = "", ...pieces] = text.replaceAll(CSI, `${ESC}[`).split(ESC)
   return head + pieces.map((piece) => {
     const code = AFTER_ESC.exec(piece)?.[0]
     // a lone ESC stays: the library already reads past it
-    return code === undefined ? ESC + piece : (MOVES_CURSOR.test(code) ? " " : "") + piece.slice(code.length)
+    if (code === undefined) return ESC + piece
+    // a string code (link, title) may end in BEL instead of ESC backslash: the BEL goes with it, or it splits a token written around a link
+    const end = code.length + (STRING_CODE.test(code) && piece.charAt(code.length) === BEL ? 1 : 0)
+    return (MOVES_CURSOR.test(code) ? " " : "") + piece.slice(end)
   }).join("")
 }
 const stripCodes = (_key: string, value: unknown): unknown => (typeof value === "string" ? stripText(value) : value)

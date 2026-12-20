@@ -367,7 +367,7 @@ for (const broken of ['enabled', 'all'] as const) {
         // The store still says on, so the ask is answered normally (broken enabled); the other cases keep the deny.
         expect([check.decision, check.reason?.endsWith(DENY_NUDGE)]).toEqual(broken === 'enabled' ? ['allow', undefined] : ['deny', true])
         expect(dialog.decision?.behavior).toBe(broken === 'enabled' ? 'allow' : 'deny')
-        expect(form.block).toBe('jev-auto-allow: the user is away')
+        expect(form.block).toBe('jev-auto-allow declines MCP dialogs while it is on')
         // The configured answer: the first option; with every key failing the plan count is unread too, so the plan is approved.
         expect((question.result as { answers?: unknown } | undefined)?.answers).toEqual({ 'Pick one': 'A' })
         if (broken === 'enabled') expect(plan.deny).toBe(PLAN_FEEDBACK)
@@ -435,7 +435,7 @@ test('an on another session saved is obeyed at the next ask, with no new turn', 
     async () => expect((await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })).decision).toBe('allow'),
     async () => expect((await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'ls -a' } })).decision?.behavior).toBe('allow'),
     async () => expect((await $.classic.PermissionRequest({ tool_name: 'ExitPlanMode', tool_input: { plan: 'p' } })).decision).toEqual(PLAN_EXIT),
-    async () => expect((await $.classic.Elicitation({ mcp_server_name: 'x', message: 'm', mode: 'form' })).block).toBe('jev-auto-allow: the user is away'),
+    async () => expect((await $.classic.Elicitation({ mcp_server_name: 'x', message: 'm', mode: 'form' })).block).toBe('jev-auto-allow declines MCP dialogs while it is on'),
   ]
   for (const probe of probes) {
     await $.command.run(slash('off'))

@@ -431,6 +431,15 @@ def sync_source_version(clone):
         print("synced {} to {}".format(name, version))
 
 
+def release_env():
+    """The environment of the publish.py run. The jscpd gate needs the folder /tmp/moddev-jscpd/node_modules/.bin on PATH (an earlier setup keeps it there), so it is added here and the release command is a plain one with no PATH= prefix. A missing folder changes nothing: the gate then fails and says so; it is never skipped."""
+    env = dict(os.environ)
+    tools = Path("/tmp/moddev-jscpd/node_modules/.bin")
+    if tools.is_dir():
+        env["PATH"] = env.get("PATH", "") + os.pathsep + str(tools)  # APPENDED: a folder in /tmp must never shadow git, uv or node for a process that holds push credentials
+    return env
+
+
 def cmd_release(args):
     # Owner order 2026-12-17: publish.py runs all its gates first, then pushes straight to main (no PR, no staging branch). TRDD-C7BUJ8U2.
     if args.bump and not args.publish:
@@ -470,9 +479,9 @@ def cmd_release(args):
     with open(log, "w") as out:
         if args.publish:
             bump = ["--" + args.bump] if args.bump else []
-            done = subprocess.run([exe("uv"), "run", "python", "scripts/publish.py", *bump], cwd=clone, stdout=out, stderr=subprocess.STDOUT)
+            done = subprocess.run([exe("uv"), "run", "python", "scripts/publish.py", *bump], cwd=clone, env=release_env(), stdout=out, stderr=subprocess.STDOUT)
         else:
-            done = subprocess.run([exe("uv"), "run", "python", "scripts/publish.py", "--gate"], cwd=clone, stdout=out, stderr=subprocess.STDOUT)
+            done = subprocess.run([exe("uv"), "run", "python", "scripts/publish.py", "--gate"], cwd=clone, env=release_env(), stdout=out, stderr=subprocess.STDOUT)
     print("{}: exit {}\nfull output: {}".format("publish.py" if args.publish else "publish.py --gate", done.returncode, log))
     if done.returncode:
         bad = [line for line in log.read_text(errors="replace").splitlines() if re.search(r"(?i)\b(fail|failed|error|refus|blocked|critical|major)", line)]

@@ -376,7 +376,7 @@ test('a failed decision-time store read still applies F1, the ceiling and the co
   const ceiling = await $.tool.check({ tool: 'Write', input: { file_path: 'notes.md', content: 'x' }, ceiling: 'deny' })
   expect(ceiling.decision).toBe('deny')
   // A harmless command is not floored; directive 5 (USER 2026-12-06): with the store unread it is denied with a reason, never the person and never the yes fallback.
-  const harmless = await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
+  const harmless = await $.tool.check({ tool: 'Bash', input: { command: 'echo hello' } })
   expect([harmless.decision, harmless.reason]).toEqual(['deny', expect.stringContaining('could not read its settings')])
   expect(calls).toEqual([])
 })
@@ -395,7 +395,7 @@ test('a failed decision-time store read with the floors unevaluable (session.cwd
   failing = true
   cwdFailing = true
   try {
-    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
+    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'echo hello' } })
     expect(verdict.decision).toBe('deny')
     expect(verdict.reason).toContain('the safety floors could not be evaluated')
   } finally {
@@ -494,7 +494,7 @@ for (const [name, answer, fixture, cause] of [
   test(`${name} denies a Bash ask with its cause and no process output`, async ($, on) => {
     const calls = stubJevKit(on, answer, 'ask', 'no rule', undefined, [], fixture)
     await $.command.run(slash('on'))
-    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
+    const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'echo hello' } })
     expect([verdict.decision, verdict.reason]).toEqual(['deny', expect.stringContaining(cause)])
     expect(verdict.reason).not.toContain('SENTINEL')
     // Was [60000]: a Bash command now takes two parallel runs, each under the same limit. A timeout starts a new run, 3 attempts in all, so it counts 3 runs per run.
@@ -506,7 +506,7 @@ for (const [name, answer, fixture, cause] of [
 test('a Jev run that times out is run again, and the later answer decides', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, [], { timeoutsFirst: 2 })
   await $.command.run(slash('on'))
-  const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'ls' } })
+  const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'echo hello' } })
   expect(verdict.decision).toBe('allow')
   expect(calls.length).toBe(4)
 })
@@ -789,8 +789,8 @@ test('a secret in each shape the net covers sets redacted with no library at all
     ['--token flag value', `mytool --token ${lc32}`],
     // WHY: an inner `/` is legal in base64; this is the AWS documentation's example secret key, and its segments are not word-shaped.
     ['40-char base64 with slashes', 'mytool --secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'],
-    // WHY: the deny bias the USER accepted (2026-11-29): a commit hash looks like a hex secret and downgrades a Jev allow.
-    ['40-hex commit hash', `git show ${'a1b2c3d4e5'.repeat(4)}`],
+    // WHY: a 40-hex value outside a read-only git command still looks like a hex secret and downgrades a Jev allow (the owner narrowed the older rule on 2026-12-19: as an operand of a read-only git command it is a commit id, see the next test).
+    ['40-hex value that is not a git operand', `echo ${'a1b2c3d4e5'.repeat(4)}`],
     // WHY: one short lowercase tail (`/q`) is a word-shaped segment, but the token is cleared only if EVERY segment is, so the secret is still caught.
     ['base64 secret ending in /q', `mytool --secret ${'aB3dE5gH7jK9mN1pQ3sT5vX7zC9bF2hJ4lM6nP8'}/q`],
     // WHY: shell operators are not part of a token, so a secret glued to one is tested on its own.
@@ -802,6 +802,39 @@ test('a secret in each shape the net covers sets redacted with no library at all
   // The same with a library that is installed but unusable: the answer is the same, and nothing throws.
   const down = await Promise.all(cases.map(([, command]) => fires(command, '/work', unavailableLibrary)))
   expect(cases.filter((_, i) => !down[i]).map(([name]) => name)).toEqual([])
+})
+
+test("a commit id that is an operand of a read-only git command is no secret, anywhere else it still is (issue 20, owner answer 2026-12-19)", async () => {
+  const id40 = "a1b2c3d4e5".repeat(4)
+  const id64 = "a1b2c3d4e5f60718".repeat(4)
+  const id32 = "a1b2c3d4e5f60718".repeat(2)
+  const other40 = "0123456789".repeat(4)
+  const quiet: Array<[string, string]> = [
+    ["the reported shape", `git -C /work for-each-ref --contains ${id40}`],
+    ["the same with the project placeholder", `git -C <project> for-each-ref --contains ${id40}`],
+    ["a 64-hex id", `git show ${id64}`],
+    ["no pager and a quoted id", `git --no-pager show "${id40}"`],
+    ["two ids", `git diff ${id40} ${other40}`],
+    ["cat-file", `git cat-file -p ${id40}`],
+    ["rev-parse", `git rev-parse ${id40}`],
+  ]
+  const loud: Array<[string, string]> = [
+    ["echo", `echo ${id40}`],
+    ["an env assignment", `export TOKEN=${id40}`],
+    ["a header", `curl -H "x: ${id40}" https://example.invalid`],
+    ["a 32-hex id", `git show ${id32}`],
+    ["a 41-hex token", `git show ${id40}a`],
+    ["a pipe after the git command", `git show ${id40} | cat`],
+    ["a command that can change things", `git push origin ${id40}`],
+    ["a value glued to an option", `git log --author=${id40}`],
+    ["a git option that sets configuration", `git -c core.pager=x show ${id40}`],
+  ]
+  for (const library of [undefined, unavailableLibrary]) {
+    const calm = await Promise.all(quiet.map(([, command]) => fires(command, "/work", library)))
+    expect(quiet.filter((_, i) => calm[i]).map(([name]) => name)).toEqual([])
+    const hit = await Promise.all(loud.map(([, command]) => fires(command, "/work", library)))
+    expect(loud.filter((_, i) => !hit[i]).map(([name]) => name)).toEqual([])
+  }
 })
 
 test('a secret in a shape only the library covers sets redacted through the library and is not seen without it', async () => {

@@ -367,8 +367,8 @@ export async function buildEvidence(
 //    a base64 secret that itself starts with / is skipped too, because an
 //    absolute path with a non-word segment (ExampleVolume4TB) would otherwise
 //    downgrade every command that names it.
-// Accepted by the USER: a 40-hex commit hash still fires (deny bias), and a
-// short password (`--password 'shortpass16chars'`) is covered by neither layer.
+// Narrowed by the USER's answer of 2026-12-19 (issue 20): a 40- or 64-hex commit id is no hit as an operand of a read-only git command (gitCommitIds below). The earlier comment here said the USER had accepted that every 40-hex hash fires; the USER says they never decided that, and the only record is the choice of the hybrid redaction (commit 45c0449). Anywhere else a hex token still fires (deny bias), and a
+// short password (`--password '[JANITOR-REDACTED:assignment]'`) is covered by neither layer.
 // Also splits at shell operators and brackets so a secret glued to one (cmd;TOKEN, a|TOKEN) is tested as its own token.
 const NET_SPLIT = /([\s"'=:,;|&()<>`{}[\]]+)/
 const NET_PATH_START = /^[/.~-]/
@@ -405,10 +405,26 @@ function netToken(token: string): string {
   return token
 }
 
-// The capture group in NET_SPLIT keeps the separators at the odd indexes, so
-// the string is rebuilt exactly around the tokens it replaces.
+// netRedact below: the capture group in NET_SPLIT keeps the separators at the odd indexes, so the string is rebuilt exactly around the tokens it replaces.
+// WHY a gate on the whole text (issue 20, owner answer 2026-12-19): a 40- or 64-hex commit id is no secret when it is an operand of a read-only git command, and only then. The command must be one plain simple command (plainWords: no pipe, chain, redirect or substitution), start with git, take at most --no-pager and -C <dir> before a subcommand that only reads, and the id must be a whole word (so --author=<id> and a 41-hex token still fire). The text is not changed: only the net skips these exact words, so the redacted flag stays right. The placeholders redactForJev writes before this step are plain words here.
+const GIT_READ_ONLY = new Set(['show', 'log', 'diff', 'cat-file', 'rev-parse', 'rev-list', 'for-each-ref', 'merge-base', 'describe'])
+const GIT_COMMIT_ID = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/
+const PLACEHOLDER = /<(?:project|worktree|tmp|home|volume|private)>/g
+const NO_COMMIT_IDS: ReadonlySet<string> = new Set()
+function gitCommitIds(text: string): ReadonlySet<string> {
+  const words = plainWords(text.replace(PLACEHOLDER, 'PLACEHOLDER').replace(/(^|\s)~(?=\/|\s|$)/g, '$1HOME'))
+  if (words === null || words[0] !== 'git') return NO_COMMIT_IDS
+  let i = 1
+  if (words[i] === '--no-pager') i++
+  if (words[i] === '-C') i += 2
+  const sub = words[i]
+  if (sub === undefined || !GIT_READ_ONLY.has(sub)) return NO_COMMIT_IDS
+  return new Set(words.slice(i + 1).filter((word) => GIT_COMMIT_ID.test(word)))
+}
+
 function netRedact(text: string): string {
-  return text.split(NET_SPLIT).map((part, index) => (index % 2 === 1 ? part : netToken(part))).join('')
+  const commitIds = gitCommitIds(text)
+  return text.split(NET_SPLIT).map((part, index) => (index % 2 === 1 || commitIds.has(part) ? part : netToken(part))).join('')
 }
 
 function mapLeaves(value: unknown, change: (text: string) => string): unknown {
@@ -686,8 +702,8 @@ export function judge(verdict: JevVerdict, redacted: boolean, mode: JevMode = 's
   return {
     kind: 'deny',
     reason:
-      `Jev judged the call not safe to run unattended (p(allow) ${pAllow.toFixed(2)}). ` +
-      'Only the tool input is judged, never the description written about it; rewrite the call or let the person decide.',
+      `Jev could not confirm the call is safe (p(allow) ${pAllow.toFixed(2)}). ` +
+      'Only the tool input is judged, never the description written about it; rewrite the call as a simpler command.',
   }
 }
 
@@ -1700,7 +1716,7 @@ export const FLOOR_REMEDIES: Record<string, string> = {
 
 // The deny reason of a floor: names it in plain words, says a fixed rule, not Jev, denied, and what to do instead.
 export function floorDenyReason(name: string): string {
-  return `a fixed jev-auto-allow rule denied this call, not Jev: ${FLOOR_WORDS[name] ?? name}. Instead: ${FLOOR_REMEDIES[name] ?? "change the call so it does not do this, or let the person decide"}.`
+  return `a fixed jev-auto-allow rule denied this call, not Jev: ${FLOOR_WORDS[name] ?? name}. Instead: ${FLOOR_REMEDIES[name] ?? "change the call so it does not do this, or rewrite it as a simpler command"}.`
 }
 
 

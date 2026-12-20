@@ -48,7 +48,7 @@ test('an MCP elicitation is declined while the mod is on, and passed through whi
   // has no Elicitation entry, so `block` is the only answer a mod can give).
   await switchOn($)
   const onResult = await $.classic.Elicitation({ mcp_server_name: 'x', message: 'm', mode: 'form' })
-  expect(onResult.block).toBe('jev-auto-allow: the user is away')
+  expect(onResult.block).toBe('jev-auto-allow declines MCP dialogs while it is on')
   // OFF: the next(e) result, untouched.
   await switchOff($)
   const offResult = await $.classic.Elicitation({ mcp_server_name: 'x', message: 'm', mode: 'form' })

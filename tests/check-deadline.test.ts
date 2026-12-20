@@ -132,7 +132,7 @@ test("an MCP elicitation whose saved-switch read hangs is declined at the store-
   await clock.settle()
   const answer = await settled(form)
   expect(answer).not.toBe(PENDING)
-  expect((answer as { block?: unknown }).block).toBe("jev-auto-allow: the user is away")
+  expect((answer as { block?: unknown }).block).toBe("jev-auto-allow declines MCP dialogs while it is on")
   expect(world.logs.some((text) => text.includes("18-minute deadline"))).toBe(false)
   await clock.advance(ENGINE_LIMIT_MS)
 })
@@ -422,7 +422,7 @@ test("an MCP form whose hook threw after the mod was turned on is declined by th
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   release()
   await clock.settle()
-  expect(answer).toEqual({ settled: true, value: { block: "jev-auto-allow: the user is away" } })
+  expect(answer).toEqual({ settled: true, value: { block: "jev-auto-allow declines MCP dialogs while it is on" } })
   // The .catch declined: it did not pass the form on again.
   expect(beneath).toBe(1)
   expect(clock.now()).toBeLessThan(MINUTE)

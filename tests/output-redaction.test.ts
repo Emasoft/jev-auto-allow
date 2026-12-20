@@ -136,6 +136,11 @@ const redacted = (stdout: string) => {
 }
 const hidden = (stdout: string) => ({ kind: 'redacted', value: { stdout }, marks: [MARK] })
 
+test('a token split by a link code that ends in BEL is hidden (issue #16)', async () => {
+  const link = esc + ']8;;u' + String.fromCharCode(7)
+  expect(await redacted(TOKEN.slice(0, 10) + link + TOKEN.slice(10))).toEqual(hidden(MARK))
+})
+
 test('a token split by a color code is hidden, and the codes go (issue #9)', async () => {
   const text = esc + '[31m' + TOKEN.slice(0, 10) + esc + '[1m' + TOKEN.slice(10) + esc + '[0m kept'
   expect(await redacted(text)).toEqual(hidden(MARK + ' kept'))
