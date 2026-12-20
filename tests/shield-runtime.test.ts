@@ -172,6 +172,19 @@ const apiCalls = (world: World): number => world.fetched.filter((u) => u === API
 const leftovers = (world: World): string[] => [...world.files.keys()].filter((k) => k.includes('.tmp-'))
 const SEEN_NODE_ONLY = ['node']
 
+// TRDD-RVFFAUFD (issue 77): the library rewrites a home path and counts it, but it is no secret, so it must not void a Jev allow. The rewritten text stays, so the name does not reach Jev.
+test('a reply that only rewrote home paths counts no secret and keeps the rewritten text', async () => {
+  const world = makeWorld({ replyOverride: JSON.stringify({ t: JSON.stringify('ls ~/.claude/projects/-Users-USER-app'), h: { 'home-path': 1 } }) + '\n' })
+  install(world, '0.2.1')
+  expect(await ask(world, 'ls ~/.claude/projects/-Users-fixture-app')).toEqual({ ok: true, value: 'ls ~/.claude/projects/-Users-USER-app', hits: 0 })
+})
+
+test('a home path beside a secret still counts every hit', async () => {
+  const world = makeWorld({ replyOverride: JSON.stringify({ t: JSON.stringify('-Users-USER-app [REDACTED:assignment]'), h: { 'home-path': 1, assignment: 1 } }) + '\n' })
+  install(world, '0.2.1')
+  expect(await ask(world, '-Users-fixture-app x')).toEqual({ ok: true, value: '-Users-USER-app [REDACTED:assignment]', hits: 2 })
+})
+
 test('an up-to-date copy is used with no download', async () => {
   const world = makeWorld()
   install(world, '0.2.1')

@@ -230,8 +230,9 @@ async function run($: EngineInterface, input: unknown, now: () => number): Promi
     got = await attempt($, runner, bridge, stdin)
     if (got.kind === "reply") break
   }
-  const { homeOnly: _homeOnly, ...result } = await readWithoutCodes($, used, bridge, parseReply(got))
-  return result
+  const { homeOnly, ...result } = await readWithoutCodes($, used, bridge, parseReply(got))
+  // WHY the rewritten text stays and only the count goes (issue #77): a home path is private, so its rewrite must reach Jev and not the name, but it is no secret. Counted as one, it voided every Jev allow of a command that names a folder under ~/.claude/projects, whose name holds the home path with dashes.
+  return homeOnly && result.ok ? { ...result, hits: 0 } : result
 }
 
 // `now` is injectable for tests only (the clock of the 5 s lookup share); callers pass two arguments.

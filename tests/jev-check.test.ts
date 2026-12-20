@@ -668,7 +668,8 @@ test('with the shield library working its redaction is what Jev receives and its
     expect(calls.map(call => call.argv[0])).toEqual(['llm-ext', 'llm-ext'])
     expect(calls.some(call => call.stdin.includes(secret))).toBe(false)
     expect(calls.every(call => call.stdin.includes('[REDACTED-BY-THE-SHIELD-LIBRARY]'))).toBe(true)
-    expect(shielded.decision).toBe('deny')
+    expect([shielded.decision, shielded.reason]).toEqual(['deny', expect.stringContaining('line 1, the secrets library calls it BY-THE-SHIELD-LIBRARY')])
+    expect(shielded.reason).not.toContain(secret)
     // Two attempts, both answered: the command and the blast radius.
     expect(libraryTouches.filter(touch => touch === 'node')).toEqual(['node', 'node'])
   } finally {

@@ -602,6 +602,28 @@ export function toolJevRequest(evidence: string): string {
 // What the redaction replaces. roots: every spelling of the project root (the session root and its real path); worktrees: the other worktree roots; literals: the lines of the git outgoing-private-literals file.
 export type RedactionContext = { roots: readonly string[]; worktrees: readonly string[]; home: string; literals: readonly string[] }
 
+// Where the secret redaction struck, for the text of a refusal (issues #53 and #64): the line of the first new mark and its kind, never the value. line null: the library counted a hit and wrote no mark. WHY no "secret" in these names: they hold a place, and the commit scanner takes every variable next to such a name for a secret.
+export type MarkPlace = { line: number | null; what: string }
+const REDACTION_MARK = /\[(?:[A-Z]{1,20}-)?REDACTED[-:]([\w-]{1,60})\]/g
+export function markPlace(before: string, after: string): MarkPlace {
+  let same = 0
+  while (same < before.length && before[same] === after[same]) same++
+  const marksFrom = (text: string) => [...text.matchAll(REDACTION_MARK)].filter((mark) => mark.index + mark[0].length > same)
+  // WHY the marks that were there before are taken off, from the end: a command can quote a mark (a test, a log line), and that is no hit. From the end, because the first difference already cuts off every quoted mark before it.
+  const quoted = marksFrom(before).map((mark) => mark[0])
+  const fresh = marksFrom(after)
+  for (let i = fresh.length - 1; i >= 0 && quoted.length > 0; i--) {
+    if (fresh[i]![0] !== quoted[quoted.length - 1]) continue
+    quoted.pop()
+    fresh.splice(i, 1)
+  }
+  const first = fresh[0]
+  if (first === undefined) return { line: null, what: "the secrets library marked no place" }
+  const kind = first[1]!
+  const net = /^(\d+)(hex|b64)$/.exec(kind)
+  const what = net === null ? `the secrets library calls it ${kind}` : `a run of ${net[1]} ${net[2] === "hex" ? "hex digits" : "letters and digits"}`
+  return { line: after.slice(0, first.index).split("\n").length, what: fresh.length > 1 ? `${what}, and ${fresh.length - 1} more` : what }
+}
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")
 // A path literal ends at a separator, so /work never eats the start of /workshop.
 const PATH_END = "(?![A-Za-z0-9_.@%+-])"
@@ -611,7 +633,7 @@ const OTHER_HOME = /(?<=^|[\s"\x27`=:;|&(])\/(?:Users|home)\/[^/\s"\x27`]+/gi
 const OTHER_VOLUME = /(?<=^|[\s"\x27`=:;|&(])\/Volumes\/[^/\s"\x27`]+/gi
 
 // Spec B6: nothing machine-private reaches Jev. Order, and WHY: the literals first, LONGEST FIRST, so a project root inside a home or a temp folder becomes <project> before the shorter home or temp spelling can claim its prefix; then the temp roots and the generic home and volume patterns, which would otherwise split a project root before it matched; the secret redaction (redactInput) last, on the text that is left. Path literals match case-insensitively, because a case alias of the same folder (/users/x for /Users/x) reaches the same files.
-export async function redactForJev(text: string, context: RedactionContext, shield?: Shield, onLibraryFailure?: (reason: string) => void): Promise<{ text: string; secret: boolean }> {
+export async function redactForJev(text: string, context: RedactionContext, shield?: Shield, onLibraryFailure?: (reason: string) => void): Promise<{ text: string; secret: boolean; place: MarkPlace | null }> {
   type Literal = { find: string; replace: string; path: boolean }
   const literals: Literal[] = []
   const addPath = (find: string, replace: string) => {
@@ -634,7 +656,9 @@ export async function redactForJev(text: string, context: RedactionContext, shie
   }
   out = out.replace(TEMP_SPELLING, "<tmp>").replace(OTHER_HOME, "<home>").replace(OTHER_VOLUME, "<volume>")
   const shielded = await redactInput(out, shield, onLibraryFailure)
-  return { text: typeof shielded.value === "string" ? shielded.value : out, secret: shielded.redacted }
+  const shown = typeof shielded.value === "string" ? shielded.value : out
+  const place = shielded.redacted ? markPlace(out, shown) : null
+  return { text: shown, secret: shielded.redacted, place }
 }
 
 export type JevVerdict = {

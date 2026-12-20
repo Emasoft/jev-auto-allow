@@ -21,7 +21,7 @@ import {
   safeDeleteRemedy,
   worktreeRemoveOperand,
 } from "../hooks/blast-radius.js"
-import { DENY_NUDGE, FLOOR_NO_BYPASS, POLICY_PRIORITIES, policyJevRequest, redactForJev } from "../hooks/logic.js"
+import { DENY_NUDGE, FLOOR_NO_BYPASS, markPlace, POLICY_PRIORITIES, policyJevRequest, redactForJev } from "../hooks/logic.js"
 import { register } from "../hooks/register.js"
 
 const HOME = "/Users/fixture-user"
@@ -499,6 +499,42 @@ test("redaction: a private-literals file that is not owner-only sends nothing to
   expect(jevCalls(calls)).toEqual([])
 })
 
+// TRDD-GGCH8Q39, TRDD-HBV1GB9Q (issues 53, 64): a refusal for a secret says where and what kind, never the value. The values are made up and built here, so no secret-shaped literal sits in this file.
+const HEX40 = "ab12".repeat(10)
+const MIXED = "aB3x".repeat(8)
+test("markPlace: line and kind of the first new mark, and how many more", () => {
+  const library = "[JANITOR-REDACTED:assignment]"
+  const cases: [string, string, string, number | null, string][] = [
+    ["hex on the first line", `tool ${HEX40}\nls`, "tool [REDACTED-40hex]\nls", 1, "a run of 40 hex digits"],
+    ["letters and digits on a later line", `a\nb\nc ${MIXED}`, "a\nb\nc [REDACTED-32b64]", 3, "a run of 32 letters and digits"],
+    ["a library kind", "a\nPASS=x", `a\nPASS=${library}`, 2, "the secrets library calls it assignment"],
+    ["two hits", `a ${HEX40}\nb ${MIXED}`, "a [REDACTED-40hex]\nb [REDACTED-32b64]", 1, "a run of 40 hex digits, and 1 more"],
+    ["a quoted mark before the hit", `echo ${library}\ntool ${HEX40}`, `echo ${library}\ntool [REDACTED-40hex]`, 2, "a run of 40 hex digits"],
+    ["the same mark quoted after the hit", `tool ${HEX40}\necho [REDACTED-40hex]`, "tool [REDACTED-40hex]\necho [REDACTED-40hex]", 1, "a run of 40 hex digits"],
+    ["a home path rewritten on an earlier line", `cd -Users-me-app\ntool ${HEX40}`, "cd -Users-USER-app\ntool [REDACTED-40hex]", 2, "a run of 40 hex digits"],
+    ["a hit without a mark", "ls", "ls", null, "the secrets library marked no place"],
+  ]
+  for (const [name, before, after, line, what] of cases) expect([name, markPlace(before, after)]).toEqual([name, { line, what }])
+})
+
+test("a refusal for a secret names the line and the kind in the command, never the value", async ($, on) => {
+  kit(on, { root: "/work", git: "repo", jev: decide(0.95, 0.05) })
+  await $.command.run(run("on"))
+  const verdict = await $.tool.check(bash(`make one\nmake two\nmytool ${HEX40}`))
+  expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("a Jev allow does not count: line 3, a run of 40 hex digits)")])
+  expect(verdict.reason).not.toContain(HEX40)
+  // The control: the same command without the value is allowed by the same Jev answer.
+  expect((await $.tool.check(bash("make one\nmake two\nmytool x"))).decision).toBe("allow")
+})
+
+test("a refusal for a secret seen only in the list of deleted files says so and names no line", async ($, on) => {
+  const temp = "/private/var/folders/aa/bb/T/fixture-dir"
+  kit(on, { root: "/work", git: "repo", dirs: ["/private/var/folders/aa/bb/T", temp], listings: { [temp]: [HEX40] }, jev: decide(0.95, 0.05) })
+  await $.command.run(run("on"))
+  const verdict = await $.tool.check(bash(`rm -rf ${temp} && make all`))
+  expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("a Jev allow does not count: in the list of what it would delete, a run of 40 hex digits")])
+  expect(verdict.reason).not.toContain(HEX40)
+})
 test("redactForJev: longest literal first, case aliases, then the generic patterns and the secret shield", async () => {
   const context = { roots: ["/Users/fixture-user/code/proj"], worktrees: [], home: "/Users/fixture-user", literals: ["fixture-client"] }
   const out = await redactForJev("cd /users/fixture-user/code/proj/src; ls /Users/fixture-user/x /Users/someone/y /Volumes/disk/z /tmp/q fixture-client /Users/fixture-user/code/project2", context)
@@ -1029,7 +1065,8 @@ test("release rule: a script that is a link, outside the project, untracked or c
 const behaviorOf = async ($: Engine, command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
 
 // A test has 5 seconds, and each example here takes two Jev runs, so a long list passes that limit on a busy machine (issue 69). The list is split over several tests; every example is still run and checked.
-const EXAMPLES_PER_TEST = 15
+// WHY 5: parts of 15 still took up to 5.7 s in a release run (load 73 to 92 on 14 cores).
+const EXAMPLES_PER_TEST = 5
 const everyOneIsJudged = (name: string, world: () => World, examples: () => string[]) => {
   const commands = examples()
   for (let start = 0; start < commands.length; start += EXAMPLES_PER_TEST) {

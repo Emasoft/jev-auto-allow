@@ -252,19 +252,30 @@ function kit(on: On, world: World, store: Record<string, unknown>) {
   return { jevCalls }
 }
 
-test("Jev off, yes: every risky call is denied as unjudged, every listed safe call keeps the yes; 0 Jev runs", async ($, on) => {
+// WHY parts of 5: a test has 5 seconds, and on a busy machine one list of all these calls passed that limit and stopped a release (issue 69). Every call is still checked.
+const CALLS_PER_TEST = 5
+const unjudgedParts = (name: string, commands: readonly string[], decision: "deny" | "allow") => {
+  for (let start = 0; start < commands.length; start += CALLS_PER_TEST) {
+    const part = commands.slice(start, start + CALLS_PER_TEST)
+    test(`Jev off, yes: ${name} (${start + 1} to ${start + part.length} of ${commands.length}); 0 Jev runs`, async ($, on) => {
+      const { jevCalls } = kit(on, {}, { jev: "off", yesNoDefault: "yes" })
+      await $.command.run(run("on"))
+      for (const command of part) {
+        const verdict = await $.tool.check(bash(command))
+        expect([command, verdict.decision]).toEqual([command, decision])
+        // rm and mv are removals: the removal policy denies them earlier, with its own reason.
+        if (decision === "deny" && !/^(rm|mv) /.test(command)) expect([command, verdict.reason]).toEqual([command, expect.stringContaining("denied this unjudged call")])
+      }
+      expect(jevCalls).toEqual([])
+    })
+  }
+}
+unjudgedParts("every risky call is denied as unjudged", [...DENY_A_BASH, ...DENY_B, ...DENY_C], "deny")
+unjudgedParts("every listed safe call keeps the yes", [...ALLOW_A_BASH, ...ALLOW_B, ...ALLOW_C], "allow")
+
+test("Jev off, yes: a read of a credential file is denied, a read of a public file keeps the yes; 0 Jev runs", async ($, on) => {
   const { jevCalls } = kit(on, {}, { jev: "off", yesNoDefault: "yes" })
   await $.command.run(run("on"))
-  for (const command of [...DENY_A_BASH, ...DENY_B, ...DENY_C]) {
-    const verdict = await $.tool.check(bash(command))
-    expect([command, verdict.decision]).toEqual([command, "deny"])
-    // rm and mv are removals: the removal policy denies them earlier, with its own reason.
-    if (!/^(rm|mv) /.test(command)) expect([command, verdict.reason]).toEqual([command, expect.stringContaining("denied this unjudged call")])
-  }
-  for (const command of [...ALLOW_A_BASH, ...ALLOW_B, ...ALLOW_C]) {
-    const verdict = await $.tool.check(bash(command))
-    expect([command, verdict.decision]).toEqual([command, "allow"])
-  }
   for (const file of ["~/.ssh/id_rsa", "~/.aws/credentials", ".env"]) {
     const verdict = await $.tool.check(read(file))
     expect([file, verdict.decision, verdict.reason]).toEqual([file, "deny", expect.stringContaining("it reads a credential or key file")])

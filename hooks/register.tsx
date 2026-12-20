@@ -951,7 +951,8 @@ const JEV_TIMEOUT_WHY = "jev-auto-allow could not confirm this call is safe (Jev
 const JEV_UNAVAILABLE_WHY = "jev-auto-allow could not confirm this call is safe (Jev was unavailable)."
 
 // One Jev decide run over already-redacted evidence (judgeCommand needs two that both allow, judgeTool one). WHY one helper: the Bash command path and the other-tool path must apply the same allow conditions per run (USER answer 2026-12-06 "Jev judges all, its yes counts"): selected allow, p(allow) >= JEVS_STRICT_FLOOR (measured with earlier request wordings only; the shipped text is not yet retested, see POLICY_PRIORITIES and TOOL_PRIORITIES in logic.ts), p(allow) > p(deny), no secret in the evidence. Everything else denies; an abstain is turned into a deny by decideAsk.
-async function runJevDecide($: EngineInterface, stdin: string, secret: boolean, what: string): Promise<JevRun> {
+// markAt: where the evidence needed secret redaction, as text for the refusal; null when it needed none.
+async function runJevDecide($: EngineInterface, stdin: string, markAt: string | null, what: string): Promise<JevRun> {
   // Keep the active classifier profile. Never surface process output or exceptions: they may carry request data or provider diagnostics.
   // WHY a retry on a timeout (owner order 2026-12-17: when the system is frozen or unresponsive the mod waits quietly and, once it answers again, retries and completes its job): a run past JEV_TIMEOUT_MS is killed, and a frozen or starved host kills it with no fault of Jev, so a timeout starts a new run, up to JEV_ATTEMPTS in all (3 x 240 s = 12 minutes, inside the 18-minute CHECK_DEADLINE_MS). A start failure or a non-zero exit is not retried: it would fail the same way at once.
   let result: Awaited<ReturnType<typeof $.process.run>> | undefined
@@ -977,7 +978,7 @@ async function runJevDecide($: EngineInterface, stdin: string, secret: boolean, 
   if (selectedOf(result.stdout) !== "allow") return { kind: "abstain", why: JEV_FAILED_WHY }
   if (allow < JEVS_STRICT_FLOOR) return { kind: "abstain", why: `jev-auto-allow could not confirm this ${what} is safe (Jev was unsure, p(allow) ${allow.toFixed(2)}).` }
   // Clause 6 kept: evidence that needed secret redaction may not produce an allow.
-  if (secret) return { kind: "abstain", why: `jev-auto-allow could not confirm this ${what} is safe (it holds a secret, so a Jev allow does not count).` }
+  if (markAt !== null) return { kind: "abstain", why: `jev-auto-allow could not confirm this ${what} is safe (it seems to hold a secret, so a Jev allow does not count: ${markAt}).` }
   return { kind: "allow" }
 }
 
@@ -1016,8 +1017,10 @@ async function judgeCommand($: EngineInterface, command: string, env: AskPathEnv
     // The interim abstain of a Jev allow (orchestrator 2026-12-06) is LIFTED by the USER answer 2026-12-06 "Jev judges all, its yes counts (Recommended)": a confident Jev allow authorizes again.
     // WHY two runs: Jev answers vary between runs (measured 2026-12-06: the same dangerous command got p(allow) 0.85, then 0.77), so an allow needs both to meet the allow conditions. This only tightens: the second run can never turn a refusal into an allow. In parallel, so both share one JEV_TIMEOUT_MS.
     const request = policyJevRequest(shownCommand.text, shownRadius.text)
-    const secret = shownCommand.secret || shownRadius.secret
-    const votes = await Promise.all([runJevDecide($, request, secret, "command"), runJevDecide($, request, secret, "command")])
+    // The place in the command goes first: the agent wrote that text and can find the line. The deletion list is text of the mod, so a line number there would mean nothing.
+    const at = shownCommand.place
+    const markAt = at !== null ? `${at.line === null ? "" : `line ${at.line}, `}${at.what}` : shownRadius.place !== null ? `in the list of what it would delete, ${shownRadius.place.what}` : null
+    const votes = await Promise.all([runJevDecide($, request, markAt, "command"), runJevDecide($, request, markAt, "command")])
     return votes.find((vote) => vote.kind === "deny") ?? votes.find((vote) => vote.kind === "abstain") ?? { kind: "allow" }
   } catch {
     return { kind: "abstain", why: JEV_FAILED_WHY }
@@ -1044,7 +1047,7 @@ async function judgeTool($: EngineInterface, context: AskContext, env: AskPathEn
       `target is a package or build manifest: ${later.includes("manifest") ? "yes" : "no"}`,
       "(metadata only: the content of the call is not shown)",
     ].join("\n")
-    const judged = await runJevDecide($, toolJevRequest(evidence), false, `${context.tool} call`)
+    const judged = await runJevDecide($, toolJevRequest(evidence), null, `${context.tool} call`)
     return judged.kind === "abstain" ? { kind: "unsure" } : judged
   } catch {
     return { kind: "unsure" }

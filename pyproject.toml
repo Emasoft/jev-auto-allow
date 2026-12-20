@@ -7,7 +7,7 @@ packages = ["scripts"]
 
 [project]
 name = "jev-auto-allow"
-version = "0.3.11"
+version = "0.3.10"
 description = "Judges asks in a chain (dangerous rm, an organization requirement, else Jev, else the configured fallback); toggle with /jev-auto-allow"
 readme = "README.md"
 requires-python = ">=3.12"
