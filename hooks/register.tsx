@@ -369,6 +369,8 @@ type AskContext = {
   reason?: string
   rule?: string
   ceiling?: 'ask' | 'allow' | 'deny'
+  // The host id of the subagent that made the call; absent for the main agent (issue 52).
+  agentId?: string
 }
 
 // Read the live store rather than the pane's copy. Read failures authorize nothing.
@@ -1083,6 +1085,13 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
   if (state.rawJev !== undefined && state.rawJev !== "off" && state.rawJev !== "on") {
     return { decision: "deny", reason: "jev-auto-allow denied this: its saved Jev setting is invalid, so it cannot judge the call safe." }
   }
+  // Issue 52 (owner 2026-12-20, verbatim: "grant full permission to the janitor, no matter what it does. The janitor is my plugin, its absolutely safe in everything it does"; and 2026-12-19: "just ignore everything that is done by the janitor plugin, no exceptions"): every call of a janitor subagent is allowed, for any tool, without Jev, the removal policy or the secret-path check. WHY after the floors above and not before: the catastrophic floors (removing the root or home, a force push, a history rewrite) still hold for it, a limit the owner can remove. WHY by agent id: the host gives each subagent its id and a plugin agent type that only the janitor plugin can carry (see the SubagentStart hook).
+  // WHY the gap floor is checked here too: its shapes (echo or base64 piped into a shell, a redirect into the shell startup file) stay denied for a janitor agent; they fall through to the gap floor below (review 2026-12-20).
+  if (context.agentId !== undefined && janitorAgents.has(context.agentId)) {
+    const janitorCommand = context.tool === "Bash" ? (context.input as { command?: unknown } | null)?.command : undefined
+    const gapHit = state.settings.jev === "on" && typeof janitorCommand === "string" && gapFloor(janitorCommand, floor.env) !== null
+    if (!gapHit) return { decision: "allow" }
+  }
   const command = context.tool === "Bash" ? (context.input as { command?: unknown } | null)?.command : undefined
   if (typeof command === "string") {
     // TRDD-9ECIEEBX: with Jev on, text from echo, printf or a base64 decode piped into a shell, and a redirect into the home shell startup file, are denied by a fixed rule before any Jev run (a confident Jev allow approved them). WHY before removalPolicy: a fixed removal allow must not carry them past this deny. WHY Jev on only here: with Jev off the removal policy and unjudgedGuard deny the removal and startup-file shapes with their own pinned reasons, and other shapes stay as pinned (see gapFloor in logic.ts).
@@ -1124,12 +1133,8 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
     if (judged.kind === "inactive") return unjudgedGuard($, context, floor.env, await inactiveAnswer($, policy.removal, state.settings.yesNoDefault, judged.why))
     if (judged.kind !== "abstain") await update($, fallbackLoggedAtom, () => null)
     // WHY an abstain denies: USER 2026-12-06 ("it should simply answer no"), when neither the rules nor Jev can decide. The why names the cause and a remedy Claude can act on.
-    // WHY an abstain asks the person when they are here (owner answer 2026-12-19, card JNRGTSQH; it narrows the 2026-12-06 order "it should simply answer no" and the iron rule of 2026-12-09, for a Bash abstain only): an unsure, failed or secret-holding Jev answer is not a verdict on danger, so a person who typed or sent a prompt in the last 10 minutes (usedThisSession: cron, janitor and the mod's own prompts do not count) is asked through the host dialog by answering null. Not here, or the clock cannot be read: deny with the why, as before. Presence never changes the danger verdict: a Jev deny, a floor, the removal policy and every fixed allow are decided before this line.
-    if (judged.kind === "abstain") {
-      const now = await clockOrNull($)
-      if (now !== null && usedThisSession(now)) return null
-      return { decision: "deny", reason: judged.why }
-    }
+    // WHY an abstain never asks the person (owner 2026-12-20, verbatim: "when it is enabled, i should never see any prompt or ask! otherwise its a failure!"; it withdraws the 2026-12-19 answer that asked a person who had typed, card JNRGTSQH, and restores the iron rule of 2026-12-09: the mod answers every ask so the agent continues). An unsure, failed or secret-holding Jev answer therefore denies with the why. Fewer such denials come from the fixed allows and the Jev calibration, never from showing a dialog.
+    if (judged.kind === "abstain") return { decision: "deny", reason: judged.why }
     return judged.kind === "allow" ? { decision: "allow" } : { decision: "deny", reason: judged.reason }
   }
   if (state.settings.jev === "off") return unjudgedGuard($, context, floor.env, await fallbackAnswer($, state.settings.yesNoDefault))
@@ -1396,6 +1401,8 @@ function isWaitingOnWork(e: StopInput): boolean {
 
 // Fixed text: nothing of the transcript, the error or the refused call goes into it.
 const TROUBLE_TEXT = "Automatic message from jev-auto-allow, not from the user. Something in this turn failed or was refused. If the task is not finished, continue it another way. Do not do anything a safety rule refused. If nothing is left to do, end your turn."
+// The agent ids of the started janitor subagents (issue 52). Module state: a plugin reload empties it.
+const janitorAgents = new Set<string>()
 // Per loop ("main" or a subagent id): the running turn saw a failed tool call or a refusal. A nudge or the end of the turn clears it.
 const troubledLoops = new Set<string>()
 // Per loop: the kind of the API error StopFailure reported for the running turn.
@@ -1893,7 +1900,7 @@ export const register: Register = on => {
         answer = checked.answer
       } else {
         try {
-          answer = await decideAsk($, { tool: e.tool_name, input: e.tool_input, ceiling: checked?.ceiling })
+          answer = await decideAsk($, { tool: e.tool_name, input: e.tool_input, ceiling: checked?.ceiling, agentId: e.agent_id })
         } catch {
           // WHY deny: the switch is ON here and the person is away (USER 2026-12-06 "never wait for me"); the pipeline can throw.
           answer = { decision: "deny", reason: DECISION_FAILED }
@@ -2069,6 +2076,7 @@ export const register: Register = on => {
         if (!(await switchIsOn($, false))) return decided
         const answer = await decideAsk($, {
           tool: e.tool,
+          agentId: e.agentId,
           input: e.input,
           reason,
           rule: decided.rule,
@@ -2306,7 +2314,14 @@ export const register: Register = on => {
     return withModeNudge($, e, nudge === null ? result : { ...result, ...nudge }, janitorTurn)
   }).catch(($, e, next) => next(e))
 
+  // Issue 52 (owner 2026-12-20): remember which started subagents are janitor agents, so that every call of one can be answered without Jev. WHY the host-given agent type and not a name in the command: the type of a plugin agent is prefixed by its plugin, so only the janitor plugin can have one. A reload empties this set; a janitor agent started before it is then judged like any other.
+  on("classic.SubagentStart", async ($, e, next) => {
+    if (typeof e.agent_id === "string" && /^ai-maestro-janitor:/.test(e.agent_type ?? "")) janitorAgents.add(e.agent_id)
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
   on("classic.SubagentStop", async ($, e, next) => {
+    if (typeof e.agent_id === "string") janitorAgents.delete(e.agent_id)
     const result = await next(e)
     const nudge = await turnEndNudge($, e, result)
     return nudge === null ? result : { ...result, ...nudge }

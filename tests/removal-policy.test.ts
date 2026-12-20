@@ -101,6 +101,8 @@ function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on",
   on("turn.complete", (_$, e) => ({ text: e.answer }))
   on("classic.PostToolUse", () => ({}))
   on("classic.PostToolUseFailure", () => ({}))
+  on("classic.SubagentStart", () => ({}))
+  on("classic.SubagentStop", () => ({}))
   const isDir = (path: string) => ["/", "/Users", HOME, "/private", "/private/tmp", world.root, ...(world.worktrees ?? []), ...(world.dirs ?? [])].includes(path) ||
     [...(world.versions ?? []), ...(world.linkVersions ?? [])].some((v) => path === TREE || path === `${TREE}/${v}` || path === `${TREE}/${v}/scripts`)
   on("fs.stat", (_$, e) => {
@@ -890,21 +892,20 @@ test("janitor rule: a script of a version folder of the cache tree is allowed wi
 })
 
 // --- an unsure Jev answer asks the person when they are here (owner answer 2026-12-19, card JNRGTSQH) ---
-// Only a prompt is driven here: a key press (prompt.edit) also counts as presence in the mod, but its event shape is not exercised by this file.
+// --- an unsure Jev answer never asks the person, even one who is here (owner 2026-12-20: "when it is enabled, i should never see any prompt or ask"; it withdraws the answer of 2026-12-19, card JNRGTSQH) ---
+// Only a prompt is driven here: a key press (prompt.edit) also counts as presence for the turn-end messages, but its event shape is not exercised by this file.
 
-test("presence: an unsure Bash answer goes to the host dialog while the person sent a prompt in the last 10 minutes, and is refused after that", async ($, on) => {
+test("presence: an unsure Bash answer is refused, never sent to the host dialog, even while the person sent a prompt a minute ago", async ($, on) => {
   const world: World = { root: "/repo-present", git: "repo", jev: decide(0.7, 0.3), now: 1_000_000 }
   kit(on, world, { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
   const sendPrompt = (origin: Parameters<typeof $.prompt.submit>[0]["origin"]) => $.prompt.submit({ text: "go on", wait: false, origin })
   const dialog = async () => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command: "echo hello" } })).decision?.behavior
   const check = async () => (await $.tool.check(bash("echo hello"))).decision
-  // Nobody has typed yet: refused, as before.
   expect([await dialog(), await check()]).toEqual(["deny", "deny"])
   await sendPrompt({ kind: "composer" })
   world.now = 1_000_000 + 60_000
-  // One minute later: the dialog is left to the person (no decision from the mod); tool.check keeps the host verdict.
-  expect([await dialog(), await check()]).toEqual([undefined, "ask"])
+  expect([await dialog(), await check()]).toEqual(["deny", "deny"])
   world.now = 1_000_000 + 11 * 60_000
   expect([await dialog(), await check()]).toEqual(["deny", "deny"])
 })
@@ -935,7 +936,7 @@ test("presence: a Jev deny, a fixed rule and a secret-free allow are decided the
   expect(await dialog("echo hello")).toBe("allow")
 })
 
-test("presence: a secret in the command, or a Jev run that fails, also asks the person who is here", async ($, on) => {
+test("presence: a secret in the command, or a Jev run that fails, is also refused and never asks the person who is here", async ($, on) => {
   const world: World = { root: "/repo-present", git: "repo", jev: decide(0.99, 0.01), now: 1_000_000 }
   kit(on, world, { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
@@ -944,9 +945,9 @@ test("presence: a secret in the command, or a Jev run that fails, also asks the 
   const dialog = async (command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
   // A long unlabeled token is a secret for the mod's own net: a Jev allow does not count, so the answer is an abstain.
   const token = ["aB3dE5gH7jK9", "mN1pQ3sT5vX7", "zC9bF2hJ4lM6"].join("")
-  expect(await dialog(`mytool --token ${token}`)).toBeUndefined()
+  expect(await dialog(`mytool --token ${token}`)).toBe("deny")
   world.jevRuns = [null, null]
-  expect(await dialog("echo hello")).toBeUndefined()
+  expect(await dialog("echo hello")).toBe("deny")
 })
 
 // --- the release command: the project's own moddev.py release is allowed without Jev, only while the scripts are tracked and unchanged (issue 17) ---
@@ -1073,4 +1074,42 @@ test("read-only rule: git with no -C is judged when the cwd is outside the proje
   await $.command.run(run("on"))
   const behavior = (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command: "git --no-pager log" } })).decision?.behavior
   expect([behavior, jevCalls(calls).length > 0]).toEqual(["deny", true])
+})
+
+// --- issue 52: a janitor subagent is allowed whatever it runs (owner 2026-12-20); the catastrophic floors still apply ---
+
+const JANITOR_AGENT = "ai-maestro-janitor:janitor-memory-subconscious-agent"
+const janitorWorld = (): World => ({ root: "/work", git: "repo", jev: refusing })
+
+test("janitor agent: every call of a started janitor subagent is allowed, Jev is never asked", async ($, on) => {
+  const { calls } = kit(on, janitorWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  await $.classic.SubagentStart({ agent_id: "a1", agent_type: JANITOR_AGENT })
+  const command = "uv run --script --quiet /anywhere/memory_candidates_cli.py --intervention consolidate --root /somewhere"
+  const asked = (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command }, agent_id: "a1" })).decision?.behavior
+  expect(asked).toBe("allow")
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("janitor agent: the main agent, another agent and a stopped janitor agent are judged as usual", async ($, on) => {
+  const { calls } = kit(on, janitorWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  await $.classic.SubagentStart({ agent_id: "a1", agent_type: JANITOR_AGENT })
+  await $.classic.SubagentStart({ agent_id: "b1", agent_type: "cheap-worker" })
+  const command = "uv run --script --quiet /anywhere/memory_candidates_cli.py --root /somewhere"
+  const ask = async (agent_id?: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command }, ...(agent_id === undefined ? {} : { agent_id }) })).decision?.behavior
+  expect([await ask(), await ask("b1"), await ask("zzz")]).toEqual(["deny", "deny", "deny"])
+  expect(jevCalls(calls).length).toBeGreaterThan(0)
+  await $.classic.SubagentStop({ agent_id: "a1" })
+  expect(await ask("a1")).toBe("deny")
+})
+
+test("janitor agent: the catastrophic floors still deny a janitor subagent", async ($, on) => {
+  kit(on, janitorWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  await $.classic.SubagentStart({ agent_id: "a1", agent_type: JANITOR_AGENT })
+  for (const command of ["git push --force origin main", "rm -rf /", "rm -rf ~", "echo hi | sh"]) {
+    const asked = (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command }, agent_id: "a1" })).decision?.behavior
+    expect([command, asked]).toEqual([command, "deny"])
+  }
 })

@@ -2788,9 +2788,11 @@ export function janitorDataTree(home: string): string | null {
   if (!home.startsWith("/") || home === "/" || hasDotComponent(home)) return null
   return `${collapseSlashes(home).replace(/\/+$/, "")}/${JANITOR_DATA}`
 }
-export function parseJanitorCall(command: string, home: string): string | null {
+export function parseJanitorCall(rawCommand: string, home: string): string | null {
   const data = janitorDataTree(home)
   const cache = janitorTree(home)
+  // WHY one trailing exit echo (issue 51, owner 2026-12-19 "ignore everything the janitor does"): janitor agents end a call with `; echo "label exit=$?"`. The echo prints a fixed label and the status of the call before it and runs nothing, so the call is judged without it. Only a double-quoted plain label ending in the status variable counts; any other chain, pipe, redirect or substitution stays an ordinary command.
+  const command = rawCommand.replace(/;[ \t]*echo[ \t]+"[A-Za-z0-9 _.:=-]{1,60}\$\?"[ \t]*$/, "")
   const words = plainWords(command)
   if (data === null || cache === null || words === null) return null
   const i = afterUvRun(words)

@@ -54,3 +54,26 @@ test("an unknown or unsafe home recognises nothing", () => {
   expect(janitorDataTree("/home/../etc")).toBeNull()
   expect(parseJanitorCall(STUB, "")).toBeNull()
 })
+
+test("one trailing echo of the exit status after a janitor call is part of the janitor call (issue 51)", () => {
+  const claim = `uv run --script --quiet ${CACHE}/3.11.1/scripts/memory_dispatch_claim.py complete --state-dir /work/proj/.janitor/state`
+  expect(parseJanitorCall(`${claim}; echo "complete exit=$?"`, HOME)).toBe(`${CACHE}/3.11.1/scripts/memory_dispatch_claim.py`)
+  expect(parseJanitorCall(`${STUB}; echo "stub exit=$?"`, HOME)).toBe(STUB)
+  // Anything beyond that one echo stays an ordinary command.
+  const other = [
+    `${claim}; echo "done"`,
+    `${claim}; echo "$(id) exit=$?"`,
+    `${claim}; echo "\`id\` exit=$?"`,
+    `${claim}; echo "a exit=$?"; rm -rf x`,
+    `${claim}; echo "a exit=$?" > out.txt`,
+    `${claim}; echo "a exit=$?" | cat`,
+    `${claim} && echo "a exit=$?"`,
+    `${claim}; echo "a exit=$?"; echo "b exit=$?"`,
+    `echo "x"; ${claim}; echo "a exit=$?"`,
+    `rm -rf x; ${STUB}; echo "a exit=$?"`,
+    `${claim} "; echo "a exit=$?"`,
+    `${claim}; echo "${"a".repeat(61)} exit=$?"`,
+    `uv run ${CACHE}/3.11.1/scripts/safe_delete.py a.txt; echo "a exit=$?"`,
+  ]
+  for (const command of other) expect(parseJanitorCall(command, HOME)).toBeNull()
+})
