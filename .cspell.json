@@ -16,10 +16,10 @@
     "\\b[0-9a-fA-F]{16,}\\b"
   ],
   "overrides": [
-    { "filename": "hooks/blast-radius.ts", "words": ["ecode", "emove"] },
+    { "filename": "hooks/blast-radius.ts", "words": ["ecode", "emove", "dotdot"] },
     { "filename": "tests/blast-radius.test.ts", "words": ["lpha"] },
     { "filename": "hooks/logic.ts", "words": ["reccomended"] },
-    { "filename": ".cspell.json", "words": ["ecode", "emove", "lpha", "reccomended"] }
+    { "filename": ".cspell.json", "words": ["ecode", "emove", "lpha", "reccomended", "dotdot"] }
   ],
   "words": [
     "ZJUY", "PELK", "RLUDP", "MQYB", "RWJH", "RUHZW", "ZOEYK", "YGBE", "urlmatch", "colorbool",
@@ -421,6 +421,7 @@
     "unmatch",
     "uploadpack",
     "veri",
-    "textconv"
+    "textconv",
+    "JNRGTSQH"
   ]
 }
