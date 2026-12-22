@@ -1396,7 +1396,7 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
       }
       return unjudgedGuard($, context, floor.env, await fallbackAnswer($, state.settings.yesNoDefault))
     }
-    // TRDD-LHX2GO6B, TRDD-TT0B4V0D: a command whose every step a fixed rule allows alone needs no Jev. WHY after the removal policy: a command that names a removal still goes to Jev, also when only the new text of a code file names it (owner decision 2026-12-15, see proseWrite).
+    // TRDD-LHX2GO6B, TRDD-TT0B4V0D: a command whose every step a fixed rule allows alone needs no Jev. WHY after the removal policy: a command that names a removal still goes to Jev, also when only the new text of a code file names it, unless that text is all comments (see proseWrite).
     if (!policy.removal && (await stepsAreHarmless($, command, view))) return { decision: "allow" }
     const gate = await evidenceGate(context)
     if (gate !== null) return gate

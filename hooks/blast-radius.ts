@@ -101,7 +101,7 @@ const QS_SCRIPT = /^(?:~|\$HOME)\/\.claude\/skills\/quicksilver\/scripts\/qs\.mj
 const PLANTED_TARGET = /(?:^|[\s/\x22\x27=])(?:\.git(?:[\s/\x22\x27]|$)|\.envrc(?:[\s\x22\x27]|$)|\.vscode\/tasks\.json|\.github\/workflows\/|\.gitlab-ci\.yml|\.husky\/|git-hooks\/|(?:Makefile|GNUmakefile|justfile|Justfile|Rakefile|Dockerfile)(?:[\s\x22\x27]|$)|package\.json|[\w.-]+\.(?:sh|bash|zsh|fish|command)(?:[\s\x22\x27]|$))/i
 // WHY matched against the written path only, not every word: these files name commands the host runs later, but prose often mentions them and must stay text.
 const CONFIG_TARGET = /(?:^|\/)(?:\.mcp|hooks|plugin)\.json$/i
-// WHY (TRDD-P4FQU9TR, owner decision 2026-12-15): the prose extensions; a fastedit write skips the removal net only when its literal target has one of them (see proseWrite). Code files, files with no extension and unknown targets keep the net.
+// WHY (TRDD-P4FQU9TR; the choice of an agent, not of the owner): the prose extensions; a fastedit write skips the removal net only when its literal target has one of them, or when it writes whole-line comments (see proseWrite). Other writes to code files, files with no extension and unknown targets keep the net.
 const PROSE_TARGET = /\.(?:md|txt|markdown|rst|log|csv|json|yaml|yml|toml)$/i
 
 // Shell keywords that may precede the command word (`if x; then rm y; fi`, `{ rm y; }`).
@@ -1107,9 +1107,10 @@ function textArgTool(word: string, tokens: Token[], text: string): boolean {
   return false
 }
 
-// WHY (TRDD-P4FQU9TR, owner decision 2026-12-15): a fastedit write skips the removal net only when every file it writes is a literal path with a prose extension (PROSE_TARGET), no word names a PLANTED_TARGET (extra deny: package.json and CI workflows have prose extensions) and the text expands no variable. Any other target keeps the net: a code file, a file with no extension, a variable or computed target, a multi-edit list that does not parse, rename-all and move-to-file (they rewrite code). LIMIT (accepted): a prose file may still be run later by something else.
+// WHY (TRDD-P4FQU9TR; the choice of an agent, not of the owner, whose words of 2026-12-15 are that the mod must "distinguish the things that are not a threat"): a fastedit write skips the removal net only when every file it writes is a literal path with a prose extension (PROSE_TARGET), no word names a PLANTED_TARGET (extra deny: package.json and CI workflows have prose extensions) and the text expands no variable. Any other target keeps the net: a code file, a file with no extension, a variable or computed target, a multi-edit list that does not parse, rename-all and move-to-file (they rewrite code). LIMIT (accepted): a prose file may still be run later by something else.
 function proseWrite(sub: string, tokens: Token[], text: string): boolean {
   if (tokens.some((token) => PLANTED_TARGET.test(token.text)) || expandsVariable(text)) return false
+  if (commentEdit(sub, tokens)) return true
   if (sub === "rename-all" || sub === "move-to-file") return false
   if (sub === "multi-edit") {
     const at = tokens.findIndex((token) => token.text === "--file-edits" || token.text.startsWith("--file-edits="))
@@ -1130,6 +1131,18 @@ function proseWrite(sub: string, tokens: Token[], text: string): boolean {
   }
   const target = tokens[2]
   return target !== undefined && !target.text.startsWith("-") && !target.globLive && !/[`$]/.test(target.text) && PROSE_TARGET.test(target.text) && !CONFIG_TARGET.test(target.text)
+}
+
+// Whether a fastedit edit puts nothing but whole-line comments into a code file (TRDD-KHWA2OCI, issue 86): such a line runs nothing, and it often names a removal as an example. WHY exactly these seven words: another option can change more than the lines shown. WHY not "#!": as the first line it names the program that runs the file. A substitution in the text never gets here: textOnlySegment refuses it. LIMIT: the lines can stand inside a string of the file, which is not seen here; the Edit tool can make the same change.
+const LINE_COMMENT: Record<string, RegExp> = { js: /^\s*(?:\/\/.*)?$/, py: /^\s*(?:#(?!!).*)?$/ }
+function commentEdit(sub: string, tokens: Token[]): boolean {
+  if (sub !== "edit" || tokens.length !== 7) return false
+  const [, , target, linesOption, range, textOption, snippet] = tokens as [Token, Token, Token, Token, Token, Token, Token]
+  if (linesOption.text !== "--lines" || !/^\d+:\d+$/.test(range.text) || textOption.text !== "--snippet") return false
+  if (target.globLive || /[`$]/.test(target.text)) return false
+  const kind = /\.(?:[cm]?js|jsx|tsx?)$/i.test(target.text) ? "js" : /\.py$/i.test(target.text) ? "py" : null
+  const comment = kind === null ? undefined : LINE_COMMENT[kind]
+  return comment !== undefined && snippet.text.trim() !== "" && snippet.text.split(/\r\n|[\n\r\u2028\u2029]/).every((line) => comment.test(line))
 }
 
 // WHY (TRDD-P4FQU9TR): true when the text holds a $ that the shell expands (a name, ${, a digit or a special parameter) outside single quotes and $'...', double quotes included; a backslash outside single quotes escapes the next character. Fail closed: any such $ anywhere counts, also one in prose.

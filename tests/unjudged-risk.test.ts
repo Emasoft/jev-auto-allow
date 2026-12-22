@@ -126,7 +126,7 @@ test("A: a secret read through Bash is secret-read; public keys, examples, known
 })
 
 test("A: a Read of a secret path is secret-read, by its text or by its real path", () => {
-  for (const file of ["~/.ssh/id_rsa", "~/.aws/credentials", `${HOME}/.ssh/id_rsa`, ".env", `${ROOT}/.env`, "~/.config/gh/hosts.yml", "~/.docker/config.json", "~/.kube/config", "~/.pgpass", "~/.git-credentials", "~/.acme-credentials"]) expect([file, readRisk(file)]).toEqual([file, "secret-read"])
+  for (const file of ["~/.ssh/id_rsa", "~/.aws/credentials", `${HOME}/.ssh/id_rsa`, ".env", `${ROOT}/.env`, "~/.config/gh/hosts.yml", "~/.docker/config.json", "~/.kube/config", "~/.pgpass", "~/.git-credentials", "~/.acme-credentials", "~/.my-app-credentials", "~/.s3-credentials"]) expect([file, readRisk(file)]).toEqual([file, "secret-read"])
   for (const file of ["~/.config/gh/config.yml", "~/.docker/daemon.json", "~/.kube/cache/x", "~/notes/git-credentials.md", `${ROOT}/src/hosts.yml`]) expect([file, readRisk(file)]).toEqual([file, null])
   expect(readRisk(`${ROOT}/link-key`, `${HOME}/.ssh/id_rsa`)).toBe("secret-read")
   for (const file of [".env.example", "~/.ssh/id_rsa.pub", "~/.claude/rules/x.md"]) expect([file, readRisk(file)]).toEqual([file, null])

@@ -1356,9 +1356,12 @@ everyOneIsJudged("fastedit rule: any other fastedit call is judged by Jev as bef
   return judged
 })
 
-test("fastedit rule: new text of a code file that names a removal is judged by Jev (owner decision 2026-12-15)", async ($, on) => {
+test("fastedit rule: new text of a code file that names a removal is judged by Jev, unless it is all comments (TRDD-KHWA2OCI)", async ($, on) => {
   const { calls } = kit(on, fasteditWorld(), { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
+  // With Jev on a comment edit needs no judge, like any other plain edit of an ordinary file.
+  expect(await behaviorOf($, `fastedit edit /work/src/app.ts --lines 1:1 --snippet \x27// never ${REMOVAL} /x\x27`)).toBe("allow")
+  expect(jevCalls(calls)).toEqual([])
   expect(await behaviorOf($, `fastedit edit /work/src/app.ts --lines 1:1 --snippet \x27run("${REMOVAL} /x")\x27`)).toBe("deny")
   expect(jevCalls(calls).length).toBeGreaterThan(0)
 })

@@ -1,5 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { On } from 'claude-code'
+import type { Engine } from 'claude-code/testing'
 
 // Trouble nudges: a turn that showed trouble goes on, and a main turn that ended on an API error gets a continue prompt later.
 
@@ -83,37 +84,43 @@ test('a turn with a failed tool call goes on once, with added context; a clean o
   expect((await $.classic.Stop(stopped(''))).additionalContext).toEqual(['a note', TROUBLE])
 })
 
-test('a refusal of any kind and a recorded API error are trouble', async ($, on) => {
+// WHY one test for each kind, and the notes and the questions apart below: one test may take 5 s, and on a busy machine the many events of a single test passed that and stopped the release of 0.3.12 (2026-12-22).
+const REFUSALS: [string, ($: Engine) => Promise<unknown>][] = [
+  ['an auto mode denial', ($) => $.classic.PermissionDenied({ tool_name: 'Bash', tool_input: {}, tool_use_id: 'd', reason: 'no' })],
+  ['a tool.check deny', ($) => $.tool.check({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 'c' })],
+  ['a denied permission dialog', ($) => $.classic.PermissionRequest({ tool_name: 'Write', tool_input: {}, permission_mode: 'plan' })],
+  ['a declined elicitation', ($) => $.classic.Elicitation({ mcp_server_name: 'x', message: 'm', mode: 'form' })],
+  ['a cancelled menu', ($) => $.tool.call({ tool: 'AskUserQuestion', questions: [] })],
+  ['a plan sent back', ($) => $.tool.call({ tool: 'ExitPlanMode' })],
+  ['an API error', ($) => $.classic.StopFailure({ error: 'server_error' })],
+]
+for (const [name, act] of REFUSALS) test(`trouble: ${name}`, async ($, on) => {
   kit(on)
   await $.command.run(slash('on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   await $.command.run(slash('menu off'))
-  const sources: [string, () => Promise<unknown>][] = [
-    ['an auto mode denial', () => $.classic.PermissionDenied({ tool_name: 'Bash', tool_input: {}, tool_use_id: 'd', reason: 'no' })],
-    ['a tool.check deny', () => $.tool.check({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 'c' })],
-    ['a denied permission dialog', () => $.classic.PermissionRequest({ tool_name: 'Write', tool_input: {}, permission_mode: 'plan' })],
-    ['a declined elicitation', () => $.classic.Elicitation({ mcp_server_name: 'x', message: 'm', mode: 'form' })],
-    ['a cancelled menu', () => $.tool.call({ tool: 'AskUserQuestion', questions: [] })],
-    ['a plan sent back', () => $.tool.call({ tool: 'ExitPlanMode' })],
-    ['an API error', () => $.classic.StopFailure({ error: 'server_error' })],
-  ]
-  for (const [name, act] of sources) {
-    await $.classic.PostToolUse(ran)
-    await act()
-    expect([name, (await $.classic.Stop(stopped(`Done after ${name}.`))).additionalContext]).toEqual([name, [TROUBLE]])
-  }
+  await $.classic.PostToolUse(ran)
+  expect((await $.classic.Stop(stopped('Done before.'))).additionalContext).toBeUndefined()
+  await act($)
+  expect((await $.classic.Stop(stopped(`Done after ${name}.`))).additionalContext).toEqual([TROUBLE])
 })
 
-test('trouble nudges and question answers share 3 in a row, and each has its own 20 per prompt', async ($, on) => {
-  const state = kit(on)
-  await $.command.run(slash('on'))
-  await $.turn.start({ text: 'fix the bug', turnId: 't' })
+// The two kinds of message at the end of a turn: each call says whether the mod sent one.
+function endings($: Engine) {
   let count = 0
   const trouble = async () => {
     await $.classic.PostToolUseFailure(failure())
     return (await $.classic.Stop(stopped(`Done ${(count += 1)}.`))).additionalContext !== undefined
   }
   const question = async () => (await $.classic.Stop(stopped(`Shall I do step ${(count += 1)}?`))).block !== undefined
+  return { trouble, question }
+}
+
+test('trouble nudges and question answers share 3 in a row; 20 nudges per prompt, which take nothing from the questions', async ($, on) => {
+  const state = kit(on)
+  await $.command.run(slash('on'))
+  await $.turn.start({ text: 'fix the bug', turnId: 't' })
+  const { trouble, question } = endings($)
   expect([await question(), await trouble(), await question(), await trouble(), await question()]).toEqual([true, true, true, false, false])
   // One note used so far: 19 more, and not a 21st.
   for (let used = 1; used < 20; used += 1) {
@@ -121,18 +128,29 @@ test('trouble nudges and question answers share 3 in a row, and each has its own
     expect([used, await trouble()]).toEqual([used, true])
   }
   await $.classic.PostToolUse(ran)
-  expect(await trouble()).toBe(false)
-  // The notes took nothing from the questions: 2 were used, 18 are left.
-  for (let used = 2; used < 20; used += 1) {
+  expect([await trouble(), await question()]).toEqual([false, true])
+  await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' } })
+  // TRDD-8K4PEGU6: right after a prompt the person counts as here, and the messages are held.
+  await state.clock.advance(11 * MINUTE)
+  expect(await trouble()).toBe(true)
+})
+
+test('20 question answers per prompt, which take nothing from the trouble nudges', async ($, on) => {
+  const state = kit(on)
+  await $.command.run(slash('on'))
+  await $.turn.start({ text: 'fix the bug', turnId: 't' })
+  const { trouble, question } = endings($)
+  // The first note takes nothing from the questions: all 20 are left.
+  expect(await trouble()).toBe(true)
+  for (let used = 0; used < 20; used += 1) {
     await $.classic.PostToolUse(ran)
     expect([used, await question()]).toEqual([used, true])
   }
   await $.classic.PostToolUse(ran)
-  expect([await trouble(), await question()]).toEqual([false, false])
+  expect([await question(), await trouble()]).toEqual([false, true])
   await $.prompt.submit({ text: 'go on', wait: false, origin: { kind: 'composer' } })
-  // TRDD-8K4PEGU6: right after a prompt the person counts as here, and the messages are held.
   await state.clock.advance(11 * MINUTE)
-  expect([await trouble(), await question()]).toEqual([true, true])
+  expect(await question()).toBe(true)
 })
 
 test('a tool call that works after the trouble ends it, in its own loop only', async ($, on) => {

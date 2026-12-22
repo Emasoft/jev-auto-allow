@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""moddev.py land stops before copying when the staged files hold an unused name or a type error, reports a refused commit without a traceback, and lands a clean change. Run: python3 tests/moddev-land.test.py (needs git, oxlint and tsc)."""
+"""moddev.py land stops before copying when the staged files hold an unused name, a useless escape or a type error, reports a refused commit without a traceback, and lands a clean change. Run: python3 tests/moddev-land.test.py (needs git, oxlint and tsc)."""
 
 import argparse
 import os
@@ -18,6 +18,7 @@ os.environ.update({"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com", 
 moddev.run_tests = lambda mod: (1, {})
 USED = "import { a } from \"../hooks/a.js\"\nconsole.log(a)\n"
 BAD_TYPE = "import { a } from \"../hooks/a.js\"\nexport const b: string = a\n"
+USELESS_ESCAPE = "import { a } from \"../hooks/a.js\"\nconsole.log(a, /[\\.]/)\n"
 UNUSED = "import { a } from \"../hooks/a.js\"\nconsole.log(1)\n"
 
 
@@ -72,6 +73,19 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     repo, staged = setup(Path(tmp), 0)
     head = git(repo, "rev-parse", "HEAD")
+    (staged / "tests" / "a.test.ts").write_text(USELESS_ESCAPE)
+    try:
+        land(staged)
+        bad.append("a useless escape did not stop land")
+    except SystemExit as stop:
+        if "no-useless-escape" not in str(stop):
+            bad.append("land stopped for another reason than the useless escape: {}".format(stop))
+    if git(repo, "rev-parse", "HEAD") != head or git(repo, "status", "--porcelain") != "":
+        bad.append("the repository changed although land stopped on a useless escape")
+
+with tempfile.TemporaryDirectory() as tmp:
+    repo, staged = setup(Path(tmp), 0)
+    head = git(repo, "rev-parse", "HEAD")
     (staged / "tests" / "a.test.ts").write_text(BAD_TYPE)
     try:
         land(staged)
@@ -102,7 +116,7 @@ with tempfile.TemporaryDirectory() as tmp:
         bad.append("a clean change did not land")
     if git(repo, "rev-parse", "HEAD~1") != head or git(repo, "status", "--porcelain") != "":
         bad.append("a clean change did not make exactly one commit with a clean tree")
-print("4 scenarios, 11 assertions, {} failed".format(len(bad)))
+print("5 scenarios, 14 assertions, {} failed".format(len(bad)))
 for line in bad:
     print("  " + line)
 sys.exit(1 if bad else 0)

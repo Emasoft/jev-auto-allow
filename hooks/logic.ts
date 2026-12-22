@@ -1780,7 +1780,7 @@ const UNKNOWN_HOME = "/(unknown-home)"
 const SECRET_FOLDER = /(^|\/)\.(aws|ssh|gnupg)$/i
 const NOT_SECRET = /\.pub$|(^|\/)\.ssh\/(known_hosts(\.old)?|config)$|(^|\/)\.env\.(example|sample|template|dist)$/i
 // Files that usually store a login token, by name (issue 81). WHY its own list: SECRET_PATH feeds the measured Jev path and pinned evidence, so it is not changed; this one stops a read, a git add or a fastedit change from being allowed without a judge, and marks the file for Jev when another tool names it.
-const TOKEN_FILE = /(^|\/)(\.config\/gh\/hosts\.yml|\.docker\/config\.json|\.kube\/config|\.[a-z]+-credentials|\.vault-token|\.pgpass|application_default_credentials\.json|access_tokens\.db|credentials\.(db|tfrc\.json))$/i
+const TOKEN_FILE = /(^|\/)(\.config\/gh\/hosts\.yml|\.docker\/config\.json|\.kube\/config|\.[a-z0-9_-]+-credentials|\.vault-token|\.pgpass|application_default_credentials\.json|access_tokens\.db|credentials\.(db|tfrc\.json))$/i
 const secretPath = (abs: string): boolean => !NOT_SECRET.test(abs) && (SECRET_PATH.test(abs) || SECRET_FOLDER.test(abs) || TOKEN_FILE.test(abs))
 // Whether a path names a key, credential or token file; public keys and examples count too, which is only more cautious.
 export function namesKeyFile(path: string): boolean {
