@@ -978,8 +978,8 @@ function dbWipe(raw: string): boolean {
 // WHY (TRDD-SICC8TLX floor gaps, A): the shell reads $IFS and ${IFS} as a space and an empty substitution glued inside a word ($(true), $(:), $(), or a backtick pair holding nothing, true or :) as nothing, so rm${IFS}-rf${IFS}/ and r$(true)m -rf / are the same wipe as rm -rf /, and the floor regexes read only the spelled text. The floors run on the text as written AND on this flattened copy, so a floor fires if it fires on either; the copy only ever adds hits (deny only). WHY the shapes: $IFS followed by a word character is another variable ($IFS_X) and stays; an empty substitution with a space or a non-word character on one side is not glued into a word (echo "$(true)" stays quiet). WHY it is linear: two single-pass regexes, the lookbehind and lookahead are one character, and the substitution bodies allow at most one space on each side, so nothing backtracks over a run. ACCEPTED GAP: other spellings of a space or of a letter (${IFS:0:1}, $0, $'\x72', a variable holding the word) are not read; with Jev on they are judged, with the defaults (Jev off, yes fallback) they are allowed.
 const IFS_WORD = /\$\{IFS\}|\$IFS(?![A-Za-z0-9_])/g
 const EMPTY_SUBSTITUTION = /(?<=\w)(?:\$\([ \t]?(?:true|:)?[ \t]?\)|`[ \t]?(?:true|:)?[ \t]?`)(?=\w)/g
-// WHY the test first (TRDD-ZUMDY9MI): both patterns need a $ or a backtick; most commands have neither.
-export const flattenObfuscation = (text: string): string => /[$`]/.test(text) ? text.replace(IFS_WORD, " ").replace(EMPTY_SUBSTITUTION, "") : text
+// WHY the test first (TRDD-ZUMDY9MI): both patterns need a $ or a backtick; most commands have neither. WHY \x60 and not the sign itself: an unpaired backtick makes the release scanner misread the rest of the file, and it then reports the patterns above as commands.
+export const flattenObfuscation = (text: string): string => /[$\x60]/.test(text) ? text.replace(IFS_WORD, " ").replace(EMPTY_SUBSTITUTION, "") : text
 const WRITE_TOOLS = new Set(["Write", "Edit", "MultiEdit", "NotebookEdit"])
 
 export function fileTarget(input: Record<string, unknown>): string | null {

@@ -359,6 +359,56 @@ test("a host allow of a deletion, still being checked at the deadline, is denied
   expect(((await $.command.run(run("status"))) as { text: string }).text).not.toContain("Bash: allow")
 })
 
+test("a host allow the mod objects to too late: the objection neither replaces the kept deny nor enters the history", async ($, on) => {
+  const { clock, world } = kit(on)
+  await $.command.run(run("on"))
+  world.verdict = "allow"
+  // A deletion that a fixed rule denies with a text of its own.
+  const input = { command: "r" + "m -rf /" }
+  const history = async () => ((await $.command.run(run("status"))) as { text: string }).text
+  world.holdMs = ENGINE_LIMIT_MS + MINUTE
+  const check = $.tool.check({ tool: "Bash", input, tool_use_id: "late-objection" })
+  await clock.settle()
+  await clock.advance(18 * MINUTE)
+  expect(HOST_CHECK_FAILED.test((await check).reason ?? "")).toBe(true)
+  // The held read ends, and the abandoned check comes to its objection.
+  await clock.advance(5 * MINUTE)
+  await clock.settle()
+  expect(await history()).not.toContain("Bash: deny")
+  const dialog = ((await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: input })).decision as { behavior?: string; message?: string } | undefined) ?? {}
+  expect([dialog.behavior, HOST_CHECK_FAILED.test(dialog.message ?? "")]).toEqual(["deny", true])
+  // In time the same check does object, with another text, and is recorded; so the lines above are about the lateness.
+  const inTime = await $.tool.check({ tool: "Bash", input, tool_use_id: "in-time-objection" })
+  expect([inTime.decision, HOST_CHECK_FAILED.test(inTime.reason ?? "")]).toEqual(["deny", false])
+  expect(await history()).toContain("Bash: deny")
+})
+
+test("a host allow the mod objects to in time, whose entry in the history takes past the deadline: the deny of the deadline stays the kept one", async ($, on) => {
+  const { clock, world } = kit(on)
+  let slow = false
+  on("state.set", async (_$, e, next) => {
+    if (slow && e.key === "decisions") {
+      slow = false
+      await clock.sleep(ENGINE_LIMIT_MS)
+    }
+    return next(e)
+  })
+  await $.command.run(run("on"))
+  world.verdict = "allow"
+  slow = true
+  const input = { command: "r" + "m -rf /" }
+  const check = $.tool.check({ tool: "Bash", input, tool_use_id: "slow-entry" })
+  await clock.settle()
+  await clock.advance(18 * MINUTE)
+  expect(HOST_CHECK_FAILED.test((await check).reason ?? "")).toBe(true)
+  // Proves that the entry was the slow part, not the check.
+  expect(slow).toBe(false)
+  await clock.advance(5 * MINUTE)
+  await clock.settle()
+  const dialog = ((await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: input })).decision as { behavior?: string; message?: string } | undefined) ?? {}
+  expect([dialog.behavior, HOST_CHECK_FAILED.test(dialog.message ?? "")]).toEqual(["deny", true])
+})
+
 test("a host allow of a deletion stands at the deadline when the mod was last read off", async ($, on) => {
   const { clock, world } = kit(on)
   await $.command.run(run("off"))
