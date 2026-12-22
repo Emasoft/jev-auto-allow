@@ -189,3 +189,11 @@ test("the switch was never read and every read fails: everything is left to the 
   const { question, plan, write: writeAsk } = asks($)
   expect([await question(), await plan(), await writeAsk()]).toEqual(["person", "person", "ask"])
 })
+
+// TRDD-PL4P69XU: this kit has no clock, so the timer of the deadline is refused. The engine reports that and does not throw, so the check runs with no deadline of its own (the residual named at beforeDeadline); it must still be judged.
+test("a check whose deadline timer is refused is still judged", async ($, on) => {
+  kit(on, "no")
+  await $.command.run(run("on"))
+  const answer = await $.tool.check({ tool: "Write", input: write, tool_use_id: "no-clock" })
+  expect([answer.decision, answer.reason]).toEqual(["deny", withNudge(FALLBACK_NO)])
+})

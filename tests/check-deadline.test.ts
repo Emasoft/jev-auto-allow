@@ -15,12 +15,15 @@ const settled = <T>(promise: Promise<T>): Promise<T | typeof PENDING> => Promise
 const run = (args: string) => ({ command: "jev-auto-allow", args, origin: { kind: "composer" } as const, presentation: { isFullscreen: false, columns: 120 } })
 const write = { file_path: "/work/a.md", content: "x" }
 const DECISION_FAILED = /^jev-auto-allow could not evaluate this call \(an internal error\)/
+const HOST_CHECK_FAILED = /^jev-auto-allow could not evaluate its removal prohibitions for this command, so it is not run\./
+// A deletion the mod has nothing against once it can check it (a file in the temp folder). Built from pieces: the guard of this mod reads the command that writes this file.
+const DELETION = { command: "r" + "m -f /tmp/x/a.txt" }
 
 // Jev off with the yes fallback, so a Write ask that is judged in time is allowed without a Jev process.
-// holdMs: the next read of holdKey (the saved switch unless a test names another key) waits this long on the mocked clock. failKey: the next failCount reads of this key fail, before any hold. dialog: the permission dialog hook beneath. chainFails: the check beneath throws. hang: every read of any key from then on never settles.
+// holdMs: the next read of holdKey (the saved switch unless a test names another key) waits this long on the mocked clock. failKey: the next failCount reads of this key fail, before any hold. dialog: the permission dialog hook beneath. cwdFails: the working folder cannot be read, so the check of a host allow fails. chainFails: the check beneath throws. hang: every read of any key from then on never settles.
 function kit(on: On) {
   const clock = mock.clock(on)
-  const world = { verdict: "ask" as "ask" | "allow" | "deny", holdKey: "enabled", holdMs: 0, failKey: "", failCount: 1, dialog: async (): Promise<object> => ({}), chainFails: false, hang: false, logs: [] as string[] }
+  const world = { verdict: "ask" as "ask" | "allow" | "deny", holdKey: "enabled", holdMs: 0, failKey: "", failCount: 1, dialog: async (): Promise<object> => ({}), chainFails: false, cwdFails: false, hang: false, logs: [] as string[] }
   const saved = new Map<string, unknown>([["enabled", true], ["yesNoDefault", "yes"], ["jev", "off"]])
   on("store.get", async (_$, e) => {
     if (e.key === world.failKey) {
@@ -51,7 +54,7 @@ function kit(on: On) {
     world.logs.push(e.text)
     return { value: undefined }
   })
-  on("session.cwd", () => ({ value: "/work" }))
+  on("session.cwd", () => (world.cwdFails ? { deny: "no working folder" } : { value: "/work" }))
   on("session.root", () => ({ value: "/work" }))
   on("fs.list", () => ({ value: [{ name: "work", kind: "dir" as const, size: 0, mtimeMs: 0, isLink: false }] }))
   on("fs.stat", (_$, e) => (e.path === "/work" || e.path === "/" ? { value: { kind: "dir" as const, size: 0, mtimeMs: 0, isLink: false, realPath: e.path } } : { deny: "no such path" }))
@@ -331,6 +334,54 @@ test("a host allow of a command that removes nothing, still being checked at the
   await clock.advance(ENGINE_LIMIT_MS - 1000)
   expect((await check).decision).toBe("allow")
   await clock.advance(2 * MINUTE)
+})
+
+test("a host allow of a deletion, still being checked at the deadline, is denied, and its late answer, no objection, replaces nothing", async ($, on) => {
+  const { clock, world } = kit(on)
+  await $.command.run(run("on"))
+  world.verdict = "allow"
+  // In time the mod has no objection, so the deny below comes from the deadline alone.
+  expect((await $.tool.check({ tool: "Bash", input: DELETION, tool_use_id: "in-time" })).decision).toBe("allow")
+  world.holdMs = ENGINE_LIMIT_MS + MINUTE
+  const check = $.tool.check({ tool: "Bash", input: DELETION, tool_use_id: "late-deletion" })
+  await clock.settle()
+  await clock.advance(17 * MINUTE)
+  expect(await settled(check)).toBe(PENDING)
+  await clock.advance(MINUTE)
+  const answer = await check
+  expect([answer.decision, HOST_CHECK_FAILED.test(answer.reason ?? ""), answer.reason?.endsWith(DENY_NUDGE)]).toEqual(["deny", true, true])
+  expect(world.logs.filter((text) => text.includes("ran past its 18-minute deadline")).length).toBe(1)
+  // The held read ends and the abandoned check finds nothing to object to: the kept deny still answers the dialog, and the history gets no entry.
+  await clock.advance(5 * MINUTE)
+  // WHY the text too: judged afresh this dialog would be denied for another reason (the kit has no git), so only the text shows that the kept deny answered.
+  const dialog = ((await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: DELETION })).decision as { behavior?: string; message?: string } | undefined) ?? {}
+  expect([dialog.behavior, HOST_CHECK_FAILED.test(dialog.message ?? "")]).toEqual(["deny", true])
+  expect(((await $.command.run(run("status"))) as { text: string }).text).not.toContain("Bash: allow")
+})
+
+test("a host allow of a deletion stands at the deadline when the mod was last read off", async ($, on) => {
+  const { clock, world } = kit(on)
+  await $.command.run(run("off"))
+  world.verdict = "allow"
+  world.holdMs = ENGINE_LIMIT_MS + MINUTE
+  const check = $.tool.check({ tool: "Bash", input: DELETION, tool_use_id: "off-deletion" })
+  await clock.settle()
+  await clock.advance(ENGINE_LIMIT_MS - 1000)
+  expect((await check).decision).toBe("allow")
+  await clock.advance(2 * MINUTE)
+})
+
+test("a host allow whose check fails is denied for a deletion and stands for any other command", async ($, on) => {
+  const { world } = kit(on)
+  await $.command.run(run("on"))
+  world.verdict = "allow"
+  world.cwdFails = true
+  const deletion = await $.tool.check({ tool: "Bash", input: DELETION, tool_use_id: "failed-deletion" })
+  expect([deletion.decision, HOST_CHECK_FAILED.test(deletion.reason ?? ""), deletion.reason?.endsWith(DENY_NUDGE)]).toEqual(["deny", true, true])
+  // WHY the text too: judged afresh this dialog would be denied for another reason (the kit has no git), so only the text shows that the kept deny answered.
+  const dialog = ((await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: DELETION })).decision as { behavior?: string; message?: string } | undefined) ?? {}
+  expect([dialog.behavior, HOST_CHECK_FAILED.test(dialog.message ?? "")]).toEqual(["deny", true])
+  expect((await $.tool.check({ tool: "Bash", input: { command: "ls /work" }, tool_use_id: "failed-listing" })).decision).toBe("allow")
 })
 
 test("at the deadline the host verdict stands when the mod was last read off", async ($, on) => {
