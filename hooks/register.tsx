@@ -859,13 +859,13 @@ async function stepsAreHarmless($: EngineInterface, command: string, env: AskPat
   return true
 }
 
-// The release scripts must be tracked and unchanged since HEAD (git exit 0 for both questions). Any failure, a missing git or a timeout counts as not clean, so the command is then judged like any other.
+// The release scripts must be tracked and unchanged since HEAD (git exit 0 for both questions). Any failure, a missing git or a timeout counts as not clean, so the command is then judged like any other. WHY the limit of every git question (TRDD-VLYAEOXA, owner 2026-12-11: "the system is always overloaded, so the mod must resist any delay"): 15 s could expire on a slow machine, and the release command was then refused.
 const RELEASE_SCRIPTS = ["scripts/dev/moddev.py", "scripts/publish.py"]
 async function releaseScriptsClean($: EngineInterface, root: string): Promise<boolean> {
   try {
-    const tracked = await $.process.run(["git", "-C", root, "ls-files", "--error-unmatch", "--", ...RELEASE_SCRIPTS], { timeoutMs: 15_000 })
+    const tracked = await $.process.run(["git", "-C", root, "ls-files", "--error-unmatch", "--", ...RELEASE_SCRIPTS], { timeoutMs: GIT_QUERY_TIMEOUT_MS })
     if (tracked.exitCode !== 0) return false
-    const same = await $.process.run(["git", "-C", root, "diff", "--quiet", "HEAD", "--", ...RELEASE_SCRIPTS], { timeoutMs: 15_000 })
+    const same = await $.process.run(["git", "-C", root, "diff", "--quiet", "HEAD", "--", ...RELEASE_SCRIPTS], { timeoutMs: GIT_QUERY_TIMEOUT_MS })
     return same.exitCode === 0
   } catch {
     return false
@@ -1905,10 +1905,12 @@ async function clockOrNull($: EngineInterface): Promise<number | null> {
   }
 }
 
+// WHY 20 s, raised from 3 s (TRDD-VLYAEOXA, owner 2026-12-11 on an overloaded machine): with no answer in time nobody counts as here, and an automatic message could go out while the person works.
+const MACHINE_IDLE_TIMEOUT_MS = 20_000
 // Milliseconds since the last key or mouse event on the machine (macOS), or null when it cannot be told.
 async function machineIdleMs($: EngineInterface): Promise<number | null> {
   try {
-    const result = await $.process.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], { timeoutMs: 3000 })
+    const result = await $.process.run(["ioreg", "-c", "IOHIDSystem", "-d", "4"], { timeoutMs: MACHINE_IDLE_TIMEOUT_MS })
     if (result.exitCode !== 0) return null
     const nanos = /"HIDIdleTime"\s*=\s*(\d+)/.exec(result.stdout)?.[1]
     return nanos === undefined ? null : Number(nanos) / 1e6

@@ -9,13 +9,14 @@ const MINUTE = 60_000
 
 function kit(on: On) {
   // idleSeconds: what the machine reports since the last key or mouse event; null means it cannot tell.
-  const state = { sent: [] as string[], idleSeconds: null as number | null, saved: new Map<string, unknown>(), clock: mock.clock(on) }
+  const state = { sent: [] as string[], idleSeconds: null as number | null, idleLimits: [] as (number | undefined)[], saved: new Map<string, unknown>(), clock: mock.clock(on) }
   on('classic.Stop', () => ({}))
   on('classic.SubagentStop', () => ({}))
   on('classic.PostToolUse', () => ({}))
   on('prompt.submit', (_$, e) => { if (AUTO.test(e.text)) state.sent.push(e.text); return { text: e.text } })
   on('prompt.edit', (_$, e) => ({ text: e.text + e.inputText, cursor: e.cursor }))
   on('process.run', (_$, e) => {
+    if (e.argv[0] === 'ioreg') state.idleLimits.push(e.init?.timeoutMs)
     const known = e.argv[0] === 'ioreg' && state.idleSeconds !== null
     return { value: { exitCode: known ? 0 : 1, stdout: known ? '    | "HIDIdleTime" = ' + String((state.idleSeconds ?? 0) * 1e9) : '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }
   })
@@ -44,6 +45,8 @@ test('use of the machine alone holds an answer for an hour at most', async ($, o
   state.idleSeconds = 20
   await $.command.run(slash('on'))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
+  // TRDD-VLYAEOXA: 3 s could expire on a slow machine, and then nobody counted as here.
+  expect(state.idleLimits).toEqual([20_000])
   await state.clock.advance(55 * MINUTE)
   expect(state.sent.length).toBe(0)
   await state.clock.advance(10 * MINUTE)

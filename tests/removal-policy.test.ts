@@ -1063,6 +1063,8 @@ test("release rule: a script that is a link, outside the project, untracked or c
   await $.command.run(run("on"))
   const ask = async () => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command: `${RELEASE} release --publish` } })).decision?.behavior
   expect(await ask()).toBe("allow")
+  // TRDD-VLYAEOXA: both git questions get the limit of every git question; 15 s could expire on a slow machine.
+  expect(calls.filter((call) => call.argv.includes("scripts/publish.py")).map((call) => call.timeoutMs)).toEqual([60_000, 60_000])
   const cases: Array<[string, () => void]> = [
     ["link", () => { world.stats = { [RELEASE]: { kind: "file", size: 1, mtimeMs: 0, isLink: true, realPath: RELEASE } } }],
     ["outside the project", () => { world.stats = { [RELEASE]: { kind: "file", size: 1, mtimeMs: 0, isLink: false, realPath: "/elsewhere/moddev.py" } } }],

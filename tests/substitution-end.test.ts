@@ -45,9 +45,15 @@ test("the deletion target after such a substitution is the real one", () => {
   expect(parseRemoval(`x=$(echo \x27)\x27 ); ${R} -f /tmp/x/a.txt \x27b c\x27`).operands.map((operand) => operand.text)).toEqual(["/tmp/x/a.txt", "b c"])
 })
 
-test("a command of thousands of nested brackets is read without running out of stack, and its deletion is found", () => {
-  for (const [open, close] of [["(", ")"], ["$(", ")"], ["\x22$(", ")\x22"]] as const) {
-    const command = `x=$(echo ${open.repeat(20000)}a${close.repeat(20000)}); ${RF} ~/y`
-    expect([open, refused(command)]).toEqual([open, true])
-  }
+// WHY the limit: one level is one call, and thousands of levels ran out of stack ("audit 4" in blast-radius.test.ts caught that). Past it brackets are counted, so this harmless command is refused again.
+test("quotes are followed down to 20 levels of substitution, and brackets are counted past that", () => {
+  const nested = (levels: number) => `x=${"$(echo ".repeat(levels)}\x27${")".repeat(levels)}\x27 ${")".repeat(levels)}; ${AWK}`
+  expect([10, 25].map((levels) => [levels, refused(nested(levels))])).toEqual([[10, false], [25, true]])
+})
+
+test("zsh forms: harmless ones are no removal, real deletions are found", () => {
+  const harmless = [`diff =(echo \x27)\x27 ) b; ${AWK}`, `x=$(ls *(.om[1]) \x27)\x27 ); ${AWK}`, `x=\${(f)"$(echo \x27)\x27)"}; ${AWK}`, `x=$(print -r -- \${(q)y} \x27)\x27); ${AWK}`]
+  const real = [`diff =(echo \x27)\x27; ${RF} ~/y) b`, `x=$(ls *(.om[1]) \x27)\x27 ; ${RF} ~/y)`, `x=\${(f)"$(echo \x27)\x27)"}; ${RF} ~/y`, `x=$(echo \x27)\x27 ) && { ${RF} ~/y } always { echo a }`]
+  expect(harmless.map((command) => [command, refused(command)])).toEqual(harmless.map((command) => [command, false]))
+  expect(real.map((command) => [command, refused(command)])).toEqual(real.map((command) => [command, true]))
 })
