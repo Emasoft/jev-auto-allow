@@ -188,9 +188,9 @@ def lint_staged(staged):
     lint = shutil.which("oxlint")
     if not lint:
         sys.exit("oxlint is not on PATH, so the unused-name check cannot run; nothing copied")
-    done = subprocess.run([lint, "-D", "no-unused-vars", "--quiet", str(staged / "hooks"), str(staged / "tests")], capture_output=True, text=True)
+    done = subprocess.run([lint, "-D", "no-unused-vars", "-D", "no-useless-escape", "--quiet", str(staged / "hooks"), str(staged / "tests")], capture_output=True, text=True)
     if done.returncode:
-        sys.exit("unused names, which the release validator refuses; nothing copied:\n" + done.stdout + done.stderr)
+        sys.exit("unused names or useless escapes, which the release validator refuses; nothing copied:\n" + done.stdout + done.stderr)
 
 
 def type_check(staged):

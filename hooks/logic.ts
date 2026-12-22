@@ -1780,7 +1780,7 @@ const UNKNOWN_HOME = "/(unknown-home)"
 const SECRET_FOLDER = /(^|\/)\.(aws|ssh|gnupg)$/i
 const NOT_SECRET = /\.pub$|(^|\/)\.ssh\/(known_hosts(\.old)?|config)$|(^|\/)\.env\.(example|sample|template|dist)$/i
 // Files that usually store a login token, by name (issue 81). WHY its own list: SECRET_PATH feeds the measured Jev path and pinned evidence, so it is not changed; this one stops a read, a git add or a fastedit change from being allowed without a judge, and marks the file for Jev when another tool names it.
-const TOKEN_FILE = /(^|\/)(\.config\/gh\/hosts\.yml|\.docker\/config\.json|\.kube\/config|\.git-credentials|\.vault-token|\.pgpass|application_default_credentials\.json|access_tokens\.db|credentials\.(db|tfrc\.json))$/i
+const TOKEN_FILE = /(^|\/)(\.config\/gh\/hosts\.yml|\.docker\/config\.json|\.kube\/config|\.[a-z]+-credentials|\.vault-token|\.pgpass|application_default_credentials\.json|access_tokens\.db|credentials\.(db|tfrc\.json))$/i
 const secretPath = (abs: string): boolean => !NOT_SECRET.test(abs) && (SECRET_PATH.test(abs) || SECRET_FOLDER.test(abs) || TOKEN_FILE.test(abs))
 // Whether a path names a key, credential or token file; public keys and examples count too, which is only more cautious.
 export function namesKeyFile(path: string): boolean {
@@ -1966,9 +1966,9 @@ function bashRisk(raw: string, env: PathEnv, home: string, depth: number): Unjud
   return found
 }
 
-// A whole command that is one cat or tee fed a quoted text block, with nothing after the block (issue 80): its first line, else the command unchanged. The lines of such a block are data, so a line "cat .env" in it reads nothing; the first line keeps its checks (what cat reads, where it writes).
+// A whole command that is one cat or tee fed a quoted text block, with nothing after the block (issue 80): its first line, else the command unchanged. The lines of such a block are data, so a line that looks like a credential read reads nothing; the first line keeps its checks (what cat reads, where it writes).
 // WHY only the whole command: a later step could run the file the block wrote. WHY only a quoted delimiter: the shell reads $( ) and backticks inside any other block. WHY so few signs on the first line: no ( | & ; for a group, a pipe, a process substitution or a second step, no second <, no # and no backslash, which can turn the operator into text, and a quote only around one word. The block ends at the first line that is exactly the delimiter, as in the shell (<<- drops leading tabs).
-const TEXT_BLOCK = /^[ \t]*(?:cat|tee)(?:[ \t]+(?:"[^"`\\\n(<]*"|[\w.\/~$%+,:@={}>-]+))*[ \t]*<<(-?)[ \t]*(['"])(\w+)\2(?:[ \t]+(?:"[^"`\\\n(<]*"|[\w.\/~$%+,:@={}>-]+))*[ \t]*\n/
+const TEXT_BLOCK = /^[ \t]*(?:cat|tee)(?:[ \t]+(?:"[^"`\\\n(<]*"|[\w./~$%+,:@={}>-]+))*[ \t]*<<(-?)[ \t]*(['"])(\w+)\2(?:[ \t]+(?:"[^"`\\\n(<]*"|[\w./~$%+,:@={}>-]+))*[ \t]*\n/
 function withoutTextBlock(command: string): string {
   const opened = TEXT_BLOCK.exec(command)
   if (opened === null) return command
