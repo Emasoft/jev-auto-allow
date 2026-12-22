@@ -57,8 +57,9 @@ def exe(name):
     return found
 
 
-def git(*words, repo=REPO):
-    return subprocess.run([exe("git"), "-C", str(repo), *words], capture_output=True, text=True, check=True).stdout
+def git(*words, repo=None):
+    # WHY repo=None and not repo=REPO: a default is fixed when the function is made, so a test that points REPO at a temp repository would still run the git calls of land in this one.
+    return subprocess.run([exe("git"), "-C", str(repo or REPO), *words], capture_output=True, text=True, check=True).stdout
 
 
 def copy_mod(src, tests_from=None, only=()):
@@ -177,6 +178,41 @@ def promote(staged, only=()):
     return changed
 
 
+def lint_staged(staged):
+    """Stop before anything is copied when the staged hooks or tests hold an unused name (TRDD-7AQX8VE9, issue 75).
+
+    WHY: the release validator runs oxlint and refuses no-unused-vars. On 2026-12-20 that stopped a release run after
+    the full suite had run for 236 s; on the files of 5736358^ this same call reports both names it stopped on.
+    WHY a stop when oxlint is missing: a check that is skipped in silence looks the same as one that passed.
+    """
+    lint = shutil.which("oxlint")
+    if not lint:
+        sys.exit("oxlint is not on PATH, so the unused-name check cannot run; nothing copied")
+    done = subprocess.run([lint, "-D", "no-unused-vars", "--quiet", str(staged / "hooks"), str(staged / "tests")], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit("unused names, which the release validator refuses; nothing copied:\n" + done.stdout + done.stderr)
+
+
+def type_check(staged):
+    """Stop before anything is copied when the staged hooks or tests have a type error.
+
+    WHY: the tests run without types. On 2026-12-22 land committed 6f33f41 with two type errors, which the release gate refuses.
+    """
+    tsc = shutil.which("tsc")
+    if not tsc:
+        sys.exit("tsc is not on PATH, so the type check cannot run; nothing copied")
+    config = staged / "tsconfig.moddev.json"
+    options = json.loads((REPO / "tsconfig.json").read_text(encoding="utf-8"))
+    options["extends"] = str(REPO / ".claude-plugin/types/tsconfig.json")
+    options["compilerOptions"]["typeRoots"] = [str(REPO / ".claude-plugin/types")]
+    # types/ declares the state of the mod itself; it is not part of the staged copy.
+    options["include"] = [str(staged / "hooks"), str(staged / "tests"), str(REPO / "types")]
+    config.write_text(json.dumps(options), encoding="utf-8")
+    done = subprocess.run([tsc, "-p", str(config), "--noEmit"], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit("type errors; nothing copied:\n" + done.stdout + done.stderr)
+
+
 def cmd_land(args):
     dirty = git("status", "--porcelain", "--", "hooks", "tests").strip()
     if dirty:
@@ -187,6 +223,8 @@ def cmd_land(args):
     moved = git("diff", "--name-only", base_file.read_text(encoding="utf-8").strip(), "HEAD", "--", "hooks", "tests").strip()
     if moved:
         sys.exit("these files were committed after the copy was staged; stage again, or landing would revert them:\n" + moved)
+    lint_staged(Path(args.staged))
+    type_check(Path(args.staged))
     changed = promote(Path(args.staged), args.tests)
     if changed is None:
         return 1
@@ -194,7 +232,13 @@ def cmd_land(args):
         print("nothing to land")
         return 0
     git("add", "--", *changed)
-    git("commit", "-q", "-m", args.message, "--", *changed)
+    # WHY land stops here when the commit is refused (TRDD-3B9AVDVS, issue 78): putting the files back is a git restore,
+    # which the git safety guard asks to be confirmed, so land leaves that step to whoever confirms it.
+    done = subprocess.run([exe("git"), "-C", str(REPO), "commit", "-q", "-m", args.message, "--", *changed], capture_output=True, text=True)
+    if done.returncode:
+        print(done.stdout + done.stderr)
+        print("the commit was refused. These files are copied into the repository and staged; {} still holds them:\n{}".format(args.staged, "\n".join(changed)))
+        return 1
     print(git("log", "--oneline", "-1").strip())
     if args.no_cache or not any(name.startswith("hooks/") for name in changed):
         return 0

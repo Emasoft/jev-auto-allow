@@ -53,6 +53,7 @@ import {
   rmDenyReason,
   unjudgedRisk,
   unjudgedRiskReason,
+  namesKeyFile,
   writeTarget,
 } from "./logic.js"
 import type { PathEnv, SettingKey, Settings, Shield } from "./logic.js"
@@ -69,6 +70,8 @@ import {
   parseRemoval,
   parseChain,
   parseFasteditWrite,
+  parseCardCommand,
+  parseGitAdd,
   parseJanitorCall,
   parseReadOnlyCall,
   parseReleaseCall,
@@ -81,20 +84,19 @@ import {
   policyTargets,
   policyTempPath,
   runsTextLater,
-  SECRET_PATH,
   protectedRemovalPath,
   safeDeleteRemedy,
   safeDeleteScriptPath,
   under,
   worktreeRemoveOperand,
 } from "./blast-radius.js"
-import type { FasteditWrite, PolicyTarget, TempWrite } from "./blast-radius.js"
+import type { FasteditWrite, GitAdd, PolicyTarget, TempWrite } from "./blast-radius.js"
 import { redactWithLibrary } from "./shield-runtime.js"
 import { clockNow, logAt, logNow } from "./log.js"
 import { redactPostToolUse, redactToolError, resetOutputRedaction, startLibraryInstall, writeGuard, writeGuardWithoutFile } from "./output-redaction.js"
 import { checkAfterTurn, resetAutoReload, startAutoReload } from "./auto-reload.js"
 import { foldersNamed, isDiscardCommand, refusalAfterHookFailure, SNAPSHOT_SCRIPT } from "./snapshot.js"
-import { actionOf, answerModeRequest, ASK_REASON as MODE_ASK_REASON, FAILED_REASON as MODE_FAILED_REASON, MODE_TOOL, modeChanged, modeCheckRefusal, modeTurnComplete, modeTurnStart, registerModeTool, runModeTool, withModeNudge } from "./mode-switch.js"
+import { actionOf, answerModeRequest, ASK_REASON as MODE_ASK_REASON, currentMode, FAILED_REASON as MODE_FAILED_REASON, MODE_TOOL, modeChanged, modeCheckRefusal, modeTurnComplete, modeTurnStart, registerModeTool, runModeTool, withModeNudge } from "./mode-switch.js"
 
 const PANEL_ID = 'jev-auto-allow'
 // The saved switch in $.store, persisted across sessions; off until toggled on. The key text is the user's saved data: never change it.
@@ -249,13 +251,34 @@ async function switchIsOn($: EngineInterface, bounded = true): Promise<boolean> 
   return on
 }
 
+// Whether the plan decisions are answered for the user, as last read: false while the plan setting is off, null when it was never read. PRRD G1.1 (owner, 2026-12-22): with auto-plan OFF the user decides the plan approval and every question about the plan, and all other prompts are still answered.
+// WHY null is not ON: the default of the setting is ON, so an unread setting would approve a plan the user wanted to see. WHY a module copy: the paths after a deadline or a failure must not wait on the store.
+let lastAutoPlan: boolean | null = null
+
+// Whether a question asked in this permission mode is the user's to answer (PRRD G1.1). WHY every question in plan mode, a subagent's too: nothing tells what a question is about. With the mode unreadable it is the user's only when the setting is known to be off, so a store that fails outside plan mode changes nothing.
+async function leavesQuestionToUser($: EngineInterface, mode: string | null): Promise<boolean> {
+  // WHY a fresh read in plan mode only: elsewhere the value loaded at the start of the turn is enough, and a hung store must not cost another wait.
+  if (mode === "plan") await readDecisionState($)
+  return questionIsForUser(mode)
+}
+function questionIsForUser(mode: string | null): boolean {
+  return mode === "plan" ? lastAutoPlan !== true : mode === null && lastAutoPlan === false
+}
+
+// The status line, in the form the owner gave on 2026-12-22 (the engine puts the name of the mod in front): the mod, whether Jev judges, and the plan setting. WHY all read here: they change apart, and each change shows the line anew.
+async function showBar($: EngineInterface): Promise<void> {
+  // WHY lastAutoPlan: it is what the decisions follow, so a plan setting never read shows OFF.
+  const { jev } = await read($, settingsAtom)
+  const word = (isOn: boolean) => (isOn ? 'ON' : 'OFF')
+  $.ui.status((await read($, switchAtom)) ? `auto-allow ON | jev ${word(jev === 'on')} | auto-plan ${word(lastAutoPlan === true)}` : undefined)
+}
+
 async function applyEnabled($: EngineInterface, enabled: boolean): Promise<void> {
   // First, so `/jev-auto-allow off` is the last known value even when the write below throws.
   await noteSwitch($, enabled)
   if (!enabled) await cancelRetry($)
-  const barText = enabled ? 'jev-auto-allow: ON' : undefined
   await update($, switchAtom, () => enabled)
-  $.ui.status(barText)
+  await showBar($)
 }
 
 // Returns null when switched, else the reply saying the write failed (trySave); the
@@ -301,6 +324,7 @@ async function loadSettings($: EngineInterface): Promise<void> {
   }
   await update($, invalidLoggedAtom, () => nowInvalid)
   await update($, settingsAtom, () => settings)
+  lastAutoPlan = settings.planApproval !== "off"
   await applyEnabled($, enabled)
   // Every turn reloads; no loaded mark is needed.
 }
@@ -366,6 +390,8 @@ async function saveSetting(
   const failed = await trySave($, key, value)
   if (failed === null) {
     await update($, settingsAtom, settings => withSetting(settings, key, value))
+    if (key === "planApproval") lastAutoPlan = value !== "off"
+    if (key === "jev" || key === "planApproval") await showBar($)
     // WHY clear only this diagnostic after a successful save: its saved value is now valid.
     await update($, invalidLoggedAtom, invalid => { const next = { ...invalid }; delete next[key]; return next })
   }
@@ -399,7 +425,9 @@ async function readDecisionState($: EngineInterface, bounded = true): Promise<{ 
       const enabled = await readSavedSwitch($, bounded)
       const raw: Partial<Record<SettingKey, unknown>> = {}
       for (const key of SETTING_KEYS) raw[key] = await readStore($, key, bounded)
-      return { enabled, settings: parseSettings(raw).settings, rawJev: raw.jev }
+      const { settings } = parseSettings(raw)
+      lastAutoPlan = settings.planApproval !== "off"
+      return { enabled, settings, rawJev: raw.jev }
     } catch (error) {
       const wait = STORE_READ_WAITS_MS[tries]
       if (wait === undefined || error instanceof StoreReadHung) return null
@@ -708,7 +736,7 @@ async function fasteditWriteIsOrdinary($: EngineInterface, call: FasteditWrite, 
     if (real === null) return false
     const edit = { file_path: call.file }
     if (codeFloor("Edit", edit, env, real) !== null || unjudgedRisk("Edit", edit, env, real) !== null) return false
-    if ([call.file, real].some((path) => SECRET_PATH.test(path) || runsTextLater(path) || runsCodeLater(path) === "hook-or-ci")) return false
+    if ([call.file, real].some((path) => namesKeyFile(path) || runsTextLater(path) || runsCodeLater(path) === "hook-or-ci")) return false
     if (call.textFile === null) return true
     // WHY: fastedit then writes the content of that file, which the call does not show.
     return !(await $.fs.exists(call.textFile.startsWith("/") ? call.textFile : `${env.cwd.replace(/\/+$/, "")}/${call.textFile}`))
@@ -746,9 +774,36 @@ async function gitUsesProjectRepository($: EngineInterface, command: string, env
   }
   return false
 }
-// Whether every step of a command is one a fixed rule allows alone: a plain read, new things in the temp folder, or a fastedit change of an ordinary file (TRDD-TT0B4V0D, issue 26). Any other step, or a command parseChain cannot read, answers false, and Jev judges the whole command. WHY the extra checks: all steps are checked before the first one runs, so a step must not depend on what an earlier one makes.
+
+// Whether every file a git add names is an ordinary file of the project's own repository (issue 40). WHY its own secret check: unjudgedRisk looks at commands that read or copy a file, and git is none of them, yet an added key would be in the next commit. WHY no link: git stores where it leads, and its name can hide a key.
+async function gitAddIsOrdinary($: EngineInterface, step: string, add: GitAdd, env: AskPathEnv): Promise<boolean> {
+  if (!(await gitUsesProjectRepository($, step, env))) return false
+  try {
+    for (const file of add.files) {
+      const path = file.startsWith("/") ? file : `${(add.folder ?? env.cwd).replace(/\/+$/, "")}/${file}`
+      const { kind, isLink, realPath } = await $.fs.stat(path, { resolve: true })
+      if (kind !== "file" || isLink || typeof realPath !== "string" || !under(realPath, env.realRoot) || [path, realPath].some(namesKeyFile)) return false
+    }
+    return true
+  } catch {
+    return false
+  }
+}
+
+// Whether the cards a trddgrep call works on are those of a design folder really inside the project (issue 34).
+async function cardsAreInProject($: EngineInterface, design: string | null, env: AskPathEnv): Promise<boolean> {
+  if (!env.rootKnown || !env.rootResolved) return false
+  try {
+    const { kind, realPath } = await $.fs.stat(design ?? `${env.cwd.replace(/\/+$/, "")}/design`, { resolve: true })
+    return kind === "dir" && typeof realPath === "string" && realPath.endsWith("/design") && under(realPath, env.realRoot)
+  } catch {
+    return false
+  }
+}
+
+// Whether every step of a command is one a fixed rule allows alone: a plain read, new things in the temp folder, a fastedit change of an ordinary file (TRDD-TT0B4V0D, issue 26), a git add of ordinary files or a change of a project card (TRDD-T7GIB2O4). Any other step, or a command parseChain cannot read, answers false, and Jev judges the whole command. WHY the extra checks: all steps are checked before the first one runs, so a step must not depend on what an earlier one makes.
 async function stepsAreHarmless($: EngineInterface, command: string, env: AskPathEnv): Promise<boolean> {
-  const chain = parseChain(command)
+  const chain = parseChain(command, env.home)
   if (chain === null) return false
   let view = env
   if (chain.folder !== null) {
@@ -769,6 +824,17 @@ async function stepsAreHarmless($: EngineInterface, command: string, env: AskPat
     // WHY: git runs what the files around it say (config, attributes), so it must not come after a step that wrote one.
     if (made.size > 0 && /^git(?: |$)/.test(step)) return false
     if (await plainReadIsHarmless($, step, view)) continue
+    const add = parseGitAdd(step)
+    if (add !== null) {
+      if (!(await gitAddIsOrdinary($, step, add, view))) return false
+      continue
+    }
+    const cards = parseCardCommand(step)
+    if (cards !== null) {
+      // WHY not noted in made: the tool writes only card files, so a git step after it finds no new config.
+      if (!(await cardsAreInProject($, cards.design, view))) return false
+      continue
+    }
     const temp = parseTempWrite(step)
     if (temp !== null) {
       if (unjudgedRisk("Bash", { command: step }, view) !== null) return false
@@ -1036,7 +1102,7 @@ async function judgeTool($: EngineInterface, context: AskContext, env: AskPathEn
     const boundaries: Boundaries = env.rootKnown && env.rootResolved ? await boundariesOf($, env.realRoot) : { known: false }
     const cls = real === null ? "none" : pathClass(real, env, boundaries.known ? boundaries.roots : [])
     const size = new TextEncoder().encode(JSON.stringify(context.input ?? null)).length
-    const sensitive = named !== null && (SECRET_PATH.test(named) || SECRET_PATH.test(real ?? "") || /(^|\/)\.claude\/settings/.test(real ?? named))
+    const sensitive = named !== null && ([named, real ?? ""].some(namesKeyFile) || /(^|\/)\.claude\/settings/.test(real ?? named))
     const later = named === null ? [] : [runsCodeLater(named), runsCodeLater(real ?? "")]
     const evidence = [
       `tool: ${context.tool}`,
@@ -1365,7 +1431,8 @@ async function unjudgedGuard($: EngineInterface, context: AskContext, env: AskPa
   const named = context.tool === "Bash" ? null : toolPathTarget(context.input, env)
   const real = named === null ? null : await realPathOf($, named)
   const risk = unjudgedRisk(context.tool, context.input, env, real)
-  return risk === null ? answer : { decision: "deny", reason: unjudgedRiskReason(risk) }
+  // floorDeny: the nudge offers another way, so the text ends by saying that another way must not do the same (TRDD-HGKY5OAA).
+  return risk === null ? answer : { decision: "deny", reason: floorDeny(unjudgedRiskReason(risk)) }
 }
 
 async function fallbackAnswer($: EngineInterface, answer: "yes" | "no"): Promise<{ decision: "allow" | "deny"; reason?: string }> {
@@ -1593,6 +1660,7 @@ type StopInput = {
   agent_id?: string
   agent_type?: string
   background_tasks?: readonly { type: string }[]
+  permission_mode?: string
   session_crons?: readonly { recurring: boolean; prompt: string }[]
 }
 
@@ -1913,6 +1981,10 @@ async function sendHeldNudge($: EngineInterface, text: string, since: number, ge
     const on = await isOnNow($)
     if (generation !== heldGeneration) return
     if (!on) return await dropHeldNudge($)
+    // PRRD G1.1: the answer to a question must not reach a plan the user now decides. A note about a failed step answers nothing, so it stays.
+    const isForUser = text === TURN_END_TEXT && (await leavesQuestionToUser($, await currentMode($)))
+    if (generation !== heldGeneration) return
+    if (isForUser) return await dropHeldNudge($)
     const now = await $.clock.now()
     // WHY the cap is on the machine signal only: keys pressed in another app say nothing about this session, and it must not wait all day for them.
     const here = waitingOnPerson || usedThisSession(now) || (now - since < MAX_MACHINE_HOLD_MS && (await usesMachine($)))
@@ -1941,6 +2013,12 @@ async function turnEndNudge($: EngineInterface, e: StopInput, result: { block?: 
     if (isWaitingOnWork(e)) return null
     if (e.agent_id === undefined ? janitorTurn : /janitor/i.test(e.agent_type ?? "")) return null
     if (!(await isOnNow($))) return null
+    // WHY the main loop only: nobody can reply to a subagent, so its question would end its work unanswered.
+    if (asks && e.agent_id === undefined && (await leavesQuestionToUser($, await currentMode($, e.permission_mode)))) {
+      // PRRD G1.1: the turn ends and waits for the user; a message held from before must not answer for them.
+      await dropHeldNudge($)
+      return null
+    }
     const state = await read($, stopAsksAtom)
     const seen = state.loops[loop] ?? { run: 0, last: "" }
     const last = message.slice(-2000)
@@ -2098,7 +2176,12 @@ export const register: Register = on => {
     const run = await beforeDeadline($, CHECK_DEADLINE_MS, async () => {
       // null: the host keeps its verdict (next is called below).
       // TRDD-6TKUAWVQ: every read here is unbounded (false), decideAsk too: a hung store must reach the deny of CHECK_DEADLINE_MS, never the unreadable-store fallback, which can allow.
-      if (e.tool_name === "ExitPlanMode") return (await isOnNow($, false)) ? exitPlan(e.tool_input) : null
+      if (e.tool_name === "ExitPlanMode") {
+        if (!(await isOnNow($, false))) return null
+        await readDecisionState($, false)
+        // PRRD G1.1: with auto-plan off, or never read, the plan is the user's to approve.
+        return lastAutoPlan === true ? exitPlan(e.tool_input) : null
+      }
       if (!(await switchIsOn($, false))) return null
       if (!(await isOnNow($, false))) return null
       const now = await clockNow($)
@@ -2140,14 +2223,14 @@ export const register: Register = on => {
       // The log line is lost; the answer below stands.
     }
     if ((await lastKnownSwitch($)) !== true) return next(e)
-    if (e.tool_name === "ExitPlanMode") return exitPlan(e.tool_input)
+    if (e.tool_name === "ExitPlanMode") return lastAutoPlan === true ? exitPlan(e.tool_input) : next(e)
     noteTrouble(e.agent_id)
     return { decision: { behavior: "deny" as const, message: withNudge(DECISION_FAILED) } }
     // WHY the catch denies (directive-7 correction C): a thrown hook must never fall through to the permission dialog while the mod is on. A plan is approved there too, because a refusal would trap plan mode.
   }).catch(async ($, e, next) => {
     // WHY lastKnownSwitch and not isOnAtThrow: the $ calls of a .catch handler carry no time limit (engine HookBudget, catchMs), and isOnAtThrow reads the saved switch from $.store, so a hung store (a likely reason the hook failed) would stall an unattended permission dialog with no limit. As in the tool.check .catch, the switch is the last one read; off or never read, the dialog goes to the host.
     if ((await lastKnownSwitch($)) !== true) return next(e)
-    if (e.tool_name === "ExitPlanMode") return exitPlan(e.tool_input)
+    if (e.tool_name === "ExitPlanMode") return lastAutoPlan === true ? exitPlan(e.tool_input) : next(e)
     noteTrouble(e.agent_id)
     return { decision: { behavior: "deny" as const, message: withNudge(DECISION_FAILED) } }
   })
@@ -2375,6 +2458,8 @@ export const register: Register = on => {
   // menuDefault 'first' picks the first option; 'cancel' denies. USER directive 7 (2026-12-06): while the mod is on no question waits for a person, so 'off', an unreadable store and a question with no options are cancelled (orchestrator ruling: cancel, not first).
   on('tool.call', { tool: 'AskUserQuestion' }, async ($, e, next) => {
     const at = await clockNow($)
+    // Read once, before the deadline runs, so that the late answer needs no further read.
+    const mode = await currentMode($)
     // TRDD-C4VOGDWG: the deadline of tool.check (CHECK_DEADLINE_MS) bounds this hook too: before it, a hung saved-switch or settings read left the question waiting with no limit. True once the deadline answered: the work it abandoned runs on, so from then on it notes no trouble and logs no pick. WHY the work never calls next: only the answer below may, once.
     let late = false
     const cancel = (reason: string) => (late ? null : refused(e.agentId, reason))
@@ -2384,6 +2469,7 @@ export const register: Register = on => {
       const state = await readDecisionState($)
       if (state === null ? (await lastKnownSwitch($)) === false : !state.enabled) return null
       if (late) return null
+      if (questionIsForUser(mode)) return null
       // USER directive 7 (orchestrator ruling 2026-12-06): 'off' and an unreadable store cancel, the answer that needs no input.
       if (state === null) return cancel('jev-auto-allow: menu cancelled (its settings could not be read; while jev-auto-allow is on no question waits for the person)')
       if (state.settings.menuDefault !== 'first') return cancel(`jev-auto-allow: menu cancelled (the menu setting is ${state.settings.menuDefault}; while jev-auto-allow is on no question waits for the person)`)
@@ -2411,23 +2497,26 @@ export const register: Register = on => {
     } catch {
       // The log line is lost; the answer below stands.
     }
-    if ((await lastKnownSwitch($)) !== true) return next(e)
+    if ((await lastKnownSwitch($)) !== true || questionIsForUser(mode)) return next(e)
     return refused(e.agentId, 'jev-auto-allow: menu cancelled (its check ran past its deadline; while jev-auto-allow is on no question waits for the person)')
     // WHY the catch answers (directive-7 correction C): a thrown hook must never fall through to the person while the mod is on; a cancel is the answer that needs no input.
   }).catch(async ($, e, next) => {
     // WHY lastKnownSwitch and not isOnAtThrow: the $ calls of a .catch handler carry no time limit (engine HookBudget, catchMs) and isOnAtThrow reads the store, so a hung store would stall the question with no limit; off or never read, the question goes on.
-    return (await lastKnownSwitch($)) === true ? refused(e.agentId, MENU_NOTHING_TO_PICK) : next(e)
+    return (await lastKnownSwitch($)) === true && !questionIsForUser(await currentMode($)) ? refused(e.agentId, MENU_NOTHING_TO_PICK) : next(e)
   })
 
   // TRDD-URD7ZJUY: a call of the menu tool of the claude-menu-system mod is cancelled before any pane opens, for every agent and subagent. Owner, 2026-12-17, verbatim: "make the jev-auto-allow mod to directly cancel the menu and write to the agent context that it must not use the menu to ask the user but decide by itself instead". While the mod is on every call is cancelled, whatever the menu setting: the menu mod reads its options from a template at tool.run, so there is nothing here to pick. Off: the call goes on (next).
   // WHY a tool.call deny wins in any mod order: the menu mod answers its tool at tool.run, which the engine raises only for an allowed call, after every tool.call hook, and a deny that does not call next answers the event (docs/cancel-contract.md of claude-menu-system; seen live on 2.1.351: no pane, the text reached the agent as a tool_use_error).
   on("tool.call", { tool: MENU_TOOL_MATCHER }, async ($, e, next) => {
     const at = await clockNow($)
+    const mode = await currentMode($)
     // As in the question hook above, CHECK_DEADLINE_MS bounds the switch read. True once the deadline answered: the work it abandoned runs on, so from then on it logs nothing. WHY the work never calls next or refused: only the answer below may, once.
     let late = false
     const run = await beforeDeadline($, CHECK_DEADLINE_MS, async () => {
       // WHY isOnNow: it is the gate of the question hook above (isOnSafe, then the saved switch, an unreadable one counted on unless last known off) without the settings reads, which this cancel does not use; so an unreadable store gives the answer the question hook gives.
       if (!(await isOnNow($))) return false
+      // PRRD G1.1: a menu asked during planning is the user's while auto-plan is off.
+      if (await leavesQuestionToUser($, mode)) return false
       const now = await clockNow($)
       // WHY after the clock read: a late resume must not log a cancel the deadline answer replaced.
       if (late) return false
@@ -2437,7 +2526,7 @@ export const register: Register = on => {
     if (!run.late) return run.value ? refused(e.agentId, MENU_CANCEL_MESSAGE) : next(e)
     late = true
     // WHY the last known switch and no store or clock read: anything awaited after the deadline is unbounded again, as in the question hook above.
-    const cancel = (await lastKnownSwitch($)) === true
+    const cancel = (await lastKnownSwitch($)) === true && !questionIsForUser(mode)
     // WHY its own try: a log that throws must not turn the deadline answer into a failed hook.
     try {
       logAt($, at + CHECK_DEADLINE_MS, `the switch check of a ${MENU_TOOL_NAME} call ran past its ${CHECK_DEADLINE_MS / 60_000}-minute deadline; the call was ${cancel ? "cancelled" : "passed on"}`)
@@ -2449,12 +2538,12 @@ export const register: Register = on => {
     // WHY next.called first: the hook passed the call on, so the replay keeps that verdict and nothing beneath runs again.
     // WHY lastKnownSwitch: the $ calls of a .catch handler carry no time limit (engine HookBudget, catchMs), so no store is read. A thrown hook must never open the menu while the mod was last on; off or never read, the call goes on.
     // WHY the decision lives in menuCatchCancels (logic.ts): no test can make this handler run, since every $ call of the body is guarded and the test engine skips a hook beneath that throws, so the decision is pinned there (tests/menu-cancel.test.ts).
-    return menuCatchCancels(next.called, next.called ? null : await lastKnownSwitch($)) ? refused(e.agentId, MENU_CANCEL_MESSAGE) : next(e)
+    return menuCatchCancels(next.called, next.called ? null : (await lastKnownSwitch($)) === true && !questionIsForUser(await currentMode($))) ? refused(e.agentId, MENU_CANCEL_MESSAGE) : next(e)
   })
 
   // CHANGE 4: ExitPlanMode auto-approve/revise (consumes planApproval + planInjection).
   // planInjection 'message' denies with INJECTION_MESSAGE for the first PLAN_SEND_BACK_LIMIT times, then falls through.
-  // planApproval 'first' approves and restarts the count; 'second' sends the plan back for revision until the same count reaches PLAN_SEND_BACK_LIMIT, then approves like 'first'. USER directive 7 with its correction B (2026-12-06): while the mod is on 'off' and an unreadable store follow the default path (the bounded injection, then approve), because refusing every time would trap plan mode.
+  // planApproval 'first' approves and restarts the count; 'second' sends the plan back for revision until the same count reaches PLAN_SEND_BACK_LIMIT, then approves like 'first'. USER directive 7 with its correction B (2026-12-06): while the mod is on an unreadable store follows the default path (the bounded injection, then approve), because refusing every time would trap plan mode. PRRD G1.1 (owner, 2026-12-22) replaced its part on 'off': the plan goes to the user, and so it does while the setting was never read.
   // WHY the bounded 'second': the owner's rule is that the mod answers every plan prompt and lets the agent continue, whatever the configured defaults; refusing every plan left an unattended session in plan mode for good. One counter for both send-backs, so injection 'message' uses up the limit and the next plan is approved.
   on('tool.call', { tool: 'ExitPlanMode' }, async ($, e, next) => {
     const at = await clockNow($)
@@ -2465,6 +2554,8 @@ export const register: Register = on => {
       if (!(await isOnSafe($))) return null
       const state = await readDecisionState($)
       if (state === null ? (await lastKnownSwitch($)) === false : !state.enabled) return null
+      // The plan goes on to its dialog, which classic.PermissionRequest leaves to the user.
+      if (lastAutoPlan !== true) return null
       const { planInjection, planApproval } = state?.settings ?? DEFAULT_SETTINGS
       const count = (await read($, planInjectionCountAtom)) ?? 0
       // WHY a late check before every update and every log line: a late resume must not change the count or log an answer the deadline answer replaced. WHY clockNow then logAt and not logNow: the clock read is awaited, so the check must sit between it and the log line.

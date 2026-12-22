@@ -146,3 +146,37 @@ test("review 3: a subagent that ends with no question leaves the held answer of 
   await state.clock.advance(5 * MINUTE)
   expect(state.sent.length).toBe(1)
 })
+
+// PRRD G1.1 (TRDD-FJUDHOIB): with auto-plan off a question in plan mode is the user's, but nobody can reply to a subagent, and nothing held may answer for the user.
+const planning = (on: On, mode = "plan") => {
+  const seen = { mode }
+  on("state.get", { plugin: "engine", key: "mode" }, () => ({ value: { value: seen.mode, version: 1 } }))
+  return seen
+}
+test("auto-plan off, plan mode: a subagent that ends by asking still goes on, and the held answer of the main loop stays", async ($, on) => {
+  const state = kit(on)
+  const seen = planning(on, "default")
+  state.idleSeconds = 20
+  await $.command.run(slash("on"))
+  await $.command.run(slash("plan off"))
+  expect((await $.classic.Stop(stopped())).block).toBeUndefined()
+  seen.mode = "plan"
+  expect((await $.classic.SubagentStop({ ...stopped({ last_assistant_message: "Which file should I change?" }), agent_id: "a", agent_type: "worker", agent_transcript_path: "/tmp/a.jsonl" })).block).toMatch(AUTO)
+  seen.mode = "default"
+  state.idleSeconds = 3600
+  await state.clock.advance(5 * MINUTE)
+  expect(state.sent.length).toBe(1)
+})
+
+test("auto-plan off: an answer held before plan mode began is not sent into the planning", async ($, on) => {
+  const state = kit(on)
+  const seen = planning(on, "default")
+  state.idleSeconds = 20
+  await $.command.run(slash("on"))
+  await $.command.run(slash("plan off"))
+  expect((await $.classic.Stop(stopped())).block).toBeUndefined()
+  seen.mode = "plan"
+  state.idleSeconds = 3600
+  await state.clock.advance(120 * MINUTE)
+  expect(state.sent.length).toBe(0)
+})

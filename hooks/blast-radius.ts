@@ -2865,6 +2865,8 @@ export function parseReadOnlyCall(command: string, root: string, cwd: string, ho
   // WHY rootOk: a project folder that is the home folder or holds it would put .ssh, .aws and token files inside every folder the rule allows (review 2026-12-20).
   const rootOk = root.startsWith("/") && root !== "/" && !dotdot(root) && !(home !== "" && inside(home, root))
   const cwdOk = rootOk && inside(cwd, root)
+  // command -v only looks names up; without -v, or with -p, it runs them (issue 26).
+  if (head === "command") return words.length > 2 && words[1] === "-v" && words.slice(2).every((name) => /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/.test(name))
   let i = 1
   if (head === "git") {
     if (words[i] === "--no-pager") i++
@@ -2933,12 +2935,16 @@ const VARIABLE_USE = /\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*)
 // A redirect that stores nothing.
 const QUIET_REDIRECT = /(?:2>&1|[12]?>[ \t]*\/dev\/null)(?=[ \t\n;|&]|$)/y
 
-// The steps of a command as lists of words (TRDD-LHX2GO6B, TRDD-TT0B4V0D): split at ; && || | and line breaks outside quotes, quotes and escapes read as the shell reads them, variables the command itself set to plain text filled in, QUIET_REDIRECT left out. null for everything else: a substitution, another redirect, a heredoc, a glob, a ~, a &, a group, an unknown variable, a comment. WHY its own reader: plainWords guards removals, where a name with a line break or a second step must never pass.
-export function shellSteps(command: string): string[][] | null {
+// The number of lines of one file, as the whole-file read of the owner rules writes it: "$(grep -ac '' FILE)", FILE plain, quoted or a variable. Nothing else in the substitution.
+const LINE_COUNT = /"\$\(grep -ac (?:\x27\x27|"") (?:"\$(?:\{([A-Za-z_][A-Za-z0-9_]*)\}|([A-Za-z_][A-Za-z0-9_]*))"|\x27([^\x27\n]+)\x27|"([^"$`\\!\n]+)"|([A-Za-z0-9_./@%+,:=-]+))\)"(?=[ \t\n;|&]|$)/y
+
+// The steps of a command as lists of words (TRDD-LHX2GO6B, TRDD-TT0B4V0D): split at ; && || | and line breaks outside quotes, quotes and escapes read as the shell reads them, variables the command itself set to plain text filled in, QUIET_REDIRECT left out, a ~/ at the start of a word filled in when home is given, LINE_COUNT read as a number. null for everything else: another substitution, another redirect, a heredoc, a glob, another ~, a &, a group, an unknown variable, a comment. WHY its own reader: plainWords guards removals, where a name with a line break or a second step must never pass.
+export function shellSteps(command: string, home = ""): string[][] | null {
   const text = command.replace(/^[ \t\n]+|[ \t\n]+$/g, "")
   if (text.includes("\0")) return null
   const steps: string[][] = []
   const variables = new Map<string, string>()
+  const counts: string[][] = []
   let words: string[] = []
   let word: string | null = null
   let setting: string | null = null
@@ -2958,7 +2964,7 @@ export function shellSteps(command: string): string[][] | null {
       variables.set(name, done[0] as string)
     } else if (done.length > 0) {
       if ((done[0] === "cd" && !first) || (showsStatus && done[0] !== "echo")) return false
-      steps.push(done)
+      steps.push(done, ...counts.splice(0))
     }
     return true
   }
@@ -2992,6 +2998,26 @@ export function shellSteps(command: string): string[][] | null {
       continue
     }
     if (word === null) {
+      // WHY only the user's own ~/ at the start of a word: ~name is another home folder. It is filled in here, so every later check sees the full path (issue 60).
+      if (c === "~" && next === "/" && PLAIN_WORD.test(home) && home.startsWith("/")) {
+        word = home
+        i++
+        continue
+      }
+      // WHY only as the value of tldr --to: there the number can do no more than end a read, while in a path or a program name it could mean anything (issue 74).
+      if (c === "\"" && words[0] === "tldr" && words.at(-1) === "--to") {
+        LINE_COUNT.lastIndex = i
+        const count = LINE_COUNT.exec(text)
+        if (count !== null) {
+          const counted = count[3] ?? count[4] ?? count[5] ?? variables.get(count[1] ?? count[2] ?? "")
+          if (counted === undefined || counted === "" || counted.startsWith("-")) return null
+          // The file grep reads gets the checks of a step of its own. WHY a dot for the empty pattern: plainWords takes no empty word, and grep reads the same file.
+          counts.push(["grep", "-ac", ".", counted])
+          word = "1"
+          i = LINE_COUNT.lastIndex
+          continue
+        }
+      }
       QUIET_REDIRECT.lastIndex = i
       if (QUIET_REDIRECT.test(text)) {
         i = QUIET_REDIRECT.lastIndex
@@ -3058,7 +3084,13 @@ const FASTEDIT_SWITCHES = new Set(["--delete", "--after-imports", "--force", "--
 export function parseFasteditWrite(command: string): FasteditWrite | null {
   const steps = shellSteps(command)
   const words = steps?.length === 1 ? (steps[0] as string[]) : null
-  if (words === null || words[0] !== "fastedit" || (words[1] !== "edit" && words[1] !== "create")) return null
+  if (words === null || words[0] !== "fastedit") return null
+  // An undo puts back an earlier state of the file, so it is a change of that file like an edit (issue 45).
+  if (words[1] === "undo") {
+    const undone = words[2]
+    return words.length === 3 && undone !== undefined && undone.startsWith("/") && !undone.endsWith("/") && !hasDotComponent(undone) ? { file: undone, textFile: null } : null
+  }
+  if (words[1] !== "edit" && words[1] !== "create") return null
   let file: string | null = null
   let text: string | null = null
   let literal = false
@@ -3083,6 +3115,44 @@ export function parseFasteditWrite(command: string): FasteditWrite | null {
   return { file, textFile: text !== "" && text.length < 1024 && !/[\r\n]/.test(text) ? text : null }
 }
 
+// Three more kinds of step (TRDD-T7GIB2O4, issues 34, 40, 45). Here only the words are read; register.tsx checks the files on disk.
+
+// git add of files named one by one, in the folder git runs in (null: the working folder). WHY no option but --, no folder, no pattern and no pathspec magic (a leading colon): each of them can take in a file the command does not name, such as .env. WHY not git commit: it runs the hooks of the repository, which can be kept outside .git, so Jev judges it.
+export type GitAdd = { folder: string | null; files: string[] }
+export function parseGitAdd(step: string): GitAdd | null {
+  const words = plainWords(step)
+  if (words === null || words[0] !== "git") return null
+  let i = words[1] === "--no-pager" ? 2 : 1
+  let folder: string | null = null
+  if (words[i] === "-C") {
+    folder = words[i + 1] ?? ""
+    if (!folder.startsWith("/") || hasDotComponent(folder)) return null
+    i += 2
+  }
+  if (words[i] !== "add") return null
+  i++
+  if (words[i] === "--") i++
+  const files = words.slice(i)
+  if (files.length === 0 || files.some((file) => /^[-:]|[*?[\]\\]|\/$/.test(file) || hasDotComponent(file))) return null
+  return { folder, files }
+}
+
+// A trddgrep call that reads the cards of a design folder or changes one card (null: the design folder of the working folder). WHY fixed lists: fix can take any file with --path, and index-verify can rebuild a database. An option is a word with no space in it that starts with -, so a line of a card such as "- [x] done" stays text.
+const CARD_VERBS = new Set(["next", "why", "unblocks", "roots", "show", "lint", "validate", "env", "new", "set", "append", "check-box", "move", "edit"])
+const CARD_OPTIONS = new Set(["--create", "--no-bump", "--uncheck", "--at-line", "--expect", "--replace", "--approver", "--reason", "--superseded-by", "--clear-blocker", "--title", "--task-type", "--author", "--assignee", "--column", "--min-approval", "--authority", "--parent", "--npt", "--eht", "--body", "--limit", "--porcelain", "--design-dir"])
+export function parseCardCommand(step: string): { design: string | null } | null {
+  const steps = shellSteps(step)
+  const words = steps?.length === 1 ? (steps[0] as string[]) : null
+  if (words === null || words[0] !== "trddgrep") return null
+  if (words.some((word) => word.startsWith("-") && !/\s/.test(word) && !CARD_OPTIONS.has(word))) return null
+  const at = words.indexOf("--design-dir")
+  if (at !== words.lastIndexOf("--design-dir")) return null
+  const design = at < 0 ? null : (words[at + 1] ?? "")
+  if (design !== null && (!design.startsWith("/") || hasDotComponent(design))) return null
+  const rest = at < 0 ? words.slice(1) : [...words.slice(1, at), ...words.slice(at + 2)]
+  return CARD_VERBS.has(rest[0] ?? "") ? { design } : null
+}
+
 // Whether a file can make the folder it is in a git repository, or set what git runs there (review 2026-12-20, shown by a real run). WHY by name: HEAD, refs, objects and config in any ordinary folder are a repository, and git diff there runs the program its config names; without a HEAD file git sees none. Files under .git are refused by the floors already.
 export function isRepositoryFile(path: string): boolean {
   return /\/(?:HEAD|config(?:\.worktree)?)$/i.test(path)
@@ -3097,8 +3167,8 @@ export function runsTextLater(path: string): boolean {
 
 // A command whose steps are checked one by one (TRDD-TT0B4V0D, issue 26): the project folder a first cd enters, or null, and each step written as one plain command, so that it meets the same checks as a command typed alone. null when shellSteps cannot read it.
 export type Chain = { folder: string | null; steps: string[] }
-export function parseChain(command: string): Chain | null {
-  const steps = shellSteps(command)
+export function parseChain(command: string, home = ""): Chain | null {
+  const steps = shellSteps(command, home)
   const first = steps?.[0]
   if (steps === null || first === undefined) return null
   const written = steps.map((words) => words.map(literalWord).join(" "))

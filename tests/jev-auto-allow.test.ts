@@ -236,7 +236,8 @@ test('with the defaults, a plan gets three feedback answers, then the approval, 
 })
 
 // USER directive 7 (2026-12-06) with the orchestrator corrections: while on, no question or plan waits for the person. Menu 'off' cancels; plan 'off' follows the default path (three feedback answers, then the approval), never refusing forever.
-test("while on, menu 'off' cancels and plan 'off' approves after the feedback answers; nothing reaches the person", async ($, on) => {
+// PRRD G1.1 (owner, 2026-12-22) replaced the part on plan 'off': the plan goes to the user at once (tests/auto-plan.test.ts).
+test("while on, menu 'off' cancels a question, and plan 'off' sends the plan to the user without feedback answers", async ($, on) => {
   let beneathCalls = 0
   on('tool.call', { tool: 'ExitPlanMode' }, () => { beneathCalls += 1; return { deny: 'beneath' } })
   on('tool.call', { tool: 'AskUserQuestion' }, () => { beneathCalls += 1; return { deny: 'beneath' } })
@@ -244,15 +245,12 @@ test("while on, menu 'off' cancels and plan 'off' approves after the feedback an
   on('ui.status', () => ({ value: undefined }))
   on('ui.log', () => ({ value: undefined }))
   mock.store(on, { menuDefault: 'off', planApproval: 'off' })
+  on('state.get', { plugin: 'engine', key: 'mode' }, () => ({ value: { value: 'default', version: 1 } }))
   await $.command.run(slash('on'))
   // Old: passed to the person (next). New: cancelled.
   const menu = await $.tool.call({ tool: 'AskUserQuestion', questions: [{ question: 'Pick one', header: 'Pick', options: [{ label: 'A', description: 'a' }, { label: 'B', description: 'b' }], multiSelect: false }] })
   expect(menu.deny).toContain('menu cancelled')
-  for (const call of [1, 2, 3]) {
-    const feedback = await $.tool.call({ tool: 'ExitPlanMode' })
-    expect([call, feedback.deny]).toEqual([call, PLAN_FEEDBACK])
-  }
-  // Approved like planApproval 'first': the tool runs.
+  // The first call goes on to the plan dialog.
   await $.tool.call({ tool: 'ExitPlanMode' })
   expect(beneathCalls).toBe(1)
 })

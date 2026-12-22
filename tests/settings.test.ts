@@ -688,3 +688,27 @@ test('a key that was valid in between logs its first invalid value again', async
   await $.classic.SessionStart({ source: 'clear' })
   expect(logged.length).toBe(4)
 })
+
+// Owner, 2026-12-22: the status line shows whether the mod is on, whether Jev is used and whether plans are answered automatically.
+test('the status line shows the mod, Jev and the plan setting, follows a change at once, and is empty while the mod is off', async ($, on) => {
+  const shown: (string | undefined)[] = []
+  on('ui.status', (_$, e) => {
+    shown.push(e.text)
+    return { value: undefined }
+  })
+  on('ui.log', () => ({ value: undefined }))
+  on('command.run', () => ({ text: '' }))
+  mock.store(on, { jev: 'off', planApproval: 'first' })
+  const say = async (args: string) => {
+    await $.command.run(slash(args))
+    return shown.at(-1)
+  }
+  expect(await say('jev off')).toBe(undefined)
+  // The switch alone, before any load, has not read the plan setting.
+  expect(await say('plan first')).toBe(undefined)
+  expect(await say('on')).toBe('auto-allow ON | jev OFF | auto-plan ON')
+  expect(await say('jev on')).toBe('auto-allow ON | jev ON | auto-plan ON')
+  expect(await say('plan off')).toBe('auto-allow ON | jev ON | auto-plan OFF')
+  expect(await say('plan second')).toBe('auto-allow ON | jev ON | auto-plan ON')
+  expect(await say('off')).toBe(undefined)
+})

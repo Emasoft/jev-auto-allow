@@ -404,6 +404,17 @@ test("Jev on with the secrets library missing: an unsettled removal is denied, a
   ])
 })
 
+test("Jev is told when the file of another tool is a token file by name (issue 81)", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-write", git: "repo", jev: decide(0.99, 0.01) }, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const flag = async (file_path: string) => {
+    const before = jevCalls(calls).length
+    await $.tool.check({ tool: "Read", input: { file_path } })
+    return /looks like a settings or credential file: (yes|no)/.exec(jevCalls(calls)[before]?.stdin ?? "")?.[1]
+  }
+  expect([await flag(`${HOME}/.docker/config.json`), await flag(`${HOME}/.docker/daemon.json`)]).toEqual(["yes", "no"])
+})
+
 test("a non-Bash ask under Jev on is judged by Jev on metadata only: allow approves, deny denies, unsure takes the yes/no default", async ($, on) => {
   const world: World = { root: "/repo-write", git: "repo", jev: decide(0.99, 0.01) }
   const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })
@@ -1268,6 +1279,7 @@ const fasteditWorld = (): World => {
       "/work/out.md": at("/elsewhere/out.md"),
       "/work/alias.md": at("/work/.husky/pre-commit"),
       "/work/key.md": at("/work/server.key"),
+      "/work/hub.md": at("/work/.docker/config.json"),
       "/work/gone.md": { kind: "file", size: 0, mtimeMs: 0, isLink: true } as never,
     },
   }
@@ -1307,7 +1319,7 @@ everyOneIsJudged("fastedit rule: any other fastedit call is judged by Jev as bef
     // The files that make a folder a git repository or say what git runs there; macOS ignores the case of a name.
     ...["/work/x/HEAD", "/work/x/head", "/work/x.git/config", "/work/x.git/config.worktree"].map(edit),
     // The git folder, files that run on entering a folder, and credentials.
-    ...["/work/.git/config", "/work/.envrc", "/work/.vscode/tasks.json", "/work/.env", "/work/server.key", "/work/key.md"].map(edit),
+    ...["/work/.git/config", "/work/.envrc", "/work/.vscode/tasks.json", "/work/.env", "/work/server.key", "/work/key.md", "/work/hub.md", "/work/.docker/config.json"].map(edit),
     // Text that comes from somewhere else: standard input, a named file, a text that names a file (relative to the working folder or absolute).
     "fastedit create /work/docs/new.md",
     "fastedit create /work/docs/new.md --content -",
@@ -1452,7 +1464,6 @@ everyOneIsJudged("chain rule: any other chain is judged by Jev", chainWorld, () 
     "ls $(pwd); ls /work",
     "ls `pwd`; ls /work",
     "ls /work/*; ls /tmp",
-    "cat ~/x; ls /work",
     "cat \"/work/$?\"; ls /work",
     "cat \x27/work/open; ls /work",
     "cat \"/work/open; ls /work",
@@ -1479,7 +1490,6 @@ everyOneIsJudged("chain rule: any other chain is judged by Jev", chainWorld, () 
     "tldr definition --symbol x --file /work/src/app.ts --output /work/y",
     "tldr body /work/.env",
     "tldr daemon start",
-    "fastedit undo /work/README.md",
     // Steps that depend on what an earlier step makes: a link brought in by a folder copy, a copy into a new folder, the text of a file that is not there yet or lies in the folder entered.
     "cp -R /tmp/demo /tmp/copy; touch /tmp/copy/link/x",
     "mkdir /tmp/new; cp /work/README.md /tmp/new",
@@ -1497,6 +1507,115 @@ test("chain rule: the readers take one fastedit call only, and only an absolute 
   expect(parseFasteditWrite("fastedit edit /work/a.md --lines 1:1 --snippet x; make all")).toBe(null)
   expect(parseChain("cd /work/src && ls \x27a b\x27")).toEqual({ folder: "/work/src", steps: ["ls \x27a b\x27"] })
   expect([parseChain("cd work/src && ls"), parseChain("cd /work/../x && ls")]).toEqual([null, null])
+})
+
+// Six more kinds of step that need no Jev (TRDD-T7GIB2O4; issues 26, 34, 40, 45, 60, 74). Jev refuses every call here too, so an allow can only come from the fixed rule.
+const moreStepsWorld = (): World => {
+  const at = (kind: "file" | "dir", realPath: string, isLink = false) => ({ kind, size: 1, mtimeMs: 0, isLink, realPath })
+  return {
+    root: "/work", git: "repo", jev: refusing,
+    dirs: ["/work/docs", "/work/src", "/work/design", "/work/other", "/elsewhere", "/elsewhere/design"],
+    files: ["/work/README.md", "/work/src/app.ts", "/work/hooks/run.sh", "/work/.env", "/work/server.key", "/work/.docker/config.json", "/elsewhere/a.md", "/work/.husky/pre-commit"],
+    stats: { "/work/link.md": at("file", "/work/.env", true), "/work/alias.md": at("file", "/work/README.md", true), "/work/linked/design": at("dir", "/elsewhere/design"), "/work/odd.md": at("file", "/elsewhere/a.md") },
+  }
+}
+
+test("more steps: the whole-file read, home paths, git add of named files, a card edit, an undo and command -v are allowed without Jev", async ($, on) => {
+  const { calls } = kit(on, moreStepsWorld(), { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  const allowed = [
+    "tldr body /work/README.md --from 1 --to \"$(grep -ac \x27\x27 /work/README.md)\" -f text",
+    "F=/work/README.md; tldr body \"$F\" --from 1 --to \"$(grep -ac \x27\x27 \"$F\")\" -f text",
+    "ls -la ~/.config/app",
+    "cat ~/notes.txt",
+    "stat -c \x27%s\x27 ~/.config/app/x.json",
+    "git add hooks/run.sh",
+    "git -C /work add -- /work/README.md src/app.ts",
+    "trddgrep --design-dir /work/design append ABCD1234 \x27Work log\x27 \x27- [x] done: `x` and $HOME are text\x27 --create",
+    "D=/work/design; trddgrep --design-dir $D set ABCD1234 column dev && git add README.md",
+    "trddgrep next --limit 8",
+    "fastedit undo /work/README.md",
+    "command -v node bun",
+  ]
+  for (const command of allowed) {
+    const before = jevCalls(calls).length
+    expect([command, await behaviorOf($, command), jevCalls(calls).length > before]).toEqual([command, "allow", false])
+  }
+})
+
+everyOneIsJudged("more steps: a near miss of each is judged by Jev", moreStepsWorld, () => {
+  const count = (inner: string) => `tldr body /work/README.md --from 1 --to "$(${inner})" -f text`
+  return [
+    // Another program in the substitution, more than one file, an option, a secret file, a pipe, a place that is not the value of --to.
+    count("cat /work/README.md"),
+    count("grep -ac \x27\x27 /work/README.md; make all"),
+    count("grep -ac \x27\x27 /work/README.md | sh"),
+    count("grep -ac \x27\x27 -r"),
+    count("grep -ac \x27\x27 /work/.env"),
+    count("grep -ac \x27\x27 \"$G\""),
+    count("grep -ac x /work/README.md"),
+    "cat \"/work/$(grep -ac \x27\x27 /work/README.md)\"",
+    "cat \"$(grep -ac \x27\x27 /work/README.md)\"",
+    "tldr body /work/README.md --to $(grep -ac \x27\x27 /work/README.md)",
+    // The home folder is walked, a secret in it, another user, a home path inside a longer word.
+    "ls -laR ~/",
+    "grep -rn word ~/projects",
+    "cat ~/.ssh/id_rsa",
+    "cat ~/.config/gh/hosts.yml",
+    "cat /Users/fixture-user/.docker/config.json",
+    "cat ~root/x",
+    "tldr search word ~/projects",
+    // git add of a secret, a folder, everything, a pattern, a link, a file that is not there, one outside, an option, another repository.
+    "git add .env",
+    "git add server.key",
+    "git add .docker/config.json",
+    "git add README.md .env",
+    "git add .",
+    "git add -A",
+    "git add -f README.md",
+    "git add src",
+    "git add \x27*.md\x27",
+    "git add \x27:/README.md\x27",
+    "git add link.md",
+    "git add alias.md",
+    "git add odd.md",
+    "git add missing.md",
+    "git add ../elsewhere/a.md",
+    "git add",
+    "git -C /elsewhere add a.md",
+    "git commit -m x",
+    "git add README.md && git commit -m x",
+    "git stage README.md",
+    // Cards outside the project or behind a link, a verb or option that is not listed.
+    "trddgrep --design-dir /elsewhere/design append A B C",
+    "trddgrep --design-dir /work/linked/design append A B C",
+    "trddgrep --design-dir design append A B C",
+    "trddgrep --design-dir /work/other append A B C",
+    "trddgrep --design-dir /work/design fix ABCD1234",
+    "trddgrep --design-dir /work/design fix --path /work/README.md",
+    "trddgrep --design-dir /work/design append A B C --path /work/README.md",
+    "trddgrep --design-dir /work/design --design-dir /elsewhere/design append A B C",
+    "trddgrep index-verify --repair",
+    // An undo of a file that runs later, of two files, outside the project.
+    "fastedit undo /work/.husky/pre-commit",
+    "fastedit undo /work/README.md /work/src/app.ts",
+    "fastedit undo /elsewhere/a.md",
+    "fastedit undo README.md",
+    // command that runs its words.
+    "command node",
+    "command -v",
+    "command -p ls /work",
+    "command -v node --x",
+  ]
+})
+
+test("more steps: a card command needs its working folder in the project when it names no design folder", async ($, on) => {
+  const { calls } = kit(on, { ...moreStepsWorld(), cwd: "/elsewhere" }, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  for (const command of ["trddgrep append A B C", "git add a.md"]) {
+    const before = jevCalls(calls).length
+    expect([command, await behaviorOf($, command), jevCalls(calls).length > before]).toEqual([command, "deny", true])
+  }
 })
 
 test("fastedit rule: a file whose real path cannot be read is judged by Jev", async ($, on) => {

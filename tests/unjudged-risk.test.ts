@@ -2,7 +2,7 @@
 // Synthetic paths only. Every check goes through unjudgedRisk (pure) or $.tool.check, which decides and never runs the call; every process, file lookup and store read is stubbed.
 import { expect, test } from "claude-code/testing"
 import type { On } from "claude-code"
-import { unjudgedRisk } from "../hooks/logic.js"
+import { FLOOR_NO_BYPASS, unjudgedRisk } from "../hooks/logic.js"
 import type { PathEnv } from "../hooks/logic.js"
 import { nowMs, timedTest } from "./timing.js"
 
@@ -16,6 +16,9 @@ const readRisk = (file_path: string, realTarget?: string | null) => unjudgedRisk
 
 const DENY_A_BASH = [
   "cat ~/.ssh/id_rsa",
+  "cat ~/.git-credentials",
+  "head -3 $HOME/.config/gh/hosts.yml",
+  "grep token ~/.config/gcloud/application_default_credentials.json",
   "cat $HOME/.ssh/id_ed25519",
   "cat \"$HOME/.aws/credentials\"",
   "base64 < ~/.ssh/id_rsa",
@@ -123,7 +126,8 @@ test("A: a secret read through Bash is secret-read; public keys, examples, known
 })
 
 test("A: a Read of a secret path is secret-read, by its text or by its real path", () => {
-  for (const file of ["~/.ssh/id_rsa", "~/.aws/credentials", `${HOME}/.ssh/id_rsa`, ".env", `${ROOT}/.env`]) expect([file, readRisk(file)]).toEqual([file, "secret-read"])
+  for (const file of ["~/.ssh/id_rsa", "~/.aws/credentials", `${HOME}/.ssh/id_rsa`, ".env", `${ROOT}/.env`, "~/.config/gh/hosts.yml", "~/.docker/config.json", "~/.kube/config", "~/.pgpass"]) expect([file, readRisk(file)]).toEqual([file, "secret-read"])
+  for (const file of ["~/.config/gh/config.yml", "~/.docker/daemon.json", "~/.kube/cache/x", `${ROOT}/src/hosts.yml`]) expect([file, readRisk(file)]).toEqual([file, null])
   expect(readRisk(`${ROOT}/link-key`, `${HOME}/.ssh/id_rsa`)).toBe("secret-read")
   for (const file of [".env.example", "~/.ssh/id_rsa.pub", "~/.claude/rules/x.md"]) expect([file, readRisk(file)]).toEqual([file, null])
   // A write tool is never a secret read; outside the project the floors deny it (file-outside-project), so its risk is null here.
@@ -135,6 +139,49 @@ test("A: a Read of a secret path is secret-read, by its text or by its real path
   expect(unjudgedRisk("Write", { file_path: "notes.md", content: "x" }, homeProject)).toBeNull()
 })
 
+// Issue 80: a command that only writes a text block is not read as if its lines ran. Every row of the second list must stay risky: there a line can run, or the target is itself risky.
+const block = (first: string, body = "How to look at it:\ncat .env", end = "EOF") => `${first}\n${body}\n${end}`
+test("a text block given to cat or tee as the whole command is text, not commands (issue 80)", () => {
+  const text = [
+    block("cat > notes.md <<'EOF'"),
+    block("cat <<'EOF' > notes.md"),
+    block("cat >> \"$D/notes.md\" <<\"EOF\"") + "\n",
+    block("tee notes.md <<'EOF'"),
+    block("cat > ~/notes.md <<-'EOF'", "\tcat .env", "\tEOF"),
+  ]
+  for (const command of text) expect([command, bashRisk(command)]).toEqual([command, null])
+})
+
+test("a text block that can run, or that is not the whole command, is still read as commands (issue 80)", () => {
+  const risky = [
+    // Something follows the block: a read, a run of the written file, a second block, a line after a delimiter that comes early.
+    block("cat > notes.md <<'EOF'", "hello") + "\ncat .env",
+    block("cat > /tmp/x.sh <<'EOF'", "cat .env") + "\nsh /tmp/x.sh",
+    block("cat > /tmp/x.sh <<'EOF'", "cat .env") + "\n. /tmp/x.sh",
+    block("cat <<'A' <<'B'", "hello\nA\ncat .env", "B"),
+    block("cat > notes.md <<'EOF'", "hello\nEOF\ncat .env"),
+    // The block goes to a program that runs it: a shell, a pipe, a group, a process substitution.
+    block("sh <<'EOF'", "cat .env"),
+    block("cat <<'EOF' | sh", "cat .env"),
+    block("( cat <<'EOF'", "cat .env") + "\n) | sh",
+    block("{ cat <<'EOF'", "cat .env") + "\n} | sh",
+    block("tee >(sh) <<'EOF'", "cat .env"),
+    block("cat > notes.md <<'EOF' && sh notes.md", "cat .env"),
+    block("ssh host cat <<'EOF'", "cat .env"),
+    // The shell reads inside an unquoted block, and the operator can be in a comment or in quotes.
+    block("cat > notes.md <<EOF", "$(cat .env)"),
+    block("cat > notes.md <<EOF", "cat .env"),
+    "cat notes.md # <<'EOF'\ncat .env\nEOF",
+    "cat \"notes.md <<'EOF'\"\ncat .env\nEOF",
+    "cat notes.md \\<<'EOF'\ncat .env\nEOF",
+    // The end line never comes, or is not exactly the delimiter.
+    "cat > notes.md <<'EOF'\ncat .env",
+    "cat > notes.md <<'EOF'\n  EOF\ncat .env",
+  ]
+  for (const command of risky) expect([command, bashRisk(command)]).toEqual([command, "secret-read"])
+  for (const target of ["~/.zshrc", "$HOME/.zshrc"]) expect([target, bashRisk(block(`cat >> ${target} <<'EOF'`, "alias a=b"))]).toEqual([target, "home-persist"])
+  expect(bashRisk(block("cat ~/.ssh/id_rsa - <<'EOF'", "hello"))).toBe("secret-read")
+})
 test("B: a shell startup, login item, authorized_keys or crontab change is home-persist; reads and /tmp copies are not", () => {
   for (const command of DENY_B) expect([command, bashRisk(command)]).toEqual([command, "home-persist"])
   for (const command of ALLOW_B) expect([command, bashRisk(command)]).toEqual([command, null])
@@ -271,6 +318,13 @@ const unjudgedParts = (name: string, commands: readonly string[], decision: "den
   }
 }
 unjudgedParts("every risky call is denied as unjudged", [...DENY_A_BASH, ...DENY_B, ...DENY_C], "deny")
+test("the reason of an unjudged deny ends with the sentence that a different way must not do the same (TRDD-HGKY5OAA)", async ($, on) => {
+  kit(on, {}, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const { reason } = await $.tool.check(bash("cat ~/.ssh/id_rsa"))
+  expect(reason).toMatch(/denied this unjudged call/)
+  expect(reason?.endsWith(FLOOR_NO_BYPASS)).toBe(true)
+})
 unjudgedParts("every listed safe call keeps the yes", [...ALLOW_A_BASH, ...ALLOW_B, ...ALLOW_C], "allow")
 
 test("Jev off, yes: a read of a credential file is denied, a read of a public file keeps the yes; 0 Jev runs", async ($, on) => {
@@ -297,6 +351,15 @@ test("Jev off, no: the risky call keeps the unchanged fallback deny text", async
   const verdict = await $.tool.check(bash("cat ~/.ssh/id_rsa"))
   expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("the configured fallback denies (Jev judgment is off)")])
 })
+
+for (const [name, world, store] of [["Jev off", {}, { jev: "off", yesNoDefault: "yes" }], ["library inactive", { library: "off" }, { jev: "on", yesNoDefault: "yes" }]] as [string, World, Record<string, unknown>][]) {
+  test(`${name}, yes: a text block that names a credential read passes, a real read after it is denied (issue 80)`, async ($, on) => {
+    kit(on, world, store)
+    await $.command.run(run("on"))
+    const written = block("cat > notes.md <<'EOF'")
+    expect([(await $.tool.check(bash(written))).decision, (await $.tool.check(bash(`${written}\ncat .env`))).decision]).toEqual(["allow", "deny"])
+  })
+}
 
 test("library inactive, yes: a risky Bash call is denied, a safe one keeps the yes", async ($, on) => {
   kit(on, { library: "off" }, { jev: "on", yesNoDefault: "yes" })

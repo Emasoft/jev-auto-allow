@@ -116,7 +116,7 @@ export const USAGE =
   Object.values(SETTING_SPECS)
     .map(spec => `${spec.command} ${spec.values.join('|')}`)
     .join(', ') +
-  '. With no argument it toggles the switch.'
+  '. With no argument it toggles the switch. plan off leaves the plan decisions to you.'
 
 export type InvalidSetting = { key: SettingKey; raw: unknown }
 
@@ -1779,7 +1779,13 @@ const UNKNOWN_HOME = "/(unknown-home)"
 // A path that holds a secret, by name. WHY separate from SECRET_PATH: the deny must not fire on the public half of a key, on known_hosts or the ssh client config, nor on an example .env, which SECRET_PATH matches on purpose (it only withholds content). The bare folders .aws, .ssh and .gnupg count too (tar of ~/.gnupg/).
 const SECRET_FOLDER = /(^|\/)\.(aws|ssh|gnupg)$/i
 const NOT_SECRET = /\.pub$|(^|\/)\.ssh\/(known_hosts(\.old)?|config)$|(^|\/)\.env\.(example|sample|template|dist)$/i
-const secretPath = (abs: string): boolean => !NOT_SECRET.test(abs) && (SECRET_PATH.test(abs) || SECRET_FOLDER.test(abs))
+// Files that usually store a login token, by name (issue 81). WHY its own list: SECRET_PATH feeds the measured Jev path and pinned evidence, so it is not changed; this one stops a read, a git add or a fastedit change from being allowed without a judge, and marks the file for Jev when another tool names it.
+const TOKEN_FILE = /(^|\/)(\.config\/gh\/hosts\.yml|\.docker\/config\.json|\.kube\/config|\.git-credentials|\.vault-token|\.pgpass|application_default_credentials\.json|access_tokens\.db|credentials\.(db|tfrc\.json))$/i
+const secretPath = (abs: string): boolean => !NOT_SECRET.test(abs) && (SECRET_PATH.test(abs) || SECRET_FOLDER.test(abs) || TOKEN_FILE.test(abs))
+// Whether a path names a key, credential or token file; public keys and examples count too, which is only more cautious.
+export function namesKeyFile(path: string): boolean {
+  return SECRET_PATH.test(path) || TOKEN_FILE.test(path)
+}
 const STARTUP_FILE = /^\/\.(zshrc|zshenv|zprofile|zlogin|zlogout|bashrc|bash_profile|bash_login|bash_logout|profile|inputrc)$|^\/\.config\/fish\/(config\.fish$|conf\.d(\/|$))|^\/Library\/Launch(?:Agents)(\/|$)|^\/\.ssh\/(authorized_keys|rc|config)$/
 const SYSTEM_LAUNCH = /^\/Library\/Launch(Agents|Daemons)(\/|$)/
 const CLAUDE_CONFIG = /^\/\.claude\/(hooks|rules)(\/|$)/
@@ -1960,12 +1966,24 @@ function bashRisk(raw: string, env: PathEnv, home: string, depth: number): Unjud
   return found
 }
 
+// A whole command that is one cat or tee fed a quoted text block, with nothing after the block (issue 80): its first line, else the command unchanged. The lines of such a block are data, so a line "cat .env" in it reads nothing; the first line keeps its checks (what cat reads, where it writes).
+// WHY only the whole command: a later step could run the file the block wrote. WHY only a quoted delimiter: the shell reads $( ) and backticks inside any other block. WHY so few signs on the first line: no ( | & ; for a group, a pipe, a process substitution or a second step, no second <, no # and no backslash, which can turn the operator into text, and a quote only around one word. The block ends at the first line that is exactly the delimiter, as in the shell (<<- drops leading tabs).
+const TEXT_BLOCK = /^[ \t]*(?:cat|tee)(?:[ \t]+(?:"[^"`\\\n(<]*"|[\w.\/~$%+,:@={}>-]+))*[ \t]*<<(-?)[ \t]*(['"])(\w+)\2(?:[ \t]+(?:"[^"`\\\n(<]*"|[\w.\/~$%+,:@={}>-]+))*[ \t]*\n/
+function withoutTextBlock(command: string): string {
+  const opened = TEXT_BLOCK.exec(command)
+  if (opened === null) return command
+  const [first, dash, , delimiter] = opened
+  const lines = command.slice(first.length).split("\n")
+  const end = lines.findIndex((line) => (dash === "-" ? line.replace(/^\t+/, "") : line) === delimiter)
+  return end >= 0 && lines.slice(end + 1).every((line) => line.trim() === "") ? first : command
+}
+
 // The risk of a call the mod would otherwise answer yes without a judge, or null. Pure: register.tsx passes the real path of a non-Bash target (realTarget), as for floor().
 // Bash: a word pass over the command as written and over its flattened copy ($IFS, glued empty substitutions). Other tools: a secret read through a path value (Read, Grep, Glob, NotebookRead, MCP path keys), and for a write tool a home persistence or Claude Code hooks/rules target.
 export function unjudgedRisk(tool: string, input: unknown, env: PathEnv, realTarget?: string | null): UnjudgedRisk | null {
   const home = env.home === "" ? UNKNOWN_HOME : env.home
   if (tool === "Bash") {
-    const raw = String(asRecord(input).command ?? "")
+    const raw = withoutTextBlock(String(asRecord(input).command ?? ""))
     const flat = flattenObfuscation(raw)
     return bashRisk(raw, env, home, 0) ?? (flat === raw ? null : bashRisk(flat, env, home, 0))
   }

@@ -106,9 +106,22 @@ test("a dialog still being judged at the deadline is denied, and its late answer
   expect(((await $.command.run(run("status"))) as { text: string }).text).not.toContain("Write: allow")
 })
 
-test("a plan dialog whose saved-switch read hangs is approved at the deadline, leaving plan mode for default", async ($, on) => {
+// PRRD G1.1 (owner, 2026-12-22): a plan setting that was never read is not taken for ON.
+test("a plan dialog whose saved-switch read hangs goes to the user at the deadline when the plan setting was never read", async ($, on) => {
   const { clock, world } = kit(on)
   await $.command.run(run("on"))
+  world.holdMs = ENGINE_LIMIT_MS + MINUTE
+  const dialog = $.classic.PermissionRequest({ tool_name: "ExitPlanMode", tool_input: { plan: "p" } })
+  await clock.settle()
+  await clock.advance(ENGINE_LIMIT_MS - 1000)
+  expect((await dialog).decision).toBeUndefined()
+  await clock.advance(2 * MINUTE)
+})
+
+test("a plan dialog whose saved-switch read hangs is approved at the deadline with auto-plan known ON, leaving plan mode for default", async ($, on) => {
+  const { clock, world } = kit(on)
+  await $.command.run(run("on"))
+  await $.command.run(run("plan first"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const dialog = $.classic.PermissionRequest({ tool_name: "ExitPlanMode", tool_input: { plan: "p" } })
   await clock.settle()
