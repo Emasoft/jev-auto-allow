@@ -201,7 +201,7 @@ def spell_check(root, names, stopped):
     spell = shutil.which("cspell")
     if not spell:
         sys.exit("cspell is not on PATH, so the spelling check cannot run; " + stopped)
-    # WHY a copy beside the files: the paths the config leaves out count from the folder that holds it.
+    # WHY a copy beside the files: the config allows some words in one file only, by a path that counts from the folder that holds the config.
     config = root / ".cspell.json"
     if root != REPO:
         shutil.copy2(REPO / ".cspell.json", config)

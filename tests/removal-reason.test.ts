@@ -19,6 +19,8 @@ test("a command that only contains a deletion word is told where it stands, with
     [`note() { trddgrep append ABC Notes "$1"; }; note "the word ${R} was refused"`, word(R, "step 3 of 3")],
     [`make a && fastedit edit /p/a.ts --lines 3:4 --snippet "x(\x27${R}dir y\x27)"`, word(R + "dir", "step 2 of 2")],
     [`make a\ncat > /tmp/x/n.sh <<\x27EOF\x27\necho a\n${RF} ~/x\nEOF`, word(R, "a heredoc")],
+    // a form the parser cannot read: it may be harmless, so the delete script alone does not fit
+    [`xyz ${RF} foo`, `jev-auto-allow denied this command: a part of it looks like a deletion in a form its parser does not read, ${REMEDY}`],
     [`python3 -c "import shutil; shutil.${R}tree(\x27x\x27)"`, code],
   ]
   for (const [command, reason] of cases) expect([command, unsettledRemovalReason(command, WHY)]).toEqual([command, reason])
@@ -29,6 +31,7 @@ test("a deletion the parser read keeps the text with the delete script, also bes
     `${R} -f /tmp/x/a.txt && ls -la`,
     `docker exec box ${RF} /data`,
     `${RF} "$X"`,
+    `xyz ${RF} foo; ${R} -f /tmp/x/a.txt`,
     `${R} -f /tmp/x/a.txt; fastedit edit /p/a.ts --lines 3:4 --snippet "run(\x27${RF} ~\x27)"`,
     "make hello",
   ]

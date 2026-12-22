@@ -38,7 +38,8 @@ def setup(root, hook_exit):
     (repo / "hooks" / "a.ts").write_text("export const a = 1\n")
     (repo / "tests" / "a.test.ts").write_text(USED)
     (repo / ".claude-plugin" / "plugin.json").write_text("{\"name\": \"x\"}\n")
-    (repo / ".cspell.json").write_text("{\"version\": \"0.2\"}\n")
+    (repo / ".cspell.json").write_text("{\"version\": \"0.2\", \"overrides\": [{\"filename\": \"hooks/own-words.ts\", \"words\": [\"zqx" + "vkw\"]}]}\n")
+    (repo / "hooks" / "own-words.ts").write_text("export const c = 1 // a zqx" + "vkw word\n")
     # The two config files the type check reads; the real ones name type packages that are not here.
     (repo / ".claude-plugin" / "types").mkdir()
     (repo / ".claude-plugin" / "types" / "tsconfig.json").write_text("{\"compilerOptions\": {\"strict\": true, \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"types\": []}}\n")
@@ -50,7 +51,8 @@ def setup(root, hook_exit):
     git(repo, "commit", "-q", "--no-verify", "-m", "init")
     moddev.REPO = repo
     staged = root / "staged"
-    shutil.copytree(repo, staged, ignore=shutil.ignore_patterns(".git"))
+    # As moddev.py stage does, the copy leaves out the spelling config.
+    shutil.copytree(repo, staged, ignore=shutil.ignore_patterns(".git", ".cspell.json"))
     (staged / ".moddev-base").write_text(git(repo, "rev-parse", "HEAD"))
     return repo, staged
 
@@ -129,6 +131,7 @@ with tempfile.TemporaryDirectory() as tmp:
     (staged / "tests" / "a.test.ts").write_text(USED + "// changed\n")
     if land(staged) != 0:
         bad.append("a clean change did not land")
+    # hooks/own-words.ts holds a word that the config allows in that file only, by a path that counts from the folder of the config.
     if git(repo, "rev-parse", "HEAD~1") != head or git(repo, "status", "--porcelain") != "":
         bad.append("a clean change did not make exactly one commit with a clean tree")
 print("6 scenarios, 17 assertions, {} failed".format(len(bad)))

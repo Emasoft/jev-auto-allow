@@ -293,10 +293,58 @@ function heredocDelimiter(chars: string[] | string, from: number): { word: strin
   return { word, strip, quoted, end: at }
 }
 
+// The index of the ")" that ends the substitution whose text starts at from, read with the shell's quoting, or -1 when that is not certain (TRDD-XMJSUNOJ, issue 87): no end, or a comment, a heredoc or the word case inside, where a quote or a ")" can mean something else. The caller then counts parentheses as before. WHY: counting ended $(echo ")") at the quoted one, and the quoted text after it was read as commands.
+// WHY a limit on nesting: each level is a call of its own, and a command of thousands of nested brackets ran out of stack, which would fail the whole check.
+const SUBSTITUTION_DEPTH_MAX = 20
+function substitutionEnd(chars: string[], from: number, depth = 0): number {
+  if (depth > SUBSTITUTION_DEPTH_MAX) return -1
+  let word = ""
+  for (let i = from; i < chars.length; i++) {
+    const ch = chars[i]!
+    const next = chars[i + 1] ?? ""
+    if (ch === ")") return word === "case" ? -1 : i
+    if (/[\s;&|(){}]/.test(ch) && word === "case") return -1
+    if (ch === "\\") i++
+    else if (ch === "\x27") {
+      const close = chars.indexOf("\x27", i + 1)
+      if (close < 0) return -1
+      i = close
+    } else if (ch === "\x22") {
+      const close = doubleQuoteEnd(chars, i + 1, depth)
+      if (close < 0) return -1
+      i = close
+    } else if (ch === "`" || (ch === "<" && next === "<") || (ch === "$" && next === "\x27") || (ch === "#" && word === "")) return -1
+    else if (ch === "(") {
+      const close = substitutionEnd(chars, i + 1, depth + 1)
+      if (close < 0) return -1
+      i = close
+    }
+    word = /[\s;&|(){}]/.test(ch) ? "" : word + ch
+  }
+  return -1
+}
+// The index of the double quote that ends the text starting at from, or -1; a $( ) inside has quotes of its own.
+function doubleQuoteEnd(chars: string[], from: number, depth: number): number {
+  for (let i = from; i < chars.length; i++) {
+    const ch = chars[i]!
+    if (ch === "\x22") return i
+    if (ch === "`") return -1
+    if (ch === "\\") i++
+    else if (ch === "$" && chars[i + 1] === "(") {
+      const close = substitutionEnd(chars, i + 2, depth + 1)
+      if (close < 0) return -1
+      i = close
+    }
+  }
+  return -1
+}
+
 // Splits at UNQUOTED separators only, so a quoted `rm -rf x` (inside a grep
 // pattern, say) stays one token and is never read as a removal.
 // WHY these rules (TRDD-VBABLM1V): "&" after > or < or before > belongs to a redirect (2>&1, &>f), not a separator; $( ... ) and `...` stay whole so a substitution is never cut into commands; "(" ")" delimit a subshell; an unquoted backslash-newline is a line join; an unquoted "#" at a word start comments out the rest of the line.
 function splitSegments(command: string, docs?: HeredocBody[]): Segment[] {
+  // The last index of a substitution whose end is known (substitutionEnd): up to there every character belongs to the current step.
+  let within = -1
   const out: Segment[] = []
   const chars = [...command]
   let cur = ''
@@ -342,6 +390,10 @@ function splitSegments(command: string, docs?: HeredocBody[]): Segment[] {
       if (ch === '`') tick = false
       continue
     }
+    if (i <= within) {
+      cur += ch
+      continue
+    }
     if (sub > 0) {
       cur += ch
       if (ch === '(') sub++
@@ -366,7 +418,8 @@ function splitSegments(command: string, docs?: HeredocBody[]): Segment[] {
       continue
     }
     if (ch === '$' && next === '(') {
-      sub = 1
+      within = substitutionEnd(chars, i + 2)
+      if (within < 0) sub = 1
       cur += '$('
       i++
       continue
@@ -377,7 +430,8 @@ function splitSegments(command: string, docs?: HeredocBody[]): Segment[] {
     }
     if (ch === '(' && (prev === '<' || prev === '>')) {
       // process substitution: kept whole like $( ... )
-      sub = 1
+      within = substitutionEnd(chars, i + 1)
+      if (within < 0) sub = 1
       cur += ch
       continue
     }
@@ -1834,8 +1888,11 @@ export function parseRemoval(command: string): RmParse {
 // The reason of a refused removal that no fixed rule settles; why says why nothing could judge it, and ends with "and". WHY a second text (owner, 2026-12-15: the wrong remedy is a bug too): when the parser only met a deletion word it could not place, often in the text of a note or an edit, there may be nothing to delete, and a delete script is no help. WHY it names Edit for an existing file: Write replaces the whole file. WHY the sentence about scripts: with Jev off a removal inside a script file is not seen.
 export function unsettledRemovalReason(command: string, why: string): string {
   const parsed = parseRemoval(command)
-  if (parsed.isRemoval || parsed.unreadAt === null) return `jev-auto-allow denied this removal: ${why} its fixed rules cannot settle it. Use the safe-delete script with literal paths for project files.`
-  return `jev-auto-allow denied this command: ${parsed.unreadAt}, ${why} its fixed rules cannot tell whether that deletes something. If nothing is to be deleted, leave that text out of the command: change an existing file with the Edit tool, or write a new text file with the Write tool. Never move a command that deletes into a script. If something is to be deleted, use the safe-delete script with literal paths for project files.`
+  // A part the parser could not read is noted as a removal, to be safe; it may delete nothing, so it gets the second text as well.
+  const formOnly = parsed.isRemoval && parsed.operands.length > 0 && parsed.operands.every((operand) => operand.text.endsWith(UNREAD_FORM))
+  const found = formOnly ? "a part of it looks like a deletion in a form its parser does not read" : parsed.isRemoval ? null : parsed.unreadAt
+  if (found === null) return `jev-auto-allow denied this removal: ${why} its fixed rules cannot settle it. Use the safe-delete script with literal paths for project files.`
+  return `jev-auto-allow denied this command: ${found}, ${why} its fixed rules cannot tell whether that deletes something. If nothing is to be deleted, leave that text out of the command: change an existing file with the Edit tool, or write a new text file with the Write tool. Never move a command that deletes into a script. If something is to be deleted, use the safe-delete script with literal paths for project files.`
 }
 
 // WHY (C1 net, batch 3): true when the command mentions a removal word the parser did not read (see RmParse.unread). Kept next to parseRemoval so register.tsx can ask it in the branch that has no room for a radius: isRemoval || mentionsUnreadRemoval.
