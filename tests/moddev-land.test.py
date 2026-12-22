@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""moddev.py land stops before copying when the staged files hold an unused name, a useless escape or a type error, reports a refused commit without a traceback, and lands a clean change. Run: python3 tests/moddev-land.test.py (needs git, oxlint and tsc)."""
+"""moddev.py land stops before copying when the staged files hold an unused name, a useless escape, an unknown word or a type error, reports a refused commit without a traceback, and lands a clean change. Run: python3 tests/moddev-land.test.py (needs git, oxlint, cspell and tsc)."""
 
 import argparse
 import os
@@ -19,6 +19,7 @@ moddev.run_tests = lambda mod: (1, {})
 USED = "import { a } from \"../hooks/a.js\"\nconsole.log(a)\n"
 BAD_TYPE = "import { a } from \"../hooks/a.js\"\nexport const b: string = a\n"
 USELESS_ESCAPE = "import { a } from \"../hooks/a.js\"\nconsole.log(a, /[\\.]/)\n"
+UNKNOWN_WORD = USED + "// a zqx" + "vkw word\n"
 UNUSED = "import { a } from \"../hooks/a.js\"\nconsole.log(1)\n"
 
 
@@ -37,6 +38,7 @@ def setup(root, hook_exit):
     (repo / "hooks" / "a.ts").write_text("export const a = 1\n")
     (repo / "tests" / "a.test.ts").write_text(USED)
     (repo / ".claude-plugin" / "plugin.json").write_text("{\"name\": \"x\"}\n")
+    (repo / ".cspell.json").write_text("{\"version\": \"0.2\"}\n")
     # The two config files the type check reads; the real ones name type packages that are not here.
     (repo / ".claude-plugin" / "types").mkdir()
     (repo / ".claude-plugin" / "types" / "tsconfig.json").write_text("{\"compilerOptions\": {\"strict\": true, \"module\": \"esnext\", \"moduleResolution\": \"bundler\", \"types\": []}}\n")
@@ -86,6 +88,19 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     repo, staged = setup(Path(tmp), 0)
     head = git(repo, "rev-parse", "HEAD")
+    (staged / "tests" / "a.test.ts").write_text(UNKNOWN_WORD)
+    try:
+        land(staged)
+        bad.append("an unknown word did not stop land")
+    except SystemExit as stop:
+        if "zqx" + "vkw" not in str(stop):
+            bad.append("land stopped for another reason than the unknown word: {}".format(stop))
+    if git(repo, "rev-parse", "HEAD") != head or git(repo, "status", "--porcelain") != "":
+        bad.append("the repository changed although land stopped on an unknown word")
+
+with tempfile.TemporaryDirectory() as tmp:
+    repo, staged = setup(Path(tmp), 0)
+    head = git(repo, "rev-parse", "HEAD")
     (staged / "tests" / "a.test.ts").write_text(BAD_TYPE)
     try:
         land(staged)
@@ -116,7 +131,7 @@ with tempfile.TemporaryDirectory() as tmp:
         bad.append("a clean change did not land")
     if git(repo, "rev-parse", "HEAD~1") != head or git(repo, "status", "--porcelain") != "":
         bad.append("a clean change did not make exactly one commit with a clean tree")
-print("5 scenarios, 14 assertions, {} failed".format(len(bad)))
+print("6 scenarios, 17 assertions, {} failed".format(len(bad)))
 for line in bad:
     print("  " + line)
 sys.exit(1 if bad else 0)

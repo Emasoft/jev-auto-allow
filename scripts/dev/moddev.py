@@ -193,6 +193,23 @@ def lint_staged(staged):
         sys.exit("unused names or useless escapes, which the release validator refuses; nothing copied:\n" + done.stdout + done.stderr)
 
 
+def spell_check(root, names, stopped):
+    """Stop when a file holds a word the release preflight does not know (issue 75).
+
+    WHY: on 2026-12-22 a card id in a landed comment stopped a release at step 8, after 14 minutes of tests; this check takes seconds.
+    """
+    spell = shutil.which("cspell")
+    if not spell:
+        sys.exit("cspell is not on PATH, so the spelling check cannot run; " + stopped)
+    # WHY a copy beside the files: the paths the config leaves out count from the folder that holds it.
+    config = root / ".cspell.json"
+    if root != REPO:
+        shutil.copy2(REPO / ".cspell.json", config)
+    done = subprocess.run([spell, "lint", "--no-progress", "--no-must-find-files", "--root", str(root), "--config", str(config), "--file-list", "stdin"], input="\n".join(str(root / name) for name in names), capture_output=True, text=True)
+    if done.returncode:
+        sys.exit("unknown words, which the release preflight refuses; add them to .cspell.json or fix them; {}:\n{}".format(stopped, done.stdout + done.stderr))
+
+
 def type_check(staged):
     """Stop before anything is copied when the staged hooks or tests have a type error.
 
@@ -224,6 +241,8 @@ def cmd_land(args):
     if moved:
         sys.exit("these files were committed after the copy was staged; stage again, or landing would revert them:\n" + moved)
     lint_staged(Path(args.staged))
+    staged = Path(args.staged).resolve()
+    spell_check(staged, sorted(str(file.relative_to(staged)) for part in ("hooks", "tests") for file in (staged / part).rglob("*") if file.is_file()), "nothing copied")
     type_check(Path(args.staged))
     changed = promote(Path(args.staged), args.tests)
     if changed is None:
@@ -505,6 +524,7 @@ def cmd_release(args):
             sys.exit("{} has uncommitted changes:\n{}".format(label, dirty))
     paths = [".", *(":(exclude)" + name for name in NOT_EXPORTED)]
     names = [n for n in git("ls-files", "-z", "--", *paths).split("\0") if n]
+    spell_check(REPO, names, "nothing exported")
     tar = subprocess.run([exe("git"), "-C", str(REPO), "archive", "--format=tar", "HEAD", "--", *paths], capture_output=True, check=True).stdout
     git("rm", "-r", "-q", "--ignore-unmatch", "--", ".", repo=clone)
     subprocess.run([exe("tar"), "-x", "-C", str(clone)], input=tar, check=True)

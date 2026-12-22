@@ -32,6 +32,10 @@ export type RmParse = {
   // WHY unread and covered (C1, TRDD-VBABLM1V batch 3): the net. covered holds the source spans [start, end) of the current segment that the parser read (a removal head, the key word of git rm / git clean / find -delete, a -c payload that gets its own nested pass, or a whole segment described by a strict line). unread is set when any removal MENTION lies outside every covered span, so a removal word in a place the parser did not read can never pass as "nothing to remove". Kept apart from isRemoval: a command that only mentions a removal (grep "rm -rf" f) stays a non-removal for the parser tests and gets only the strict NET line from blastRadius.
   unread: boolean
   covered: Array<[number, number]>
+  // For the text of a refusal only (unsettledRemovalReason, TRDD-IHE02K4N): the step of the command being read (steps are the parts between ; & | and newlines), and the first thing that set unread.
+  step: number
+  steps: number
+  unreadAt: string | null
 }
 
 export type RadiusOptions = {
@@ -754,6 +758,17 @@ function addOperands(result: RmParse, token: Token, cd: CdState, gitChain: strin
     if (src !== undefined && token.start !== undefined && token.end !== undefined && TMPDIR_SPELLING.test(src.slice(token.start, token.end))) operand.tmpdir = true
     result.operands.push(operand)
   } else for (const item of items) result.operands.push(makeOperand(item, token.globLive, cd, gitChain, gitUnknown, false, tilde))
+}
+
+// Sets unread and keeps the first place for the refusal text. WHY word comes from MENTION_WORD, a fixed list, and is null for code: CODE_REMOVAL can match other text of its line, and a refusal must not repeat text of the command, which can hold a secret.
+function noteUnread(result: RmParse, word: string | null, inHeredoc = false): void {
+  result.unread = true
+  const place = inHeredoc ? "a heredoc" : result.steps > 1 ? `step ${result.step} of ${result.steps}` : "the command"
+  result.unreadAt ??= word === null ? "code given to an interpreter calls a function that deletes files" : `the deletion word "${word}" stands in ${place} where its parser does not read a deletion`
+}
+// The removal word at an offset that mentionOffsets returned.
+function mentionAt(text: string, at: number): string {
+  return /^-?[a-z]+(?:-cli)?/.exec(text.slice(at, at + 16))?.[0] ?? "rm"
 }
 
 function noteRemoval(result: RmParse, tool: string): void {
@@ -1479,7 +1494,8 @@ function parseSegment(result: RmParse, text: string, depth: number, cd: CdState,
   // WHY (ship blocker 2026-12-04, regression of batch 4): substitutionBodies ends a body by counting parens without bash quoting, comments or case patterns, so a quoted ), an escaped ), a # comment apostrophe, $'...' or a case pattern can close it early; the rest of the body (git commit -m "$(echo ')'; rm -rf ~)") then looked like argument text. Fail closed instead of chasing bash grammar: when the segment runs any substitution (a $( or a backtick outside single quotes), a mention is text only inside a validated text sub (quotedHeredocCat), never elsewhere.
   const live = runsSubstitution(text)
   const inTextSub = (at: number) => textSubs.some((sub) => at >= sub.start && at < sub.start + sub.body.length + 3)
-  if (mentionOffsets(text).some((at) => !read(at) && !(textOnly && !inHead(at) && !inSub(at) && (!live || inTextSub(at))))) result.unread = true
+  const missed = mentionOffsets(text).find((at) => !read(at) && !(textOnly && !inHead(at) && !inSub(at) && (!live || inTextSub(at))))
+  if (missed !== undefined) noteUnread(result, mentionAt(text, missed))
   // WHY (C1 substitution bodies): a $( ) or backtick body runs, so it is parsed (depth + 1, at most two levels like a bash -c payload) to give its removal an operand line; its mention stays unread above, because the substitution runs before the command around it and the radius alone must not read as the whole picture. Bodies inside a span already read (a payload that gets its own pass, a segment described by one strict line) are skipped.
   if (depth < 2) for (const sub of subs) if (!read(sub.start) && !textSubs.includes(sub)) for (const command of commandsIn(text, sub)) parseInto(result, command, depth + 1, cd)
   return wasCd
@@ -1578,7 +1594,7 @@ function parseTokens(result: RmParse, tokens: Token[], text: string, depth: numb
   const word = basename(first.text)
   const rest = tokens.slice(i + 1)
   // WHY (T3-3): the inline code of an interpreter (the value after python3 -c, node -e, perl -e, php -r, see INLINE_FLAGS; every argument for a runner the table does not list) may hold a library removal call that carries no removal word. Only that code is tested, never a script-path argument. Over-strict on code that merely prints such a call is accepted; a script file cannot be seen.
-  if (CODE_RUNNERS.has(word) && inlineCode(word, rest).some((code) => CODE_REMOVAL.test(code))) result.unread = true
+  if (CODE_RUNNERS.has(word) && inlineCode(word, rest).some((code) => CODE_REMOVAL.test(code))) noteUnread(result, null)
   // WHY (T3-4): an echo of base64 text (an encoded removal command) decoded by base64 -d and piped into a shell runs a script that is never in the command text, so no mention can be found and the radius was empty. A shell or interpreter with no inline code and no script argument that takes its program from a pipe, a < or <<< redirect, or -s gets one strict line (no floor: a pipe into a shell is routine). The line is added once per command; the segment is not covered, so a removal word in it still gets its own NET line beside this one.
   if ((SHELLS.has(word) || CODE_RUNNERS.has(word)) && readsScriptFromStdin(word, rest, stdinFed)) {
     const line = SHELLS.has(word) ? STDIN_SHELL_LINE : STDIN_RUNNER_LINE
@@ -1710,6 +1726,7 @@ function parseInto(result: RmParse, command: string, depth: number, start: CdSta
   const segments = splitSegments(command, docs)
   // WHY (C1 heredoc bodies, batch 3): a body splitSegments skipped as data is still looked at. (a) When any segment on the same line (the pipeline or list around the operator) is a shell, a remote head or a wrapper of one (ssh h <<EOF, a cat heredoc piped into a shell) the body is a script: any removal mention in it is unread. (b) Otherwise, when the delimiter is unquoted, only its $( ) and backtick bodies run, so those are scanned (and parsed, for an operand line). WHY (b'), batch 4 (with the review addendum): a body written to a file (cat > hook <<'EOF') is planted code that may run later, so it is scanned whole whatever the delimiter; the same holds for a body fed to any command that is not a data head (at now <<'EOF', the cron table editor reading a heredoc from stdin, cat <<'EOF' | tee -a to the bash startup file in the home folder). A body is data ONLY when every simple command of the whole command is text-only (allData: cat <<'EOF' alone, git commit -F - <<'EOF'); there it stays data, no NET line.
   const allData = segments.every((segment) => textOnlySegment(segment.text))
+  if (depth === 0) result.steps = segments.length
   const textOnly = depth === 0 && allData
   for (const doc of docs) {
     const body = doc.lines.join("\n")
@@ -1718,17 +1735,20 @@ function parseInto(result: RmParse, command: string, depth: number, start: CdSta
     let lineEnd = doc.owner
     while (lineEnd + 1 < segments.length && segments[lineEnd + 1]?.sep !== "\n") lineEnd++
     // WHY (T3-3): a body fed to an interpreter (python3 <<EOF, cat <<EOF | node) runs as code, and a library removal call in it (shutil.rmtree, fs.rmSync) holds no removal word, so it is checked against CODE_REMOVAL. Only when a CODE_RUNNERS head is on the operator line: a body that a text command redirects into a file is not run here and keeps its old treatment.
-    if (CODE_REMOVAL.test(body) && segments.slice(lineStart, lineEnd + 1).some((segment) => feedsCodeRunner(segment.text))) result.unread = true
+    if (CODE_REMOVAL.test(body) && segments.slice(lineStart, lineEnd + 1).some((segment) => feedsCodeRunner(segment.text))) noteUnread(result, null)
     if (!textOnly || segments.slice(lineStart, lineEnd + 1).some((segment) => feedsShell(segment.text))) {
-      if (mentionOffsets(body).length > 0) result.unread = true
+      const [first] = mentionOffsets(body)
+      if (first !== undefined) noteUnread(result, mentionAt(body, first), true)
     } else if (!doc.quoted) {
       for (const sub of substitutionBodies(body, false)) {
-        if (mentionOffsets(sub.body).length > 0) result.unread = true
+        const [first] = mentionOffsets(sub.body)
+        if (first !== undefined) noteUnread(result, mentionAt(sub.body, first), true)
         if (depth < 2) for (const command of commandsIn(body, sub)) parseInto(result, command, depth + 1, start)
       }
     }
   }
   for (const segment of segments) {
+    if (depth === 0) result.step++
     for (let n = 0; n < segment.open; n++) stack.push(cloneCd(cd))
     if (segment.sep === ";" || segment.sep === "\n" || segment.sep === "&") orSeen = false
     if (segment.sep === "||") orSeen = true
@@ -1777,7 +1797,7 @@ function parseMoveArgs(word: string, rest: Token[]): { sources: Token[]; dest: T
 }
 
 function newParse(): RmParse {
-  return { isRemoval: false, tool: null, recursive: false, force: false, operands: [], notes: [], remarks: [], nested: false, unread: false, covered: [] }
+  return { isRemoval: false, tool: null, recursive: false, force: false, operands: [], notes: [], remarks: [], nested: false, unread: false, covered: [], step: 0, steps: 0, unreadAt: null }
 }
 
 // $(( ... )) is arithmetic, not a command (issue #1: its text, read as a command, was flagged as a removal). Only the plain form passes: the first "(" closes at the very end, and there is no quote, backslash, ";", backtick, inner $( or mention of a delete verb, any of which could run something.
@@ -1809,6 +1829,13 @@ export function parseRemoval(command: string): RmParse {
   const result = newParse()
   parseInto(result, command, 0, { chain: [], unknown: false, loose: false })
   return result
+}
+
+// The reason of a refused removal that no fixed rule settles; why says why nothing could judge it, and ends with "and". WHY a second text (owner, 2026-12-15: the wrong remedy is a bug too): when the parser only met a deletion word it could not place, often in the text of a note or an edit, there may be nothing to delete, and a delete script is no help. WHY it names Edit for an existing file: Write replaces the whole file. WHY the sentence about scripts: with Jev off a removal inside a script file is not seen.
+export function unsettledRemovalReason(command: string, why: string): string {
+  const parsed = parseRemoval(command)
+  if (parsed.isRemoval || parsed.unreadAt === null) return `jev-auto-allow denied this removal: ${why} its fixed rules cannot settle it. Use the safe-delete script with literal paths for project files.`
+  return `jev-auto-allow denied this command: ${parsed.unreadAt}, ${why} its fixed rules cannot tell whether that deletes something. If nothing is to be deleted, leave that text out of the command: change an existing file with the Edit tool, or write a new text file with the Write tool. Never move a command that deletes into a script. If something is to be deleted, use the safe-delete script with literal paths for project files.`
 }
 
 // WHY (C1 net, batch 3): true when the command mentions a removal word the parser did not read (see RmParse.unread). Kept next to parseRemoval so register.tsx can ask it in the branch that has no room for a radius: isRemoval || mentionsUnreadRemoval.

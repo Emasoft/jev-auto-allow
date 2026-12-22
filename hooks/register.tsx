@@ -68,6 +68,7 @@ import {
   nearUnder,
   newestSemver,
   parseRemoval,
+  unsettledRemovalReason,
   parseChain,
   parseFasteditWrite,
   parseCardCommand,
@@ -1399,7 +1400,7 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
     if (state.settings.jev === "off") {
       // WHY deny and not the fallback: with Jev off nothing can judge what else a removal command does (directive 4), so a yes fallback must not approve it; and USER 2026-12-06 rules out leaving it to the person.
       if (policy.removal) {
-        return { decision: "deny", reason: "jev-auto-allow denied this removal: Jev judgment is off and its fixed rules cannot settle it. Use the safe-delete script with literal paths for project files." }
+        return { decision: "deny", reason: unsettledRemovalReason(command, "Jev judgment is off and") }
       }
       return unjudgedGuard($, context, floor.env, await fallbackAnswer($, state.settings.yesNoDefault))
     }
@@ -1410,7 +1411,7 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
     const judged = await judgeCommand($, command, floor.env, policy.nothingLost === true)
     // WHY before the fallbackLoggedAtom reset below: an inactive ask is no Jev answer, so the once-per-change note must not be re-armed by it (else it would log on every ask).
     // WHY an answer and never null (owner IRON RULE 2026-12-09: with or without Jev the mod answers every ask so the agent continues): the secrets library is unusable, so Jev is not asked; the ask gets the same answer as with Jev off, see inactiveAnswer.
-    if (judged.kind === "inactive") return unjudgedGuard($, context, floor.env, await inactiveAnswer($, policy.removal, state.settings.yesNoDefault, judged.why))
+    if (judged.kind === "inactive") return unjudgedGuard($, context, floor.env, await inactiveAnswer($, command, policy.removal, state.settings.yesNoDefault, judged.why))
     if (judged.kind !== "abstain") await update($, fallbackLoggedAtom, () => null)
     // WHY an abstain denies: USER 2026-12-06 ("it should simply answer no"), when neither the rules nor Jev can decide. The why names the cause and a remedy Claude can act on.
     // WHY an abstain never asks the person (owner 2026-12-20, verbatim: "when it is enabled, i should never see any prompt or ask! otherwise its a failure!"; it withdraws the 2026-12-19 answer that asked a person who had typed, card JNRGTSQH, and restores the iron rule of 2026-12-09: the mod answers every ask so the agent continues). An unsure, failed or secret-holding Jev answer therefore denies with the why. Fewer such denials come from the fixed allows and the Jev calibration, never from showing a dialog.
@@ -1449,10 +1450,10 @@ async function fallbackAnswer($: EngineInterface, answer: "yes" | "no"): Promise
 
 
 // The answer of a Bash ask whose Jev check is inactive because the secrets library is unusable (owner 2026-12-09 "library, no mod. it simply deactivate itself"; owner IRON RULE 2026-12-09: the mod answers every ask, with or without Jev). It is the Jev-off Bash answer: a removal the fixed rules could not settle is denied with the safe-delete remedy, any other command gets the configured yes/no default. Never null, never the host prompt. WHY its own note and reasons and not fallbackAnswer's: "Jev judgment is off" would be false here. The note is the library reason mapped to fixed phrases (libraryWhyShort), once per change.
-async function inactiveAnswer($: EngineInterface, removal: boolean, answer: "yes" | "no", why: string): Promise<{ decision: "allow" | "deny"; reason?: string }> {
+async function inactiveAnswer($: EngineInterface, command: string, removal: boolean, answer: "yes" | "no", why: string): Promise<{ decision: "allow" | "deny"; reason?: string }> {
   if (removal) {
     await logFallbackOnce($, jevInactiveText(why, "denying this removal, which its fixed rules cannot settle"))
-    return { decision: "deny", reason: "jev-auto-allow denied this removal: the secrets library is unavailable, so Jev was not asked, and its fixed rules cannot settle it. Use the safe-delete script with literal paths for project files." }
+    return { decision: "deny", reason: unsettledRemovalReason(command, "the secrets library is unavailable, so Jev was not asked, and") }
   }
   await logFallbackOnce($, jevInactiveText(why, `answering the configured fallback (${answer})`))
   return answer === "yes" ? { decision: "allow" } : { decision: "deny", reason: "the configured fallback denies (the secrets library is unavailable, so Jev was not asked)" }

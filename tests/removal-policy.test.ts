@@ -382,6 +382,9 @@ test("Jev off: an unsettled removal is denied even under yes; a plain command ge
   // Directive 5 (USER 2026-12-06): an unsettled removal with Jev off is denied with a reason, never the person.
   const compound = await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt && ls -la"))
   expect([compound.decision, compound.reason]).toEqual(["deny", expect.stringContaining("Jev judgment is off and its fixed rules cannot settle it")])
+  // TRDD-IHE02K4N: a command that only contains a deletion word gets a text that fits, not the delete script alone.
+  const wordOnly = await $.tool.check(bash("fastedit edit /repo/a.ts --lines 1:1 --snippet \x27run(\"" + REMOVAL + " /x\")\x27"))
+  expect([wordOnly.decision, wordOnly.reason]).toEqual(["deny", expect.stringContaining("Jev judgment is off and its fixed rules cannot tell whether that deletes something")])
   expect((await $.tool.check(bash("rm -rf \"$X\""))).decision).toBe("deny")
   expect((await $.tool.check(bash("make hello"))).decision).toBe("allow")
   expect(jevCalls(calls)).toEqual([])
@@ -394,6 +397,9 @@ test("Jev on with the secrets library missing: an unsettled removal is denied, a
   const compound = await $.tool.check(bash("rm -f /private/tmp/fixture/a.txt && ls -la"))
   expect([compound.decision, compound.reason]).toEqual(["deny", expect.stringContaining("the secrets library is unavailable, so Jev was not asked, and its fixed rules cannot settle it")])
   expect(compound.reason).toContain("safe-delete")
+  // TRDD-IHE02K4N: a command that only contains a deletion word gets a text that fits, not the delete script alone.
+  const wordOnly = await $.tool.check(bash("fastedit edit /repo/a.ts --lines 1:1 --snippet \x27run(\"" + REMOVAL + " /x\")\x27"))
+  expect([wordOnly.decision, wordOnly.reason]).toEqual(["deny", expect.stringContaining("the secrets library is unavailable, so Jev was not asked, and its fixed rules cannot tell whether that deletes something")])
   const plain = await $.tool.check(bash("make hello"))
   expect(plain.decision).toBe("allow")
   await $.tool.check(bash("make hello /tmp"))
