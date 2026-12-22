@@ -1206,11 +1206,12 @@ function pushReads(command: string, text: string): string | null {
   if (inlineAliasRuns(text) || configBeforePush(joined)) return "push-exec"
   if (remoteBeforePush(joined)) return "push-url"
   const reads = command.match(PUSH_HEADS) === null ? [command, joined] : [command, joined, text.replace(/["'\\]/g, "")]
-  for (const read of reads) {
+  // WHY a Set, and whole only when it differs (TRDD-ZUMDY9MI): with no quotes the reads are the same text, and testing it up to six times made a long command slow. Same answers: a floor depends on its text alone.
+  for (const read of new Set(reads)) {
     const whole = withoutInterruptions(read)
     const heads = read.match(PUSH_HEADS) ?? whole.match(PUSH_HEADS)
     if (heads === null) continue
-    for (const [name, floorRe] of BASH_FLOORS) if ((name === "force-push" || name.startsWith("push-")) && (floorRe.test(read) || floorRe.test(whole))) return name
+    for (const [name, floorRe] of BASH_FLOORS) if ((name === "force-push" || name.startsWith("push-")) && (floorRe.test(read) || (whole !== read && floorRe.test(whole)))) return name
     if (hasDangerousOverride(heads, text, joined)) return "push-exec"
   }
   return null

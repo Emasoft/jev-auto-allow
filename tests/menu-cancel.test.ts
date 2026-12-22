@@ -137,7 +137,7 @@ test("while on, a tool whose name only resembles the menu tool is not cancelled"
 
 for (const last of ["on", "off"] as const) {
   test(`a menu call whose saved-switch read hangs is answered at the store-read bound, last known ${last}`, async ($, on) => {
-    // TRDD-6TKUAWVQ: the hung read throws at 2 minutes and the switch comes from this session copy, so the answer comes then, not at the 18-minute deadline.
+    // TRDD-6TKUAWVQ: the hung read throws at 2 minutes and the switch is the last value read, so the answer comes then, not at the 18-minute deadline.
     const clock = mock.clock(on)
     const kit = world(on, (ms) => clock.sleep(ms))
     await $.command.run(slash("on"))
@@ -157,11 +157,10 @@ for (const last of ["on", "off"] as const) {
 }
 
 test("a menu call whose switch reads hang past the deadline is cancelled at the deadline when the mod was last on", async ($, on) => {
-  // The saved-switch read is held past the store-read bound, and this session copy, read next, never answers: only the 18-minute deadline can answer, from the last known switch.
+  // The saved switch is read, and this session copy, read next to compare, never answers: only the 18-minute deadline can answer, from the last known switch.
   const clock = mock.clock(on)
-  const kit = world(on, (ms) => clock.sleep(ms))
+  const kit = world(on)
   await $.command.run(slash("on"))
-  kit.holdMs = ENGINE_LIMIT_MS + MINUTE
   kit.hangState = true
   const call = $.tool.call(MENU_CALL)
   await clock.settle()

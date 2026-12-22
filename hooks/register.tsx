@@ -204,6 +204,21 @@ async function readStore($: EngineInterface, key: string, bounded = true): Promi
   return run.value
 }
 
+// WHY a failed read is tried again: owner, 2026-11-30, verbatim (TRDD-VBABLM1V): "the failed read must simply retried. it must work in some way after many attempts." WHY about 2 seconds in all: a file another session is just writing is readable again within that, and the ask waits for it. WHY a hung read is not: it already took its 2 minutes (STORE_READ_TIMEOUT_MS). The load at each turn start needs no retry, the next turn loads again.
+const STORE_READ_WAITS_MS = [50, 150, 300, 600, 900]
+async function readWithRetries<T>($: EngineInterface, readOnce: () => Promise<T>): Promise<T> {
+  for (let tries = 0; ; tries++) {
+    try {
+      return await readOnce()
+    } catch (error) {
+      const wait = STORE_READ_WAITS_MS[tries]
+      if (wait === undefined || error instanceof StoreReadHung) throw error
+      // With no clock the next try simply comes at once.
+      await $.clock.sleep(wait).catch(() => undefined)
+    }
+  }
+}
+
 // The saved switch. The store is the source every session shares, so its value always becomes the last known one.
 async function readSavedSwitch($: EngineInterface, bounded = true): Promise<boolean> {
   const on = ((await readStore($, SWITCH_KEY, bounded)) ?? false) === true
@@ -231,17 +246,15 @@ async function isOnNow($: EngineInterface, bounded = true): Promise<boolean> {
 }
 
 const MENU_NOTHING_TO_PICK = 'jev-auto-allow: menu cancelled (no option could be picked automatically; while jev-auto-allow is on no question waits for the person)'
-// The switch the decisions follow: the saved one, which every session shares; this session's copy only when the store cannot be read.
+// The switch the decisions follow: the saved one, which every session shares; when the store cannot be read, the last value read from it, and this session's copy only when there is none.
 // WHY the store first (live test of 2026-12-06, USER directive 7): a session whose copy said off met an on saved by another session only at its next turn, so its ask waited for an absent person.
 async function switchIsOn($: EngineInterface, bounded = true): Promise<boolean> {
   let on: boolean
   try {
-    on = await readSavedSwitch($, bounded)
+    on = await readWithRetries($, () => readSavedSwitch($, bounded))
   } catch {
-    on = await read($, switchAtom)
-    // WHY an on value is noted only when nothing is known: this copy can lag the store within a turn, and must not overwrite an off read there.
-    if (!on || (await lastKnownSwitch($)) === null) await noteSwitch($, on)
-    return on
+    // WHY the last value read comes first, and the copy is never noted as read (TRDD-J1L4AVFI, issue 79): the copy can lag the store, and one failed read with a copy that said off left a question to an absent person while the saved switch was on.
+    return (await lastKnownSwitch($)) ?? (await read($, switchAtom))
   }
   try {
     if ((await read($, switchAtom)) !== on) await applyEnabled($, on)
@@ -416,24 +429,18 @@ type AskContext = {
 // absent key, a hand-edited "maybe" and an exact "off" are indistinguishable.
 // decideAsk must tell them apart (an exact saved choice is what authorizes a
 // decision; the others abstain), so the untouched store value rides along.
-//
-// WHY a failed read is tried again: owner, 2026-11-30, verbatim (TRDD-VBABLM1V): "the failed read must simply retried. it must work in some way after many attempts." WHY about 2 seconds in all: a file another session is just writing is readable again within that, and the ask waits for it. WHY a hung read is not: it already took its 2 minutes (STORE_READ_TIMEOUT_MS). The load at each turn start needs no retry, the next turn loads again.
-const STORE_READ_WAITS_MS = [50, 150, 300, 600, 900]
 async function readDecisionState($: EngineInterface, bounded = true): Promise<{ enabled: boolean; settings: Settings; rawJev: unknown } | null> {
-  for (let tries = 0; ; tries++) {
-    try {
+  try {
+    return await readWithRetries($, async () => {
       const enabled = await readSavedSwitch($, bounded)
       const raw: Partial<Record<SettingKey, unknown>> = {}
       for (const key of SETTING_KEYS) raw[key] = await readStore($, key, bounded)
       const { settings } = parseSettings(raw)
       lastAutoPlan = settings.planApproval !== "off"
       return { enabled, settings, rawJev: raw.jev }
-    } catch (error) {
-      const wait = STORE_READ_WAITS_MS[tries]
-      if (wait === undefined || error instanceof StoreReadHung) return null
-      // With no clock the next try simply comes at once.
-      await $.clock.sleep(wait).catch(() => undefined)
-    }
+    })
+  } catch {
+    return null
   }
 }
 

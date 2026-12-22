@@ -17,14 +17,15 @@ const write = { file_path: "/work/a.md", content: "x" }
 const DECISION_FAILED = /^jev-auto-allow could not evaluate this call \(an internal error\)/
 
 // Jev off with the yes fallback, so a Write ask that is judged in time is allowed without a Jev process.
-// holdMs: the next read of holdKey (the saved switch unless a test names another key) waits this long on the mocked clock. failKey: the next read of this key fails, before any hold. chainFails: the check beneath throws. hang: every read of any key from then on never settles.
+// holdMs: the next read of holdKey (the saved switch unless a test names another key) waits this long on the mocked clock. failKey: the next failCount reads of this key fail, before any hold. dialog: the permission dialog hook beneath. chainFails: the check beneath throws. hang: every read of any key from then on never settles.
 function kit(on: On) {
   const clock = mock.clock(on)
-  const world = { verdict: "ask" as "ask" | "allow" | "deny", holdKey: "enabled", holdMs: 0, failKey: "", chainFails: false, hang: false, logs: [] as string[] }
+  const world = { verdict: "ask" as "ask" | "allow" | "deny", holdKey: "enabled", holdMs: 0, failKey: "", failCount: 1, dialog: async (): Promise<object> => ({}), chainFails: false, hang: false, logs: [] as string[] }
   const saved = new Map<string, unknown>([["enabled", true], ["yesNoDefault", "yes"], ["jev", "off"]])
   on("store.get", async (_$, e) => {
     if (e.key === world.failKey) {
-      world.failKey = ""
+      world.failCount -= 1
+      if (world.failCount <= 0) world.failKey = ""
       return { deny: "store unreadable" }
     }
     if (world.hang) await new Promise<never>(() => {})
@@ -43,7 +44,7 @@ function kit(on: On) {
     if (world.chainFails) throw new Error("the check beneath failed")
     return { decision: world.verdict, reason: "no rule" }
   })
-  on("classic.PermissionRequest", () => ({}))
+  on("classic.PermissionRequest", () => world.dialog())
   on("command.run", () => ({ text: "" }))
   on("ui.status", () => ({ value: undefined }))
   on("ui.log", (_$, e) => {
@@ -218,11 +219,44 @@ test("at the store-read bound an MCP form and a question go on unanswered when t
   await clock.advance(ENGINE_LIMIT_MS)
 })
 
-// TRDD-C4VOGDWG: a dialog hook that threw is answered by its .catch, whose $ calls carry no time limit, so the .catch must not read the saved switch from the store: here the first read of it fails, the hook throws, and every later read hangs.
+// TRDD-C4VOGDWG: a dialog hook that threw is answered by its .catch, whose $ calls carry no time limit, so the .catch must not read the saved switch from the store: here the dialog goes on while the mod is off, the mod is turned on, the hook beneath fails, and every later read of the saved switch hangs.
 test("a dialog whose hook threw is denied by its .catch from the last known switch, without waiting on a hung store", async ($, on) => {
   const { clock, world } = kit(on)
+  let release: () => void = () => {}
+  const gate = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  world.dialog = async () => {
+    await gate
+    throw new Error("the dialog hook beneath failed")
+  }
+  // WHY this write fails: a hook in flight reads $.state as it was when it started, so only the module copy can tell it that the mod was turned on meanwhile (as in the MCP form test below).
+  let unwritable = false
+  on("state.set", (_$, e, next) => (unwritable && e.key === "lastSwitch" ? { deny: "state unwritable" } : next(e)))
+  await $.command.run(run("off"))
+  let answered = false
+  const dialog = $.classic.PermissionRequest({ tool_name: "Write", tool_input: write }).then((result) => {
+    answered = true
+    return result
+  })
+  await clock.settle()
+  expect(answered).toBe(false)
+  unwritable = true
+  await $.command.run(run("on"))
+  world.holdMs = ENGINE_LIMIT_MS + MINUTE
+  release()
+  await clock.settle()
+  expect(answered).toBe(true)
+  const message = ((await dialog).decision as { behavior?: string; message?: string } | undefined) ?? {}
+  expect([message.behavior, DECISION_FAILED.test(message.message ?? ""), message.message?.endsWith(DENY_NUDGE)]).toEqual(["deny", true, true])
+  // Not the deadline: the hook failed long before it.
+  expect(clock.now()).toBeLessThan(MINUTE)
+})
+
+// TRDD-J1L4AVFI: the retry has a price. One failed read of the saved switch, then a store that hangs, with the copy in $.state unreadable too: before the retry the dialog was denied at once; now the second read waits, unbounded on this path (TRDD-6TKUAWVQ), and the 18-minute deadline denies.
+test("a dialog whose first switch read fails and whose next one hangs is denied at the 18-minute deadline, never left to the person", async ($, on) => {
+  const { clock, world } = kit(on)
   let failing = false
-  // The fallback copy of the switch in $.state fails too, so the hook throws instead of answering from it.
   on("state.get", (_$, e, next) => (failing && e.key === "enabled" ? { deny: "state unreadable" } : next(e)))
   await $.command.run(run("on"))
   failing = true
@@ -234,11 +268,15 @@ test("a dialog whose hook threw is denied by its .catch from the last known swit
     return result
   })
   await clock.settle()
+  await clock.advance(17 * MINUTE)
+  await clock.settle()
+  expect(answered).toBe(false)
+  await clock.advance(MINUTE)
+  await clock.settle()
   expect(answered).toBe(true)
   const message = ((await dialog).decision as { behavior?: string; message?: string } | undefined) ?? {}
-  expect([message.behavior, DECISION_FAILED.test(message.message ?? ""), message.message?.endsWith(DENY_NUDGE)]).toEqual(["deny", true, true])
-  // Not the deadline: the hook failed long before it.
-  expect(clock.now()).toBeLessThan(MINUTE)
+  expect([message.behavior, DECISION_FAILED.test(message.message ?? "")]).toEqual(["deny", true])
+  await clock.advance(ENGINE_LIMIT_MS)
 })
 
 // TRDD-C4VOGDWG: the AskUserQuestion .catch answers from the last known switch too: here the body throws on a null question (a TypeError at question.options; if the body ever guards it, the lastSwitch read check below fails) while every later saved-switch read hangs.
@@ -397,11 +435,15 @@ test("an MCP form whose hook threw while the mod was last read off goes on from 
 // Pins the .catch answer (the replayed next(e) failure, so it fails when the .catch always declines) and that the .catch does not wait on a hung store.
 test("an MCP form whose hook threw while the switch was never read goes on from the .catch, without waiting on a hung store", async ($, on) => {
   const { clock, world, probe } = elicitationKit(on)
-  // Neither the saved switch nor its $.state copy can be read, so the body learns no switch.
+  // Neither the saved switch, in all six tries, nor its $.state copy can be read, so the body learns no switch.
   world.failKey = "enabled"
+  world.failCount = 6
   probe.denySwitchCopy = true
   probe.armOnSwitchCopy = true
   const answer = watch($.classic.Elicitation(form))
+  await clock.settle()
+  // The waits between the tries: 2 seconds in all.
+  await clock.advance(2000)
   await clock.settle()
   expect(probe.armed).toBe(true)
   // Never read: no last known switch was recorded.
