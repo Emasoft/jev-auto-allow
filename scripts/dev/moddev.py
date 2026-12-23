@@ -28,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -62,7 +63,19 @@ def git(*words, repo=None):
     return subprocess.run([exe("git"), "-C", str(repo or REPO), *words], capture_output=True, text=True, check=True).stdout
 
 
+def check_test_names(tests, only):
+    """Stop when a wanted test file is not one that the runner runs.
+
+    WHY: a name that matched nothing was dropped without a word, so a mistyped one looked like a passed test (issue 91). A .py test is dropped too: the runner of the mod does not run it.
+    """
+    found = {file.name for file in tests.rglob("*") if file.name.endswith((".test.ts", ".test.tsx"))}
+    missing = sorted(name for name in only if Path(name).name not in found)
+    if missing:
+        sys.exit("not a .test.ts or .test.tsx file of the tests folder, so nothing was run: " + ", ".join(missing))
+
+
 def copy_mod(src, tests_from=None, only=()):
+    check_test_names((tests_from or src) / "tests", only)
     tmp = Path(tempfile.mkdtemp(prefix="jev-moddev."))
     shutil.copytree(src / "hooks", tmp / "hooks")
     shutil.copytree(src / ".claude-plugin", tmp / ".claude-plugin")
@@ -154,7 +167,8 @@ def cmd_stage(args):
     return 0
 
 
-def promote(staged, only=()):
+def changed_files(staged, only=()):
+    """Test the staged copy; the names of its files that differ from the repository, or None when a test fails."""
     mod = copy_mod(staged, only=only)
     try:
         if report(*run_tests(mod)):
@@ -171,11 +185,63 @@ def promote(staged, only=()):
             dest = REPO / name
             if dest.is_file() and dest.read_bytes() == file.read_bytes():
                 continue
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy(file, dest)
             changed.append(str(name))
-            print("copied " + str(name))
     return changed
+
+
+def put_file(dest, data):
+    """Write through a new file beside it, so an interruption never leaves half a file."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".moddev-part")
+    part.write_bytes(data)
+    if dest.exists():
+        shutil.copymode(dest, part)
+    os.replace(part, dest)
+
+
+def commit_files(staged, names, message):
+    """Copy the named files into the repository and commit them with its hooks; without a commit the repository is left as it was.
+
+    WHY the old bytes and not git restore (TRDD-3B9AVDVS, issue 78): land starts only when hooks/ and tests/ are clean, so
+    these bytes are what HEAD holds, and the staged copy keeps the new ones: nothing can be lost, and no git command that
+    the safety guard asks about is run. WHY nothing may stay behind: the auto-commit plugin commits what is left at the
+    end of a turn with the hooks of the repository turned off, so a refused copy would get past the commit check.
+    WHY an index of its own: the index of the repository is then untouched until the commit exists.
+    """
+    old = {name: (REPO / name).read_bytes() if (REPO / name).is_file() else None for name in names}
+    index = Path(git("rev-parse", "--absolute-git-dir").strip()) / "moddev-land.index"
+    # A stop of the command (TERM) must run the clean-up below, as Ctrl-C does.
+    before = signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
+    done = None
+    try:
+        for name in names:
+            put_file(REPO / name, (staged / name).read_bytes())
+            print("copied " + name)
+        env = dict(os.environ, GIT_INDEX_FILE=str(index))
+        subprocess.run([exe("git"), "-C", str(REPO), "read-tree", "HEAD"], check=True, env=env)
+        subprocess.run([exe("git"), "-C", str(REPO), "add", "--", *names], check=True, env=env)
+        done = subprocess.run([exe("git"), "-C", str(REPO), "commit", "-q", "-m", message, "--", *names], capture_output=True, text=True, env=env)
+    finally:
+        signal.signal(signal.SIGTERM, before)
+        index.unlink(missing_ok=True)
+        # WHY not "HEAD moved": someone else can commit while the check of this commit runs and refuses it.
+        in_head = all(subprocess.run([exe("git"), "-C", str(REPO), "show", "HEAD:" + name], capture_output=True).stdout == (staged / name).read_bytes() for name in names)
+        if in_head:
+            git("add", "--", *names)
+            if done is None or done.returncode:
+                print("HEAD already holds these files, but not through this command: " + git("log", "--oneline", "-1").strip())
+        else:
+            for name, data in old.items():
+                dest = REPO / name
+                # Only a file that still is the copy made above; one that someone changed in the meantime is theirs.
+                if not dest.is_file() or dest.read_bytes() != (staged / name).read_bytes():
+                    continue
+                if data is None:
+                    dest.unlink()
+                else:
+                    put_file(dest, data)
+            print("no commit was made; the repository is as it was, and {} still holds the files".format(staged))
+    return done
 
 
 def lint_staged(staged):
@@ -237,6 +303,7 @@ def cmd_land(args):
     base_file = Path(args.staged) / ".moddev-base"
     if not base_file.is_file():
         sys.exit("this folder was not made by moddev.py stage")
+    check_test_names(Path(args.staged) / "tests", args.tests)
     moved = git("diff", "--name-only", base_file.read_text(encoding="utf-8").strip(), "HEAD", "--", "hooks", "tests").strip()
     if moved:
         sys.exit("these files were committed after the copy was staged; stage again, or landing would revert them:\n" + moved)
@@ -244,19 +311,16 @@ def cmd_land(args):
     staged = Path(args.staged).resolve()
     spell_check(staged, sorted(str(file.relative_to(staged)) for part in ("hooks", "tests") for file in (staged / part).rglob("*") if file.is_file()), "nothing copied")
     type_check(Path(args.staged))
-    changed = promote(Path(args.staged), args.tests)
+    changed = changed_files(staged, args.tests)
     if changed is None:
         return 1
     if not changed:
         print("nothing to land")
         return 0
-    git("add", "--", *changed)
-    # WHY land stops here when the commit is refused (TRDD-3B9AVDVS, issue 78): putting the files back is a git restore,
-    # which the git safety guard asks to be confirmed, so land leaves that step to whoever confirms it.
-    done = subprocess.run([exe("git"), "-C", str(REPO), "commit", "-q", "-m", args.message, "--", *changed], capture_output=True, text=True)
+    done = commit_files(staged, changed, args.message)
     if done.returncode:
         print(done.stdout + done.stderr)
-        print("the commit was refused. These files are copied into the repository and staged; {} still holds them:\n{}".format(args.staged, "\n".join(changed)))
+        print("the commit was refused")
         return 1
     print(git("log", "--oneline", "-1").strip())
     if args.no_cache or not any(name.startswith("hooks/") for name in changed):

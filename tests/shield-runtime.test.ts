@@ -30,6 +30,8 @@ type World = {
   bun: Runner
   replyOverride?: string
   replyExit: number
+  // The number of the first library run that breaks; every later one does too.
+  breaksAt?: number
   fetched: string[]
   streamed: string[]
   runs: string[]
@@ -58,6 +60,14 @@ function fakeBridge(stdin: string): string {
       if (key === PW_KEY) {
         bump('assignment')
         return '[REDACTED:assignment]'
+      }
+      // As the real one does: a string that is one JSON document is decoded too.
+      if (/^\s*[[{]/.test(value)) {
+        try {
+          return JSON.stringify(walk(JSON.parse(value)))
+        } catch {
+          // plain text
+        }
       }
       return value.replace(/ghp_[A-Za-z0-9]{36}/g, () => {
         bump('github-token')
@@ -107,7 +117,7 @@ function fakeEngine(world: World): EngineInterface {
         const [cmd, file] = argv
         world.runs.push(String(cmd))
         if (cmd !== 'node' && cmd !== 'bun') throw new Error('unexpected command ' + String(cmd))
-        const mode = world[cmd]
+        const mode = world.breaksAt !== undefined && world.runs.length >= world.breaksAt ? 'broken' : world[cmd]
         if (mode === 'missing') throw new Error(`spawn ${cmd} ENOENT`)
         if (mode === 'broken') return { ...ranOk(), exitCode: 1 }
         world.seenBridge.push(world.files.get(file as string) ?? '<missing>')
@@ -307,7 +317,8 @@ test('neither node nor bun runnable is a failure, not a throw', async () => {
   const out = await ask(world, { a: 1 })
   expect(out.ok).toBe(false)
   if (!out.ok) expect(out.reason.includes('node') && out.reason.includes('bun')).toBe(true)
-  expect(world.runs).toEqual(['node', 'bun'])
+  // The second pair is the harmless text that tells a broken library from a text that broke it.
+  expect(world.runs).toEqual(['node', 'bun', 'node', 'bun'])
 })
 
 test('an error line from the bridge is a failure and bun is not tried', async () => {
@@ -372,6 +383,7 @@ test('the request is one jsonl line holding the whole input as one JSON string',
   const line = world.stdins[0] ?? ''
   expect(line.endsWith('\n')).toBe(true)
   expect(line.split('\n')).toHaveLength(2)
+  // No passes here: this text goes to Jev, where a home path must stay rewritten (TRDD-SZY4SXSY).
   expect(JSON.parse(line)).toEqual({ op: 'jsonl', t: JSON.stringify(input), homes: [] })
 })
 
@@ -386,6 +398,40 @@ test('a value under a password-named key is redacted inside the JSON line', asyn
     expect(value[PW_KEY]).not.toBe(PW_VALUE)
     expect(/REDACTED/.test(String(value[PW_KEY]))).toBe(true)
   }
+})
+
+// TRDD-RWJYWWZY (issue 92): this text goes to Jev, an outside service.
+const inJson = `curl -d '${JSON.stringify({ note: 'a\nb', [PW_KEY]: PW_VALUE })}' https://example.com`
+
+test('a secret in a JSON argument with an escape is hidden from Jev and counts as a hit', async () => {
+  const world = makeWorld()
+  install(world, '0.2.1')
+  const out = await ask(world, { command: inJson })
+  expect(out).toEqual({ ok: true, value: { command: inJson.replace(PW_VALUE, '[REDACTED:assignment]') }, hits: 1 })
+  expect(world.runs).toEqual(['node', 'node'])
+})
+
+test('a further reading that fails makes the text unusable for Jev, for JSON and for terminal codes', async () => {
+  const code = String.fromCharCode(27) + '[31m'
+  for (const text of [inJson, `echo ${code}x`]) {
+    const world = makeWorld({ breaksAt: 2 })
+    install(world, '0.2.1')
+    expect([text === inJson, await ask(world, { command: text })]).toEqual([text === inJson, { ok: false, reason: 'a further reading for secrets did not finish', unread: true }])
+  }
+})
+
+test('all library runs of one text for Jev share 80 seconds', async () => {
+  const world = makeWorld()
+  install(world, '0.2.1')
+  const base = fakeEngine(world)
+  const limits: (number | undefined)[] = []
+  const slow = { ...base, process: { ...base.process, run: async (argv: readonly string[], opts?: { stdin?: string; timeoutMs?: number }) => {
+    limits.push(opts?.timeoutMs)
+    world.time += 39_000
+    return await (base.process.run as unknown as (argv: readonly string[], opts?: { stdin?: string }) => Promise<Ran>)(argv, opts)
+  } } } as unknown as EngineInterface
+  await redactWithLibrary(slow, { command: `${String.fromCharCode(27)}[31mx ${inJson}` }, () => world.time)
+  expect(limits).toEqual([40_000, 40_000, 2_000])
 })
 
 test('hits are the sum of every count in the reply', async () => {

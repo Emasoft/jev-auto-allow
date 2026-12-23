@@ -84,7 +84,8 @@ function hasText(node: unknown, depth = 0): boolean {
   return Object.entries(node).some(([key, child]) => key !== "" || hasText(child, depth + 1))
 }
 
-export type PassCause = "library" | "size" | "mark" | "shape"
+// partial: the result was read for secrets, but not completely (shield-runtime.ts, unfinished).
+export type PassCause = "library" | "size" | "mark" | "shape" | "partial"
 
 export type OutputVerdict =
   | { kind: "same" }
@@ -103,6 +104,7 @@ export async function redactOutput($: EngineInterface, value: unknown, now?: () 
   if (serialized.length > OUTPUT_MAX_CHARS) return { kind: "passed", cause: "size", reason: `the result is larger than ${OUTPUT_MAX_CHARS} characters` }
   const done = await redactInstalled($, sent, now)
   if (!done.ok) return { kind: "passed", cause: "library", reason: done.reason }
+  if (done.unfinished) await notePassed($, { cause: "partial", reason: "the library refused a part of it, or a further reading failed or found no time left" })
   const out = JSON.stringify(done.value) ?? ""
   if (out === serialized) return { kind: "same" }
   const marks = addedMarks(out, serialized)
@@ -153,8 +155,9 @@ function installNote(): string {
 export async function notePassed($: EngineInterface, verdict: { cause: PassCause; reason: string }): Promise<void> {
   if (logged.has(verdict.cause)) return
   logged.add(verdict.cause)
+  const what = verdict.cause === "partial" ? "a tool result was not read completely for secrets, so one may be visible to the model" : "a tool result went to the model unredacted"
   try {
-    await logNow($, `a tool result went to the model unredacted: ${verdict.reason}${verdict.cause === "library" ? installNote() : ""}. Not logged again for this cause until the next session start.`)
+    await logNow($, `${what}: ${verdict.reason}${verdict.cause === "library" ? installNote() : ""}. Not logged again for this cause until the next session start.`)
   } catch {
     // A log that fails must not reach the tool result.
   }

@@ -64,7 +64,8 @@ type World = {
   // Runs while a tool call runs: the window in which the permission dialog can ask about it.
   during?: () => Promise<void>
   // "off": the secrets library is not installed and cannot run (default: installed, a pass-through).
-  library?: "off"
+  // "unfinished": the reading of JSON pieces fails; "refuses": it answers every text with an error; "hangs": only the harmless text x gets an answer; "broken": no text does.
+  library?: "off" | "unfinished" | "refuses" | "hangs" | "broken"
   // A forced answer of fs.stat for one path ("missing": it does not exist).
   stats?: Record<string, "missing" | { kind: "file" | "dir"; size: number; mtimeMs: number; isLink: boolean; realPath: string }>
   // Paths that exist although fs.stat refuses them.
@@ -74,6 +75,8 @@ type World = {
   // The release scripts are untracked (git ls-files --error-unmatch fails) or changed since HEAD (git diff --quiet HEAD fails).
   scriptsUntracked?: boolean
   scriptsDirty?: boolean
+  // The git snapshot before a command is saved; by default it fails, because no shell runs in the tests.
+  snapshot?: boolean | "partial"
 }
 type Call = { argv: string[]; stdin: string; timeoutMs?: number }
 
@@ -145,7 +148,9 @@ function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on",
     if (argv[0] === "node" || argv[0] === "bun") {
       if (world.library === "off") return { deny: "the library does not run in the tests" }
       const line = JSON.parse((e.init?.stdin ?? "").split("\n")[0] ?? "") as { t: string }
-      return { value: { exitCode: 0, stdout: JSON.stringify({ t: line.t, h: { rule: 0 } }) + "\n", stderr: "", isStdoutTruncated: false, isStderrTruncated: false } }
+      if (world.library === "broken" || (world.library === "hangs" && line.t !== '"x"')) return { deny: "the child timed out" }
+      const isBroken = world.library === "unfinished" && line.t.startsWith("[[")
+      return { value: { exitCode: isBroken ? 1 : 0, stdout: isBroken ? "" : JSON.stringify(world.library === "refuses" ? { error: "redaction threw Error" } : { t: line.t, h: { rule: 0 } }) + "\n", stderr: "", isStdoutTruncated: false, isStderrTruncated: false } }
     }
     calls.push({ argv, stdin: e.init?.stdin ?? "", timeoutMs: e.init?.timeoutMs })
     const answer = (stdout = "", exitCode = 0, stderr = "") => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
@@ -156,6 +161,7 @@ function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on",
     }
     if (argv[0] === "ls") return answer(`${world.literals?.mode ?? "-rw-------"} 1 501 20 10 Dec 6 00:00 ${argv[3] ?? ""}`)
     if (argv[0] === "id") return answer("501\n")
+    if (argv[0] === "sh" && world.snapshot !== undefined) return answer("", world.snapshot === "partial" ? 3 : 0)
     if (argv[0] !== "git") return { deny: "unexpected command" }
     const at = argv.indexOf("-C")
     const dir = argv[at + 1] ?? ""
@@ -390,6 +396,22 @@ test("Jev off: an unsettled removal is denied even under yes; a plain command ge
   expect(jevCalls(calls)).toEqual([])
 })
 
+// TRDD-RWJYWWZY: the text of a command must not decide that Jev is not asked and the default yes answers.
+for (const library of ["unfinished", "refuses", "hangs"] as const) test(`Jev on, the default yes, a text the library does not read (${library}): denied, 0 Jev runs`, async ($, on) => {
+  const { calls } = kit(on, { root: `/repo-${library}`, git: "repo", library, jev: decide(0.95, 0.05) }, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const answer = await $.tool.check(bash(`make hello D='{"a":"x\\ny"}'`))
+  expect([answer.decision, answer.reason]).toEqual(["deny", expect.stringContaining("could not read all of its text")])
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("Jev on, the default yes, a library that reads no text at all: the default answers, 0 Jev runs", async ($, on) => {
+  const { calls } = kit(on, { root: "/repo-broken", git: "repo", library: "broken", jev: decide(0.05, 0.95) }, { jev: "on", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  expect((await $.tool.check(bash("make hello"))).decision).toBe("allow")
+  expect(jevCalls(calls)).toEqual([])
+})
+
 // WHY (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod" and the IRON RULE "the mod answers every ask"): with the secrets library unusable, a Jev-on Bash ask gets no Jev run and the Jev-off Bash answer: an unsettled removal is denied with the safe-delete remedy, a plain command gets the configured default; never an ask. One note per change.
 test("Jev on with the secrets library missing: an unsettled removal is denied, a plain command gets the yes default, 0 Jev runs, one note per text", async ($, on) => {
   const { calls, logs } = kit(on, { root: "/repo-nolib", git: "repo", library: "off", jev: decide(0.95, 0.05) }, { jev: "on", yesNoDefault: "yes" })
@@ -616,7 +638,7 @@ test("checkpoint: a failed commit, a timeout or a failed diff blocks the call; t
   expect(ran).toEqual([])
 })
 
-test("checkpoint: an unread removal with the cwd inside the project commits the staged changes first", async ($, on) => {
+test("checkpoint: with no snapshot, an unread removal with the cwd inside the project commits the staged changes first", async ($, on) => {
   // A host allow lets the command through the permission check, so the beneath tool is reached once the checkpoint is made.
   const { calls, ran } = kit(on, { root: "/repo-unread", git: "repo", cwd: "/repo-unread/sub", dirs: ["/repo-unread/sub"], staged: true, verdict: "allow" })
   await $.command.run(run("on"))
@@ -626,6 +648,60 @@ test("checkpoint: an unread removal with the cwd inside the project commits the 
   const commit = calls.find((call) => call.argv[0] === "git" && gitSub(call)[0] === "commit")
   expect(commit && gitSub(commit)).toEqual(["commit", "-m", "jev-auto-allow: checkpoint before removal of 0 path(s): (targets not readable from the command)"])
   expect(calls.some((call) => call.argv[0] === "git" && gitSub(call)[0] === "add")).toBe(false)
+})
+
+// TRDD-2SJYXO6A (issue 90): the staged files of a person, or of a commit still in its hook, are not the mod's to commit.
+// [the command ran, the number of checkpoint commits] of one command with staged files and a saved snapshot. Two tests, because a test has 5 seconds on a busy machine.
+function snapshotKit(on: On, root: string) {
+  const { calls, ran } = kit(on, { root, git: "repo", tracked: [`${root}/src/a.ts`], committed: { src: { entries: entry("src/a.ts") } }, staged: true, snapshot: true, verdict: "allow", versions: ["3.11.1"] })
+  return async ($: Engine, command: string) => {
+    calls.length = 0
+    ran.length = 0
+    await $.tool.call({ tool: "Bash", command })
+    return [ran.length, calls.filter((call) => call.argv[0] === "git" && gitSub(call)[0] === "commit").length]
+  }
+}
+
+test("checkpoint: with a snapshot saved, a removal of untracked files or of files that cannot be read from the command commits nothing", async ($, on) => {
+  const commits = snapshotKit(on, "/repo-snap-a")
+  await $.command.run(run("on"))
+  expect(await commits($, `rm -rf "$X"`)).toEqual([1, 0])
+  expect(await commits($, "rm -rf /repo-snap-a/node_modules")).toEqual([1, 0])
+  expect(await commits($, "rm -f /repo-snap-a/dist/*.js")).toEqual([1, 0])
+})
+
+test("checkpoint: with a snapshot saved, a removal of a tracked file, of a folder or by a glob that holds one still commits the staged changes", async ($, on) => {
+  const commits = snapshotKit(on, "/repo-snap-b")
+  await $.command.run(run("on"))
+  expect(await commits($, `"${script("3.11.1")}" -- /repo-snap-b/node_modules /repo-snap-b/src/a.ts`)).toEqual([1, 1])
+  expect(await commits($, `"${script("3.11.1")}" -- /repo-snap-b/src`)).toEqual([1, 1])
+  // allowed because the files are committed and unchanged
+  expect(await commits($, "rm -f /repo-snap-b/src/*.ts")).toEqual([1, 1])
+})
+
+test("checkpoint: a snapshot without the staged files (a merge conflict) keeps the commit, and refuses no git checkout", async ($, on) => {
+  const { calls, ran } = kit(on, { root: "/repo-partial", git: "repo", staged: true, snapshot: "partial", verdict: "allow" })
+  await $.command.run(run("on"))
+  await $.tool.call({ tool: "Bash", command: `rm -rf "$X"` })
+  expect(calls.filter((call) => call.argv[0] === "git" && gitSub(call)[0] === "commit").length).toBe(1)
+  await $.tool.call({ tool: "Bash", command: "git checkout --ours a" })
+  expect(ran).toHaveLength(2)
+})
+
+test("checkpoint: while snapshots are skipped after a failure, an unread removal still commits the staged changes", async ($, on) => {
+  const world: World = { root: "/repo-skip", git: "repo", staged: true, verdict: "allow", now: 1_000_000 }
+  const { calls } = kit(on, world)
+  await $.command.run(run("on"))
+  await $.tool.call({ tool: "Bash", command: "ls" }) // this snapshot fails
+  world.snapshot = true
+  const commits = async () => {
+    calls.length = 0
+    await $.tool.call({ tool: "Bash", command: `rm -rf "$X"` })
+    return [calls.filter((call) => call.argv[0] === "sh").length, calls.filter((call) => call.argv[0] === "git" && gitSub(call)[0] === "commit").length]
+  }
+  expect(await commits()).toEqual([0, 1])
+  world.now = 1_000_000 + 61_000
+  expect(await commits()).toEqual([1, 0])
 })
 
 // --- spec I: the classic permission dialog ---
@@ -1152,7 +1228,19 @@ everyOneIsJudged("read-only rule: any other command is judged by Jev", readOnlyW
     "cat /work/a > /work/b",
     "cat $HOME/x",
     "./prog --version",
+    "prog --version",
+    "./git --version",
+    "/tmp/x/git --version",
+    "python3 --version",
+    "jq --version",
+    "bun --version",
+    "cargo --version",
+    "git --version --exec-path=/tmp/x",
+    "uv --version x",
     "rg --pre ./x a /work",
+    "grep -r \x27\x27 /Users/fixture-user",
+    "grep \x27\x27 /work/.env",
+    "cat \x27\x27 /work/README.md",
   ]
   return judged
 })
@@ -1203,8 +1291,9 @@ test("temp-folder rule: a plain command that only writes new things in /tmp is a
 
 everyOneIsJudged("temp-folder rule: any other command is judged by Jev", tempFolderWorld, () => {
   const judged = [
-    // Outside /tmp, the shared folder itself, a link that leads out or nowhere, a relative path, a path with .. in it.
-    "mkdir /work/new",
+    // Outside /tmp and the project, the shared folder itself, a link that leads out or nowhere, a relative path, a path with .. in it.
+    "mkdir /elsewhere/new",
+    "touch /work/new",
     "mkdir /tmp",
     "mkdir /tmp/out/new",
     "touch /tmp/gone",
@@ -1386,6 +1475,44 @@ test("fastedit rule: with no readable project folder the call is judged by Jev",
   expect(await behaviorOf($, "fastedit edit /work/README.md --lines 1:1 --snippet \x27some text\x27")).toBe("deny")
   expect(jevCalls(calls).length).toBeGreaterThan(0)
 })
+// TRDD-TT0B4V0D (issue 26): mkdir /work/new was judged by Jev before; a new folder in the project loses nothing.
+test("project-folder rule: mkdir inside the project is allowed without Jev, alone and in a chain", async ($, on) => {
+  const { calls } = kit(on, { ...tempFolderWorld(), dirs: ["/work/src"] }, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  for (const command of ["mkdir /work/new", "mkdir -p /work/reports_dev/w/x /work/src", "mkdir -p /work/reports_dev/w && echo ok"]) {
+    const before = jevCalls(calls).length
+    expect([command, await behaviorOf($, command), jevCalls(calls).length > before]).toEqual([command, "allow", false])
+  }
+})
+
+everyOneIsJudged("project-folder rule: any other folder is not allowed by it", () => ({ ...tempFolderWorld(), stats: { ...tempFolderWorld().stats, "/work/out": { kind: "dir", size: 1, mtimeMs: 0, isLink: true, realPath: "/elsewhere" } } }), () => {
+  const judged = [
+    // Each folder itself, and a folder in it: what is put there runs later or steers the host.
+    ...[".claude", "bin", ".bin", "node_modules", ".husky", ".github/workflows"].flatMap((name) => [`mkdir /work/${name}`, `mkdir -p /work/${name}/x`]),
+    "mkdir -p /work/a/.claude/hooks",
+    // A link that leads out of the project, a relative path, a path with .. in it, an option.
+    "mkdir /work/out/new",
+    "mkdir docs/new",
+    "mkdir /work/../elsewhere/new",
+    "mkdir -m 777 /work/new",
+    // git after a step that made something.
+    "mkdir /work/new; git -C /work status",
+  ]
+  return judged
+})
+
+test("project-folder rule: never .git, nor a project folder that is or holds the home folder", async ($, on) => {
+  const world: World = { root: "/work", git: "repo", jev: refusing }
+  kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  for (const command of ["mkdir /work/.git", "mkdir -p /work/.git/hooks/x"]) expect([command, await behaviorOf($, command)]).toEqual([command, "deny"])
+  expect(await behaviorOf($, "mkdir /work/new")).toBe("allow")
+  for (const root of [HOME, "/Users"]) {
+    world.root = root
+    expect([root, await behaviorOf($, `mkdir ${HOME}/new`)]).toEqual([root, "deny"])
+  }
+})
+
 // TRDD-TT0B4V0D (issue 26): a chain is allowed without Jev when a fixed rule allows each of its steps alone. Jev refuses every call here too.
 const chainWorld = (): World => {
   const at = (kind: "file" | "dir", realPath: string) => ({ kind, size: 1, mtimeMs: 0, isLink: true, realPath })
@@ -1409,6 +1536,9 @@ test("chain rule: steps that are each allowed alone are allowed together without
     "fastedit create /tmp/demo/a.ts --content \x27a b\x27\nfastedit read /tmp/demo/a.ts 2>/dev/null\n",
     "mkdir -p /tmp/new && cp /work/README.md /tmp/new/copy.md && cat /tmp/new/copy.md",
     "grep -n word /work/README.md || echo none",
+    "git --version && trddgrep --version; tldr --version | head -1",
+    "grep -ac \x27\x27 /work/README.md",
+    "echo ok; command -v git; grep -c \"\" /work/README.md",
     "cat /work/README.md >/dev/null 2>&1; pwd",
     "ls /work | wc -l",
     "ls /work; ls /tmp",

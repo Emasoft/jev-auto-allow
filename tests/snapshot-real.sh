@@ -202,7 +202,9 @@ ok "merge conflict: the index holds unmerged entries" test -n "$(git -C "$mc" ls
 b=$(state "$mc")
 snap "$mc"
 rc=$?
-ok "merge conflict: exit 0 and nothing changed" eq "$rc:$b" "0:$(state "$mc")"
+ok "merge conflict: exit 3 (the staged files are not saved) and nothing changed" eq "$rc:$b" "3:$(state "$mc")"
+snap "$mc"
+ok "merge conflict, already saved: still exit 3" eq "$?" 3
 ok "merge conflict: one snapshot ref, named -conflict" eq "$(git -C "$mc" for-each-ref --format="%(refname)" refs/jev-auto-allow/snapshots | grep -c -- "-conflict\$")" 1
 
 # --- a linked worktree: its changed file is saved when the script is given the worktree folder ---

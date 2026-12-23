@@ -2,7 +2,7 @@
 // WHY every removal word and the settings path are built from pieces: the guard of this mod reads the text of the command that writes this file, and a literal would be refused as a removal.
 import { expect, test } from "claude-code/testing"
 import { parseRemoval } from "../hooks/blast-radius.js"
-import { codeFloor, settingsFloor } from "../hooks/logic.js"
+import { codeFloor, floorDenyReason, settingsFloor } from "../hooks/logic.js"
 import type { PathEnv } from "../hooks/logic.js"
 
 const R = "r" + "m"
@@ -178,6 +178,16 @@ test("W7CKNN1U: a read-only tldr or jgrep call that names a settings file passes
   for (const command of allowed) expect([command, settingsFloor("Bash", { command })]).toEqual([command, false])
   // WHY codeFloor too: floor() runs first on the same text, so the call passes only when no floor at all fires.
   for (const command of allowed) expect([command, codeFloor("Bash", { command }, penv)]).toEqual([command, null])
+})
+
+test("W7CKNN1U: the refusal says how to read the file, and the command it names passes the rule", () => {
+  const reason = floorDenyReason("bash-settings")
+  expect(reason).toContain("tldr body FILE --from 1 --to 200 -f text, or tldr search WORDS FILE")
+  expect(reason).toContain("To change it, ask the person")
+  // Both forms were run on a JSON file on 2026-12-23; tldr body without a range prints only an error.
+  for (const command of [`tldr body ${SETTINGS} --from 1 --to 200 -f text`, `tldr search words ${SETTINGS}`]) expect([command, settingsFloor("Bash", { command })]).toEqual([command, false])
+  // The refused shapes of issue 54 and of 2026-12-23: chains and pipes that only read.
+  for (const command of [`tldr search words "$HOME/.claude/set${"tings"}.json" && git status --short`, `grep -n words ${SETTINGS} | awk "{print}"`]) expect([command, settingsFloor("Bash", { command })]).toEqual([command, true])
 })
 
 test("W7CKNN1U: every other command that names a settings file still hits the floor", () => {

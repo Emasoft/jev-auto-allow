@@ -1854,7 +1854,7 @@ function newParse(): RmParse {
   return { isRemoval: false, tool: null, recursive: false, force: false, operands: [], notes: [], remarks: [], nested: false, unread: false, covered: [], step: 0, steps: 0, unreadAt: null }
 }
 
-// $(( ... )) is arithmetic, not a command (issue #1: its text, read as a command, was flagged as a removal). Only the plain form passes: the first "(" closes at the very end, and there is no quote, backslash, ";", backtick, inner $( or mention of a delete verb, any of which could run something.
+// The body of a $( ... ) that is plain arithmetic, $(( ... )), once commandsIn took the nested commands out. Only the plain form passes: the first "(" closes at the very end, and there is no quote, backslash, ";", backtick, inner $( or mention of a delete verb. Each of those can run something, or can hide where the arithmetic ends.
 function isArithmetic(body: string): boolean {
   if (!body.startsWith("(") || !body.endsWith(")") || /["\x27`\\;]|\$\(/.test(body) || mentionOffsets(body).length > 0) return false
   let open = 0
@@ -1865,7 +1865,7 @@ function isArithmetic(body: string): boolean {
   return false
 }
 
-// What a substitution body runs. For $(( ... )) that is only the commands nested in it: the arithmetic text read as a command was flagged as a removal (issue #1). Only a "$(" opener can be arithmetic: a backtick body in parentheses is a subshell that runs. Only simple nested forms are taken out, a $( ) or backtick with no paren, quote, backslash, ";", "|", "&", redirect, "#" or newline, and a quoted plain variable; the rest must then pass isArithmetic. Anything else is parsed whole: guessing where a nested body ends could skip a command.
+// The commands that a substitution body runs, for parseInto; an empty list only for arithmetic with no command in it. For $(( ... )) they are the commands nested in it: the ">" of a comparison, read as a command, is a redirect that empties a file, so a read-only command was refused as a removal (issue #1). Only a "$(" opener can be arithmetic: a backtick body in parentheses is a subshell that runs. Taken out as nested commands: a $( ) or a backtick pair with no paren, quote, backslash, ";", "|", "&", redirect, "#" or newline in it. A quoted plain variable counts as a number. The rest must then pass isArithmetic, and the whole body may name no delete verb; otherwise the body is parsed whole, because guessing where a nested command ends could skip one.
 function commandsIn(text: string, sub: { start: number; body: string }): string[] {
   const { body } = sub
   if (!text.startsWith("$(", sub.start)) return [body]
@@ -2947,13 +2947,16 @@ export function parseReleaseCall(command: string, root: string): string | null {
   return script
 }
 
-// A plain read-only command (issues 24, 25, 30, 31; owner 2026-12-20: refused reads are false positives, "i hope you fixed jev because it is unbearable that it blocks so many false positives"). WHY a fixed list and no Jev: these heads only print what they open, and register.tsx puts the call behind the floors, the gap floor and the secret-path check (unjudgedRisk), which a key or credential path still trips and then goes to Jev as before. WHY exact: ONE simple command (plainWords: no chain, pipe, redirect, substitution, glob or variable) whose head is on READ_ONLY_HEADS, or git with --no-pager and, when it names a folder, -C <dir> inside the project, and a safe subcommand. NOT recognised: find, sed, awk, sort, tee, xargs, rg (it has --pre), an arbitrary `prog --version` (it would run any script by that name), tail -f or --follow (never ends), --output (git writes the file), --ext-diff and --textconv (they run a configured program), any word under /proc, /dev or /sys (they expose the environment of running programs), git outside the project (its config can run a program), and a recursive ls or grep outside the project and /tmp. LIMIT: inside the project a git config an agent wrote earlier could still run a program on git diff (writes into .git are a protected path already), and a recursive listing or search inside the project can reach a file of stored secrets; the printed output is cleaned afterwards by the PostToolUse hook of register.tsx, which is no guarantee.
+// A plain read-only command (issues 24, 25, 30, 31; owner 2026-12-20: refused reads are false positives, "i hope you fixed jev because it is unbearable that it blocks so many false positives"). WHY a fixed list and no Jev: these heads only print what they open, and register.tsx puts the call behind the floors, the gap floor and the secret-path check (unjudgedRisk), which a key or credential path still trips and then goes to Jev as before. WHY exact: ONE simple command (plainWords: no chain, pipe, redirect, substitution, glob or variable) whose head is on READ_ONLY_HEADS, or git with --no-pager and, when it names a folder, -C <dir> inside the project, and a safe subcommand. NOT recognised: find, sed, awk, sort, tee, xargs, rg (it has --pre), `prog --version` for a program not on VERSION_TOOLS (it would run any script by that name), tail -f or --follow (never ends), --output (git writes the file), --ext-diff and --textconv (they run a configured program), any word under /proc, /dev or /sys (they expose the environment of running programs), git outside the project (its config can run a program), and a recursive ls or grep outside the project and /tmp. LIMIT: inside the project a git config an agent wrote earlier could still run a program on git diff (writes into .git are a protected path already), and a recursive listing or search inside the project can reach a file of stored secrets; the printed output is cleaned afterwards by the PostToolUse hook of register.tsx, which is no guarantee.
 const READ_ONLY_HEADS = new Set(["echo", "ls", "cat", "head", "tail", "wc", "cmp", "grep", "stat", "pwd"])
 // WHY (TRDD-TT0B4V0D): the subcommands of tldr that print what they read. By the help of tldr 0.4.1 their only option that writes a file is -O, --output (of definition), which is refused below. body and logs open one file like cat; the others can walk a folder, so they keep the limit of a recursive read.
 const READ_ONLY_TLDR = new Set(["body", "logs", "tree", "structure", "search", "references", "definition", "impact", "slice", "extract", "imports", "importers", "context", "calls"])
 const READ_ONLY_GIT = new Set(["diff", "log", "show", "status", "blame", "ls-files", "rev-parse", "rev-list", "for-each-ref", "merge-base", "describe", "cat-file"])
+// The programs whose bare name with --version alone is a plain read (TRDD-TT0B4V0D, issue 26). WHY only these: the fixed rules already run them by their bare name for other calls, so --version opens nothing new. Any other name can be a script an agent put in a folder of PATH. LIMIT of every rule that names a program: which file the name runs is not checked; a write into a bin folder is judged when it is made.
+const VERSION_TOOLS = new Set(["git", "tldr", "fastedit", "trddgrep"])
 export function parseReadOnlyCall(command: string, root: string, cwd: string, home: string): boolean {
-  const words = plainWords(command)
+  // WHY an empty word for grep (issue 26): grep -ac '' FILE counts the lines of a file. Only here: the other readers of plainWords guard removals.
+  const words = plainWords(command, /^grep[ \t]/.test(command))
   if (words === null || words.length === 0) return false
   const head = words[0] as string
   // WHY also after an =: tldr context main --project=.. names the folder above too.
@@ -2962,6 +2965,7 @@ export function parseReadOnlyCall(command: string, root: string, cwd: string, ho
   // WHY rootOk: a project folder that is the home folder or holds it would put .ssh, .aws and token files inside every folder the rule allows (review 2026-12-20).
   const rootOk = root.startsWith("/") && root !== "/" && !dotdot(root) && !(home !== "" && inside(home, root))
   const cwdOk = rootOk && inside(cwd, root)
+  if (words.length === 2 && words[1] === "--version" && VERSION_TOOLS.has(head)) return true
   // command -v only looks names up; without -v, or with -p, it runs them (issue 26).
   if (head === "command") return words.length > 2 && words[1] === "-v" && words.slice(2).every((name) => /^[A-Za-z0-9_][A-Za-z0-9_.+-]*$/.test(name))
   let i = 1
@@ -3281,7 +3285,7 @@ function literalWord(word: string): string {
 // Words of a command made only of plain characters: bare words of PLAIN_CHAR, single-quoted text with no newline, double-quoted text without $, backquote, backslash or !. Anything else (a pipe, a chain, a redirect, a substitution, a variable, a glob, a ~, a newline) returns null, so only one exact simple command is ever recognised.
 const PLAIN_CHAR = /[A-Za-z0-9_./@%+,:=-]/
 const PLAIN_WORD = /^[A-Za-z0-9_./@%+,:=-]+$/
-export function plainWords(command: string): string[] | null {
+export function plainWords(command: string, allowsEmpty = false): string[] | null {
   const words: string[] = []
   let i = 0
   while (i < command.length) {
@@ -3306,7 +3310,7 @@ export function plainWords(command: string): string[] | null {
         i++
       } else return null
     }
-    if (word === "") return null
+    if (word === "" && !allowsEmpty) return null
     words.push(word)
   }
   return words

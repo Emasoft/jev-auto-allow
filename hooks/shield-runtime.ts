@@ -3,7 +3,9 @@ import type { EngineInterface } from "claude-code"
 // WHY this module (TRDD-1H5E0GI7): Jev evidence is redacted by the Emasoft/secrets-shield-core release, which a mod cannot import (imports stay inside the plugin directory), so its single-file redact_bridge.mjs release asset is downloaded into CLAUDE_PLUGIN_DATA and run as a child process under node, or bun when node cannot run it.
 // WHY it never throws: the caller decides what an unusable library means (owner: let Jev decide, or the configured default answer); a thrown error would turn that choice into a crash.
 
-export type ShieldResult = { ok: true; value: unknown; hits: number } | { ok: false; reason: string }
+// unread: the library works, but it refused this text, failed on it or did not read all of it. WHY apart from a library that cannot be used: the content of a command must never decide that Jev is not asked.
+// unfinished: a further reading was needed and failed, was refused or found no time left, so a secret may still be in the value.
+export type ShieldResult = { ok: true; value: unknown; hits: number; unfinished?: true } | { ok: false; reason: string; unread?: true }
 
 const REPO = "Emasoft/secrets-shield-core"
 const API_LATEST = `https://api.github.com/repos/${REPO}/releases/latest`
@@ -11,7 +13,7 @@ const API_LATEST = `https://api.github.com/repos/${REPO}/releases/latest`
 const TAG_SHAPE = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.]+)?$/
 const BRIDGE_ASSET = "redact_bridge.mjs"
 const HEX64 = /^[0-9a-fA-F]{64}$/
-// WHY these limits (owner 2026-12-11: "the system is always overloaded, so the mod must resist any delay"): raised from 10 s, 60 s and 10 s. The bridge run (a node or bun start) is what load slows most, so it got 4x; the lookup 3x; the download, the least load-bound and the largest term, 1.5x. One Bash ask can run all of them twice, plus one more bridge run each time for text with terminal codes, inside the 20-minute $ limit of tool.check (sized together with the git and Jev limits in register.tsx).
+// WHY these limits (owner 2026-12-11: "the system is always overloaded, so the mod must resist any delay"): raised from 10 s, 60 s and 10 s. The bridge run (a node or bun start) is what load slows most, so it got 4x; the lookup 3x; the download, the least load-bound and the largest term, 1.5x. One Bash ask can run all of them twice, with all bridge runs of one text inside twice BRIDGE_TIMEOUT_MS (wayOf), and after the first failure one harmless request to each runner (answersAtAll), inside the 20-minute $ limit of tool.check (sized together with the git and Jev limits in register.tsx).
 const API_TIMEOUT_MS = 30_000
 const DOWNLOAD_TIMEOUT_MS = 90_000
 const BRIDGE_TIMEOUT_MS = 40_000
@@ -168,7 +170,28 @@ function parseReply(got: Attempt): ShieldResult & { homeOnly?: boolean } {
   }
 }
 
-const requestLine = (serialized: string): string => JSON.stringify({ op: "jsonl", t: serialized, homes: [] }) + "\n"
+// secretsOnly: home paths stay as they are. WHY only for the results that Claude reads (TRDD-SZY4SXSY, issue 2): a path rewritten to ~ does not lead to the file. Text for Jev keeps the rewrite, because a home path holds the name of the user.
+const requestLine = (serialized: string, secretsOnly = false): string => JSON.stringify({ op: "jsonl", t: serialized, homes: [], ...(secretsOnly ? { passes: ["secrets"] } : {}) }) + "\n"
+
+// How a caller asks: the limit of one run, whether home paths stay, and the time at which no further run starts (endsAt, by the clock `now`).
+type Way = { timeoutMs: number; secretsOnly: boolean; now: () => number; endsAt: number }
+// WHY one limit of twice timeoutMs for all runs of one text: most texts take one run, but terminal codes (readWithoutCodes), JSON with escapes (readInPieces), a refusal (readAsPlain) and a run that failed early (ask) each add one.
+const wayOf = (timeoutMs: number, secretsOnly: boolean, now: () => number): Way => ({ timeoutMs, secretsOnly, now, endsAt: now() + 2 * timeoutMs })
+
+const refused = (got: Attempt): boolean => got.kind === "reply" && typeof got.reply.error === "string"
+
+// One request. WHY a second try without the option: a library that does not know it may answer with an error, crash or write no usable reply, and a result that could not be redacted goes on with its secrets visible. No second try once the first one used up the limit: a hung library would cost the limit twice. None after "redaction threw" either: the library reads the options first, so it failed on the text and would again.
+async function ask($: EngineInterface, runner: string, bridge: string, serialized: string, way: Way): Promise<Attempt> {
+  const send = async (secretsOnly: boolean): Promise<Attempt> => {
+    const left = way.endsAt - way.now()
+    return left <= 0 ? { kind: "unrunnable" } : await attempt($, runner, bridge, requestLine(serialized, secretsOnly), Math.min(way.timeoutMs, left))
+  }
+  const started = way.now()
+  const got = await send(way.secretsOnly)
+  const failedOnText = got.kind === "reply" && String(got.reply.error).startsWith("redaction threw")
+  if (!way.secretsOnly || parseReply(got).ok || failedOnText || way.now() - started >= way.timeoutMs) return got
+  return await send(false)
+}
 
 // WHY (issue #9): the bridge does not see through terminal codes. A token right after one has no word boundary (a code ends in a letter), and a code between KEY= and its value hides the value. So a result with codes is read a second time without them. That second reading replaces the first only when it hides something more: the colors of the whole result are lost then, and only then.
 // The text is split on ESC rather than matched with a regex holding control characters. AFTER_ESC is what belongs to the code: a bracket code, a string code (ESC ] P X ^ _: link, title, device string) with its text up to its end, or a short code such as the charset switch ESC ( B.
@@ -194,14 +217,97 @@ const stripCodes = (_key: string, value: unknown): unknown => (typeof value === 
 
 type Reading = ReturnType<typeof parseReply>
 
-async function readWithoutCodes($: EngineInterface, runner: string, bridge: string, first: Reading, timeoutMs?: number): Promise<Reading> {
+async function readWithoutCodes($: EngineInterface, runner: string, bridge: string, first: Reading, way: Way): Promise<Reading> {
   if (!first.ok) return first
   const shown = JSON.stringify(first.value, stripCodes)
   if (shown === JSON.stringify(first.value)) return first
-  const second = parseReply(await attempt($, runner, bridge, requestLine(shown), timeoutMs))
+  const second = parseReply(await ask($, runner, bridge, shown, way))
   // A failed or empty second reading keeps the first: what the first one hid stays hidden.
-  if (!second.ok || second.hits === 0 || second.homeOnly) return first
-  return { ok: true, value: second.value, hits: first.hits + second.hits, homeOnly: false }
+  if (!second.ok) return { ...first, unfinished: true }
+  if (second.hits === 0 || second.homeOnly) return first
+  return { ...first, value: second.value, hits: first.hits + second.hits, homeOnly: false }
+}
+
+// The value with f applied to every text in it. The order is always the same, so a list made in one pass can be put back in the next.
+const mapTexts = (value: unknown, f: (text: string, key: string) => string): unknown => JSON.parse(JSON.stringify(value, (key, node: unknown) => (typeof node === "string" ? f(node, key) : node)))
+function textsOf(value: unknown): { text: string; key: string }[] {
+  const texts: { text: string; key: string }[] = []
+  mapTexts(value, (text, key) => {
+    texts.push({ text, key })
+    return text
+  })
+  return texts
+}
+function putTexts(value: unknown, texts: string[]): unknown {
+  let at = 0
+  return mapTexts(value, (text) => texts[at++] ?? text)
+}
+
+function isJsonDocument(text: string): boolean {
+  try {
+    const value: unknown = JSON.parse(text)
+    return typeof value === "object" && value !== null
+  } catch {
+    return false
+  }
+}
+
+// The text before, the JSON object or array, and the text after it, for a line that holds one; null for any other line.
+function cutLine(line: string): [string, string, string] | null {
+  for (const [open, close] of ["{}", "[]"] as const) {
+    const from = line.indexOf(open)
+    const to = line.lastIndexOf(close) + 1
+    if (from >= 0 && to > from && isJsonDocument(line.slice(from, to))) return [line.slice(0, from), line.slice(from, to), line.slice(to)]
+  }
+  return null
+}
+
+// The text as pieces that join to it again: each JSON object or array that holds an escape is a piece of its own, whatever stands between two of them is one piece.
+function piecesOf(text: string): string[] {
+  const pieces = [""]
+  text.split("\n").forEach((line, at) => {
+    const cut = line.includes("\\") ? cutLine(line) : null
+    const [before, ...rest] = cut ?? [line]
+    pieces[pieces.length - 1] += (at === 0 ? "" : "\n") + before
+    pieces.push(...rest)
+  })
+  return pieces
+}
+
+const isTextList = (value: unknown): value is string[] => Array.isArray(value) && value.every((item) => typeof item === "string")
+
+// WHY (TRDD-B6KWD0R2, issue 88): the library decodes the escapes of JSON only in a string that is one JSON document. In several lines of a .jsonl file, or in a log line with a time before the JSON, a value behind a written \n or in escaped quotes stayed visible. So a result with such a line is read once more with each JSON piece as a string of its own. The texts go in one request, so a value found in one piece is hidden in all. LIMIT: two JSON objects on one line, and JSON over several lines beside other text, are not cut.
+async function readInPieces($: EngineInterface, runner: string, bridge: string, first: Reading, way: Way): Promise<Reading> {
+  if (!first.ok) return first
+  const cut = textsOf(first.value).map(({ text }) => piecesOf(text))
+  if (cut.every((pieces) => pieces.length === 1)) return first
+  const second = parseReply(await ask($, runner, bridge, JSON.stringify(cut), way))
+  const lists = second.ok ? second.value : undefined
+  if (!second.ok || !Array.isArray(lists) || lists.length !== cut.length || !lists.every(isTextList)) return { ...first, unfinished: true }
+  if (second.hits === 0 || second.homeOnly) return first
+  return { ...first, value: putTexts(first.value, lists.map((pieces) => pieces.join(""))), hits: first.hits + second.hits, homeOnly: false }
+}
+
+// WHY (TRDD-B6KWD0R2, issue 88): one JSON key that ends in "password=" makes the library fail on the whole result, and every secret in it then stayed visible. With this prefix no text is a JSON document, so the library reads each one as plain text and does not fail. One request holds all texts: the library ends at the first request it refuses. The name of the field goes before its text, because a value such as that of api_key is a secret only by its name. It sees less than the usual reading, so the result counts as unfinished. LIMIT: inside a text that is JSON, the value of a key that ends in "password=" stays visible.
+const PLAIN = ":\n"
+function leadOf(key: string): string {
+  const name = key.replace(/[^\w.-]+/g, "")
+  // An index of a list says nothing, and a very long key is no name.
+  return /^\d*$/.test(name) || name.length > 64 ? PLAIN : `${PLAIN}${name}: `
+}
+async function readAsPlain($: EngineInterface, runner: string, bridge: string, value: unknown, failed: Reading, way: Way): Promise<Reading> {
+  const texts = textsOf(value).map(({ text, key }) => ({ text, lead: leadOf(key) }))
+  const reading = parseReply(await ask($, runner, bridge, JSON.stringify(texts.map(({ text, lead }) => lead + text)), way))
+  if (!reading.ok) return failed
+  const read = reading.value
+  if (!isTextList(read) || read.length !== texts.length || !texts.every(({ lead }, at) => read[at]?.startsWith(lead))) return failed
+  return { ...reading, value: putTexts(value, texts.map(({ lead }, at) => (read[at] ?? "").slice(lead.length))), unfinished: true }
+}
+
+// Whether the library can read a harmless text. WHY (TRDD-RWJYWWZY): a run that timed out, crashed or gave an unusable reply looks the same when the library cannot run at all and when only this text broke it. If the harmless text is read, this text was the cause.
+async function answersAtAll($: EngineInterface, bridge: string): Promise<boolean> {
+  for (const runner of RUNNERS) if (parseReply(await attempt($, runner, bridge, requestLine(JSON.stringify("x")))).ok) return true
+  return false
 }
 
 async function run($: EngineInterface, input: unknown, now: () => number): Promise<ShieldResult> {
@@ -222,6 +328,7 @@ async function run($: EngineInterface, input: unknown, now: () => number): Promi
   }
   if (!(await $.fs.exists(bridge).catch(() => false))) return { ok: false, reason: `library is not installed${updateNote}` }
 
+  const way = wayOf(BRIDGE_TIMEOUT_MS, false, now)
   const stdin = requestLine(serialized)
   let got: Attempt = { kind: "unrunnable" }
   let used: (typeof RUNNERS)[number] = RUNNERS[0]
@@ -230,7 +337,10 @@ async function run($: EngineInterface, input: unknown, now: () => number): Promi
     got = await attempt($, runner, bridge, stdin)
     if (got.kind === "reply") break
   }
-  const { homeOnly, ...result } = await readWithoutCodes($, used, bridge, parseReply(got))
+  const { homeOnly, ...result } = await readInPieces($, used, bridge, await readWithoutCodes($, used, bridge, parseReply(got), way), way)
+  // WHY a failure (issue 92): this text goes to an outside service, so a text that was not read completely is not sent.
+  if (result.ok && result.unfinished) return { ok: false, reason: "a further reading for secrets did not finish", unread: true }
+  if (!result.ok && (refused(got) || (await answersAtAll($, bridge)))) return { ...result, unread: true }
   // WHY the rewritten text stays and only the count goes (issue #77): a home path is private, so its rewrite must reach Jev and not the name, but it is no secret. Counted as one, it voided every Jev allow of a command that names a folder under ~/.claude/projects, whose name holds the home path with dashes.
   return homeOnly && result.ok ? { ...result, hits: 0 } : result
 }
@@ -266,7 +376,6 @@ export async function installLibrary($: EngineInterface): Promise<InstallResult>
 }
 
 // WHY 20 s, not the Jev path's 40 s: this runs on every tool result while the mod is on, so a hung library must cost little; a result it cannot redact in time goes on unredacted (the caller logs that once). Raised from 5 s (owner 2026-12-11: the host is always overloaded; a tiny result once took 3.6 s at load 110 to 140).
-// The limit is per run: a result holding terminal codes takes a second run (readWithoutCodes), so up to twice this.
 const OUTPUT_TIMEOUT_MS = 20_000
 // The runner that last answered, tried first next time, so a machine with no node pays the missing node once per load.
 let outputRunner: (typeof RUNNERS)[number] | undefined
@@ -279,12 +388,12 @@ export async function redactInstalled($: EngineInterface, input: unknown, now: (
     const paths = await libraryPaths($)
     if (paths === undefined) return { ok: false, reason: NO_DATA_FOLDER }
     if (!(await $.fs.exists(paths.bridge).catch(() => false))) return { ok: false, reason: "library is not installed" }
-    const stdin = requestLine(serialized)
     const order = outputRunner === undefined ? [...RUNNERS] : [outputRunner, ...RUNNERS.filter((r) => r !== outputRunner)]
+    const way = wayOf(OUTPUT_TIMEOUT_MS, true, now)
     let got: Attempt = { kind: "unrunnable" }
     for (const runner of order) {
       const started = now()
-      got = await attempt($, runner, paths.bridge, stdin, OUTPUT_TIMEOUT_MS)
+      got = await ask($, runner, paths.bridge, serialized, way)
       if (got.kind === "reply") {
         outputRunner = runner
         break
@@ -292,8 +401,13 @@ export async function redactInstalled($: EngineInterface, input: unknown, now: (
       if (now() - started >= OUTPUT_TIMEOUT_MS) return { ok: false, reason: `the library gave no answer within ${OUTPUT_TIMEOUT_MS / 1000} s` }
     }
     // WHY the input goes back when only home paths were rewritten (issue #2): that rewrite writes no mark, so it was logged as an unredacted result and used up the one warning per cause. The op stays "jsonl": it decodes each string first, while op "all" scans the raw JSON text and misses a secret at the start of a line.
-    const { homeOnly, ...result } = await readWithoutCodes($, outputRunner ?? RUNNERS[0], paths.bridge, parseReply(got), OUTPUT_TIMEOUT_MS)
-    return homeOnly && result.ok ? { ok: true, value: input, hits: 0 } : result
+    const runner = outputRunner ?? RUNNERS[0]
+    const asked = parseReply(got)
+    const whole = refused(got) ? await readAsPlain($, runner, paths.bridge, input, asked, way) : asked
+    const { homeOnly, ...result } = await readInPieces($, runner, paths.bridge, await readWithoutCodes($, runner, paths.bridge, whole, way), way)
+    // A refused result in which the plain reading hid nothing is still reported as not redacted: the plain reading sees less.
+    if (!asked.ok && result.ok && (homeOnly || result.hits === 0)) return asked
+    return homeOnly && result.ok ? { ...result, value: input, hits: 0 } : result
   } catch (error) {
     return { ok: false, reason: `library redaction failed: ${describe(error)}` }
   }

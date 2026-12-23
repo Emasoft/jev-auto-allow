@@ -450,29 +450,31 @@ function mapLeaves(value: unknown, change: (text: string) => string): unknown {
 // The library redaction of the secrets-shield-core release (hooks/shield-runtime.ts), handed in by
 // register.tsx as a closure over `$`: logic.ts calls no `$` (house convention), and a test hands in a fake.
 export type Shield = (input: unknown) => Promise<ShieldResult>
+// isUnread: the library works but did not read all of this text (ShieldResult.unread).
+export type LibraryFailure = (reason: string, isUnread?: boolean) => void
 
 // WHY a kind check: the library reply is parsed JSON from a child process; a reply whose value is not the kind of what was sent (a null or undefined for an object, an object for a string) is unusable, and Jev must not judge it. It counts as unavailable and the net redacts the original.
 const kindOf = (value: unknown): string => (value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value)
 const sameKind = (a: unknown, b: unknown): boolean => kindOf(a) === kindOf(b) // ubs:ignore — false positive: no secret value is compared or stored here
 
 // WHY the library is optional for the redaction itself and never throws (TRDD-1H5E0GI7): a missing library, a missing node and bun or any failure of the run leaves the net as the only redactor of THIS text, and the failure is reported to `onLibraryFailure` (reason, once per call) instead of being swallowed. The caller decides what an unusable library means: judgeCommand (register.tsx) does not send the evidence to Jev at all then (owner 2026-12-09: "library, no mod. it simply deactivate itself"), so the net-only text is never what Jev judges there. A path that builds evidence without a shield (the size gate, buildEvidence) is unaffected. It is never an allow by itself (the hits of a working library only ever set `redacted`, which downgrades an allow), and a shield that rejects counts as unavailable. When the library works, its hits count as a fired redaction and the net still runs on every string leaf of what the library returned.
-export async function redactInput(input: unknown, shield?: Shield, onLibraryFailure?: (reason: string) => void): Promise<{ value: unknown; redacted: boolean }> {
+export async function redactInput(input: unknown, shield?: Shield, onLibraryFailure?: LibraryFailure): Promise<{ value: unknown; redacted: boolean }> {
   let base = input
   let libraryFired = false
   if (shield !== undefined) {
     try {
       const result = await shield(input)
       if (!result.ok) {
-        onLibraryFailure?.(result.reason)
+        onLibraryFailure?.(result.reason, result.unread === true)
       } else if (sameKind(result.value, input)) {
         base = result.value
         libraryFired = result.hits > 0
       } else {
-        onLibraryFailure?.('the library reply was unusable')
+        onLibraryFailure?.('the library reply was unusable', true)
       }
     } catch {
       // unavailable: the net alone redacts this text; the reason is fixed text, never the error (it may carry request data)
-      onLibraryFailure?.('the library run threw')
+      onLibraryFailure?.('the library run threw', true)
     }
   }
   let netFired = false
@@ -633,7 +635,7 @@ const OTHER_HOME = /(?<=^|[\s"\x27`=:;|&(])\/(?:Users|home)\/[^/\s"\x27`]+/gi
 const OTHER_VOLUME = /(?<=^|[\s"\x27`=:;|&(])\/Volumes\/[^/\s"\x27`]+/gi
 
 // Spec B6: nothing machine-private reaches Jev. Order, and WHY: the literals first, LONGEST FIRST, so a project root inside a home or a temp folder becomes <project> before the shorter home or temp spelling can claim its prefix; then the temp roots and the generic home and volume patterns, which would otherwise split a project root before it matched; the secret redaction (redactInput) last, on the text that is left. Path literals match case-insensitively, because a case alias of the same folder (/users/x for /Users/x) reaches the same files.
-export async function redactForJev(text: string, context: RedactionContext, shield?: Shield, onLibraryFailure?: (reason: string) => void): Promise<{ text: string; secret: boolean; place: MarkPlace | null }> {
+export async function redactForJev(text: string, context: RedactionContext, shield?: Shield, onLibraryFailure?: LibraryFailure): Promise<{ text: string; secret: boolean; place: MarkPlace | null }> {
   type Literal = { find: string; replace: string; path: boolean }
   const literals: Literal[] = []
   const addPath = (find: string, replace: string) => {
@@ -1750,7 +1752,8 @@ export const FLOOR_REMEDIES: Record<string, string> = {
   "file-unresolved-link": "write to a path that resolves inside the project folder",
   "git-directory": "use git commands (git add, git commit and the like) for repository state; git hooks and git config are the person's to change, so ask the person",
   "auto-run-file": "ask the person to make the change",
-  "bash-settings": "ask the person to change the settings",
+  // WHY it names the way to read (TRDD-W7CKNN1U, issue 54): the refused commands were chains and pipes that only read, and the text spoke of changing. The other half stays: a change is for the person.
+  "bash-settings": "to read the file, run one command alone, with no chain, pipe or variable: tldr body FILE --from 1 --to 200 -f text, or tldr search WORDS FILE; reading is not what this rule forbids. To change it, ask the person",
 }
 
 // The deny reason of a floor: names it in plain words, says a fixed rule, not Jev, denied, and what to do instead.

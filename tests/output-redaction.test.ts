@@ -13,6 +13,15 @@ const DATA = '/data'
 const BRIDGE = `${DATA}/ssc/redact_bridge.mjs`
 const API = 'https://api.github.com/repos/Emasoft/secrets-shield-core/releases/latest'
 
+const isJson = (text: string): boolean => {
+  try {
+    JSON.parse(text)
+    return true
+  } catch {
+    return false
+  }
+}
+
 // The bridge's protocol for op "jsonl": one request line in, one {t, h} line out. This stand-in hides the token shape as v0.2.1 does (checked against the real bridge).
 function fakeBridge(stdin: string, mode: 'ok' | 'no-mark' | 'loose' = 'ok'): string {
   const request = JSON.parse(stdin.split('\n')[0] ?? '') as { op: string; t: string }
@@ -24,7 +33,15 @@ function fakeBridge(stdin: string, mode: 'ok' | 'no-mark' | 'loose' = 'ok'): str
       hits += 1
       return mode === 'ok' ? MARK : mode === 'loose' ? LOOSE : 'hidden'
     })
-  const t = request.op === 'jsonl' ? JSON.stringify(JSON.parse(request.t), (_key, value: unknown) => (typeof value === 'string' ? hide(value) : value)) : hide(request.t)
+  // As v0.4.0 does: a string that is one JSON document is decoded too, and a key that ends in "password=" makes the whole request fail (issue 88).
+  let failed = false
+  const read = (doc: string): string => JSON.stringify(JSON.parse(doc), (key: string, value: unknown) => {
+    if (key.endsWith('password=')) failed = true
+    if (typeof value !== 'string') return value
+    return /^\s*[[{]/.test(value) && isJson(value) ? read(value) : hide(value)
+  })
+  const t = request.op === 'jsonl' ? read(request.t) : hide(request.t)
+  if (failed) return JSON.stringify({ error: 'redaction threw Error' }) + '\n'
   return JSON.stringify({ t, h: { 'github-token': hits } }) + '\n'
 }
 
@@ -128,6 +145,135 @@ test('a secret at the start of a second line is still hidden, and the request ke
 })
 
 const esc = String.fromCharCode(27)
+type Sent = { op: string; t: string; passes?: string[] }
+const sent = (world: World): Sent[] => world.stdins.map((line) => JSON.parse(line) as Sent)
+
+// TRDD-SZY4SXSY (issue 2): the library is asked for secrets only, so a home path beside a secret stays usable.
+test('both requests for a tool result, the one without color codes too, ask for secrets only', async () => {
+  const world = makeWorld()
+  installed(world)
+  await redactOutput(fakeEngine(world), { stdout: `${esc}[31m/Users/someone/a.txt${esc}[0m ${TOKEN}` }, () => world.time)
+  expect(sent(world).map((request) => [request.op, request.passes])).toEqual([['jsonl', ['secrets']], ['jsonl', ['secrets']]])
+})
+
+// The library with a first answer of the given kind for every request that carries the option.
+function refusingOption(world: World, answer: () => unknown): EngineInterface {
+  const base = fakeEngine(world)
+  const run = base.process.run as unknown as (argv: readonly string[], opts?: { stdin?: string }) => Promise<unknown>
+  return { ...base, process: { ...base.process, run: async (argv: readonly string[], opts?: { stdin?: string }) => {
+    if ((JSON.parse(opts?.stdin ?? '{}') as Sent).passes === undefined) return await run(argv, opts)
+    world.stdins.push(opts?.stdin ?? '')
+    return answer()
+  } } } as unknown as EngineInterface
+}
+
+const REFUSALS: Record<string, () => unknown> = {
+  'an error': () => ranOk(JSON.stringify({ error: 'unknown field' }) + '\n'),
+  'a crash': () => { throw new Error('the child died') },
+  'no JSON': () => ranOk('TypeError: passes\n'),
+  'nothing': () => ranOk(''),
+  'an exit code': () => ({ ...ranOk('{}\n'), exitCode: 1 }),
+  'no hit counts': () => ranOk(JSON.stringify({ t: '{}' }) + '\n'),
+}
+for (const [name, answer] of Object.entries(REFUSALS)) test(`a library that answers the option with ${name} is asked again without it, in both requests, and the secret is still hidden`, async () => {
+  const world = makeWorld()
+  installed(world)
+  const refusing = refusingOption(world, answer)
+  const plain = await redactOutput(refusing, { stdout: `x ${TOKEN}` }, () => world.time)
+  expect(plain).toEqual({ kind: 'redacted', value: { stdout: `x ${MARK}` }, marks: [MARK] })
+  expect(sent(world).map((request) => request.passes)).toEqual([['secrets'], undefined])
+  world.stdins.length = 0
+  // The secret is only readable once the color codes are gone: the second request finds it.
+  const cut = await redactOutput(refusing, { stdout: `${TOKEN.slice(0, 9)}${esc}[31m${TOKEN.slice(9)}` }, () => world.time)
+  expect([cut.kind, JSON.stringify(cut).includes(TOKEN.slice(9))]).toEqual(['redacted', false])
+  expect(sent(world).map((request) => request.passes)).toEqual([['secrets'], undefined, ['secrets'], undefined])
+})
+
+test('a library that hangs on the option is not asked again: it used up the time of a result', async () => {
+  const world = makeWorld()
+  installed(world)
+  const hanging = refusingOption(world, () => {
+    world.time += 20_000
+    throw new Error('timed out')
+  })
+  const out = await redactOutput(hanging, { stdout: `x ${TOKEN}` }, () => world.time)
+  expect(out).toEqual({ kind: 'passed', cause: 'library', reason: 'the library gave no answer within 20 s' })
+  expect(sent(world).map((request) => request.passes)).toEqual([['secrets']])
+})
+
+// TRDD-B6KWD0R2 (issue 88): a token behind the escape of a JSON text. In the raw text it follows the letter n, so the library sees it only when it decodes the JSON.
+const escaped = (key: string, more = ''): string => JSON.stringify({ [key]: `x\n${TOKEN}${more}` })
+const IN_PIECES: Record<string, (json: string) => string> = {
+  'two .jsonl lines': (json) => `${escaped('first').replace(TOKEN, 'none')}\n${json}`,
+  'a log line': (json) => `12:00:01 [INFO] ${json} end`,
+  'a numbered line, windows line end': (json) => `42\t${json}\r\n43\tx`,
+  'a list on a diff line': (json) => `+[1, ${json}, "é"]\n-x`,
+}
+for (const [name, wrap] of Object.entries(IN_PIECES)) test(`a secret behind a JSON escape in ${name} is hidden, and nothing else changes`, async () => {
+  const world = makeWorld()
+  installed(world)
+  const out = await redactOutput(fakeEngine(world), { stdout: wrap(escaped('a')), stderr: '' }, () => world.time)
+  expect(out).toEqual({ kind: 'redacted', value: { stdout: wrap(escaped('a').replace(TOKEN, MARK)), stderr: '' }, marks: [MARK] })
+  expect(sent(world).map((request) => request.passes)).toEqual([['secrets'], ['secrets']])
+})
+
+test('a harmless result with JSON escapes comes back as it was, and one without them costs one run', async () => {
+  const world = makeWorld()
+  installed(world)
+  const texts = ['a {"n":"x\\ny"} b\n', '{"a":"\\u00e9 \\/ \\t"}\r\n\n[1, "\\n"]', '{"broken": "\\n"\n}{', '\\n {} []', '']
+  for (const stdout of texts) expect(await redactOutput(fakeEngine(world), { stdout, list: [stdout, { deep: stdout }] }, () => world.time)).toEqual({ kind: 'same' })
+  world.runs.length = 0
+  await redactOutput(fakeEngine(world), { stdout: 'a {"n":"x"} b\nc:\\new' }, () => world.time)
+  expect(world.runs.length).toBe(1)
+})
+
+test('one key that the library fails on does not leave the other secrets of the result visible', async () => {
+  const world = makeWorld()
+  installed(world)
+  const odd = (value: string): string => JSON.stringify({ 'password=': 'made up', key: value })
+  const out = await redactOutput(fakeEngine(world), { stdout: odd(TOKEN), stderr: `x ${TOKEN}`, list: ['é', { code: 0 }] }, () => world.time)
+  expect(out).toEqual({ kind: 'redacted', value: { stdout: odd(MARK), stderr: `x ${MARK}`, list: ['é', { code: 0 }] }, marks: [MARK] })
+  // one refused request, not asked again without the option, and one with every text
+  expect(sent(world).map((request) => request.passes)).toEqual([['secrets'], ['secrets']])
+})
+
+test('the plain reading of a refused result sends the field name with each text, never an index or a sign', async () => {
+  const world = makeWorld()
+  installed(world)
+  await redactOutput(fakeEngine(world), { stdout: TOKEN, data: { 'password=': 'a', api_key: 'b', ['k'.repeat(65)]: 'c' }, list: ['d\ne'] }, () => world.time)
+  expect(JSON.parse(sent(world)[1]?.t ?? '')).toEqual([`:\nstdout: ${TOKEN}`, ':\npassword: a', ':\napi_key: b', ':\nc', ':\nd\ne'])
+})
+
+test('a refused result with nothing found in its plain text is still reported as not redacted', async () => {
+  const world = makeWorld()
+  installed(world)
+  const out = await redactOutput(fakeEngine(world), { stdout: JSON.stringify({ 'password=': 'made up' }) }, () => world.time)
+  expect(out).toEqual({ kind: 'passed', cause: 'library', reason: 'the library refused the input: redaction threw Error' })
+})
+
+test('the readings of one result share one time limit, and what the first one hid stays hidden', async () => {
+  const world = makeWorld()
+  installed(world)
+  const limits: (number | undefined)[] = []
+  const base = fakeEngine(world)
+  const run = base.process.run as unknown as (argv: readonly string[], opts?: { stdin?: string; timeoutMs?: number }) => Promise<unknown>
+  const slow = { ...base, process: { ...base.process, run: async (argv: readonly string[], opts?: { stdin?: string; timeoutMs?: number }) => {
+    limits.push(opts?.timeoutMs)
+    world.time += 19_000
+    return await run(argv, opts)
+  } } } as unknown as EngineInterface
+  const out = await redactOutput(slow, { stdout: `${esc}[31m${TOKEN}${esc}[0m ${TOKEN}\n1 ${escaped('a')}` }, () => world.time)
+  expect([out.kind, limits]).toEqual(['redacted', [20_000, 20_000, 2_000]])
+  world.time += 100_000
+  limits.length = 0
+  const slower = { ...slow, process: { ...slow.process, run: async (argv: readonly string[], opts?: { stdin?: string; timeoutMs?: number }) => {
+    world.time += 2_000
+    return await (slow.process.run as unknown as typeof run)(argv, opts)
+  } } } as unknown as EngineInterface
+  const cut = await redactOutput(slower, { stdout: `x ${TOKEN} ${esc}[31m${TOKEN}\n1 ${escaped('a')}` }, () => world.time)
+  expect([cut.kind, limits]).toEqual(['redacted', [20_000, 19_000]])
+})
+
 // What one tool result becomes through the stand-in bridge.
 const redacted = (stdout: string) => {
   const world = makeWorld()
@@ -270,7 +416,7 @@ test('the write guard refuses an Edit, a Write or a NotebookEdit that adds a mar
 
 const slash = (args: string) => ({ command: 'jev-auto-allow', args, origin: { kind: 'composer' } as const, presentation: { isFullscreen: false, columns: 120 } })
 
-type Kit = { library: 'ok' | 'missing'; below: Record<string, unknown>; runs: string[]; logs: string[]; files: Map<string, string>; ran: string[]; hangFetch: boolean; fetches: number }
+type Kit = { library: 'ok' | 'missing'; below: Record<string, unknown>; runs: string[]; logs: string[]; files: Map<string, string>; ran: string[]; hangFetch: boolean; fetches: number; piecesFail?: boolean }
 
 // The engine stubs a session needs, the library installed and current by default (library 'missing': no copy and no network).
 function kit(on: On, init: Partial<Kit> = {}): Kit {
@@ -322,7 +468,12 @@ function kit(on: On, init: Partial<Kit> = {}): Kit {
     const argv = [...e.argv]
     world.runs.push(String(argv[0]))
     const answer = (stdout = '', exitCode = 0) => ({ value: { exitCode, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } })
-    if (argv[0] === 'node' || argv[0] === 'bun') return answer(fakeBridge(e.init?.stdin ?? ''))
+    if (argv[0] === 'node' || argv[0] === 'bun') {
+      const stdin = e.init?.stdin ?? ''
+      // The reading in pieces sends a list of lists.
+      if (world.piecesFail === true && (JSON.parse(stdin) as Sent).t.startsWith('[[')) return answer('', 1)
+      return answer(fakeBridge(stdin))
+    }
     // the git snapshot before a Bash command: a working folder that is no git repository
     if (argv[0] === 'git') return answer('', 128)
     return answer()
@@ -359,6 +510,17 @@ test('a rewrite made by a settings hook beneath is the one redacted', async ($, 
   await $.command.run(slash('on'))
   const answer = await $.classic.PostToolUse(bashResult('original\n'))
   expect(answer.updatedToolOutput).toEqual({ stdout: `shown ${MARK}`, stderr: '', interrupted: false, isImage: false })
+})
+
+test('a further reading that fails keeps what the first one hid, and one log line says that a secret may be visible', async ($, on) => {
+  const world = kit(on, { piecesFail: true })
+  await $.command.run(slash('on'))
+  for (const id of ['a', 'b']) {
+    const answer = await $.classic.PostToolUse({ ...bashResult(`x ${TOKEN}\n1 ${escaped('a')}`), tool_use_id: id })
+    expect(answer.updatedToolOutput).toEqual({ stdout: `x ${MARK}\n1 ${escaped('a')}`, stderr: '', interrupted: false, isImage: false })
+  }
+  expect(world.logs.filter((line) => line.includes('not read completely for secrets'))).toHaveLength(1)
+  expect(world.logs.filter((line) => line.includes('went to the model unredacted'))).toEqual([])
 })
 
 test('with the library missing, results go on unchanged and one log line names the cause', async ($, on) => {

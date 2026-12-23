@@ -543,7 +543,7 @@ test('with the shield library missing a Bash ask is answered by the configured d
   }
 })
 
-// WHY: every failure shape of the library deactivates Jev for the ask (the unusable reply kinds are fixed phrases in the note), and a failure of the radius redaction after a working command redaction does too: all of the evidence goes through the library or none of it is sent.
+// WHY: a library that reads no text at all deactivates Jev for the ask (the unusable reply kinds are fixed phrases in the note), and a failure of the radius redaction after a working command redaction does too: all of the evidence goes through the library or none of it is sent.
 test('a library that fails after the command text, or answers an unusable reply, leaves the ask inactive with no Jev run', async ($, on) => {
   const logs: string[] = []
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, logs)
@@ -553,7 +553,8 @@ test('a library that fails after the command text, or answers an unusable reply,
     // First reply good, second (the radius text) not JSON.
     libraryReply = (json) => { call += 1; return call === 1 ? { t: json, hits: 0 } : { t: 'not json {', hits: 0 } }
     const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'mytool run' }, tool_use_id: 't-lib-second' })
-    expect([verdict.decision, call]).toEqual(['deny', 2])
+    // 4: the second run fails, then the harmless text is tried with node and bun and fails too, so the library counts as unusable.
+    expect([verdict.decision, call]).toEqual(['deny', 4])
     expect(calls).toEqual([])
     expect(logs).toEqual(['Jev check inactive for this ask: the secrets library is unavailable (it gave no usable answer); answering the configured fallback (no).'])
   } finally {
@@ -635,6 +636,11 @@ test('redactInput reports a reply of the wrong kind and a run that throws, once 
     return [out.value, reports]
   }
   expect(await reportsOf(async () => ({ ok: true, value: null, hits: 0 }))).toEqual(['plain text', ['the library reply was unusable']])
+  // Both count as a text that was not read, so the ask is denied and the default does not answer.
+  const unread: (boolean | undefined)[] = []
+  await redactInput('x', async () => ({ ok: true, value: null, hits: 0 }), (_reason, isUnread) => unread.push(isUnread))
+  await redactInput('x', async () => { throw new Error('x') }, (_reason, isUnread) => unread.push(isUnread))
+  expect(unread).toEqual([true, true])
   expect(await reportsOf(async () => { throw new Error('SECRET-SENTINEL') })).toEqual(['plain text', ['the library run threw']])
 })
 

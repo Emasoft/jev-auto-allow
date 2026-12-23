@@ -692,8 +692,8 @@ async function scriptVerified($: EngineInterface, tree: string, script: string):
   }
 }
 
-// Whether a command parseTempWrite read writes nothing but new things really inside the temp folder (TRDD-H5R2CF62); false sends it to Jev. WHY only new paths: other sessions and the release tools keep files in /tmp, and a copy into an existing folder could also write through a link inside it.
-async function tempWriteIsHarmless($: EngineInterface, call: TempWrite, env: PathEnv): Promise<boolean> {
+// Whether a command parseTempWrite read writes nothing but new things really inside the temp folder (TRDD-H5R2CF62), or makes folders in the project; false sends it to Jev. WHY only new paths: other sessions and the release tools keep files in /tmp, and a copy into an existing folder could also write through a link inside it.
+async function tempWriteIsHarmless($: EngineInterface, call: TempWrite, env: AskPathEnv): Promise<boolean> {
   const lookAt = async (path: string) => {
     try {
       return await $.fs.stat(path, { resolve: true })
@@ -706,11 +706,19 @@ async function tempWriteIsHarmless($: EngineInterface, call: TempWrite, env: Pat
     const real = lexicalPath((await realPathOf($, path)) ?? "/")
     return policyTempPath(real) && !protectedRemovalPath(real) && !isRepositoryFile(real) && !/\/(?:\.?bin|node_modules|moddev-jscpd)(?:\/|$)/i.test(real)
   }
+  // WHY a folder in the project is fine too (TRDD-TT0B4V0D, issue 26): mkdir changes nothing that is there, and what is written into the folder later is judged on its own. WHY the slash: runsTextLater knows .git, .claude, bin, node_modules, .husky and workflow folders by the slash after the name, and the folder itself must count too. WHY not when the project holds the home folder: it then holds .ssh and the like.
+  const isInProject = async (path: string) => {
+    if (!env.rootKnown || !env.rootResolved || env.realRoot === "/" || nearUnder(env.home, env.realRoot)) return false
+    // The path as written too: a link outside the project that leads into it is not what the command says.
+    if (![env.root, env.realRoot].some((root) => under(path, root))) return false
+    const real = lexicalPath((await realPathOf($, path)) ?? "/")
+    return under(real, env.realRoot) && !protectedRemovalPath(real) && !runsTextLater(`${real}/`)
+  }
   const isNewInTemp = async (path: string) => (await isInTemp(path)) && (await lookAt(path)) === null && !(await $.fs.exists(path))
   try {
     if ("paths" in call) {
       // A folder that is already there is left as it is, so mkdir needs no new path.
-      for (const path of call.paths) if (!(await (call.head === "mkdir" ? isInTemp(path) : isNewInTemp(path)))) return false
+      for (const path of call.paths) if (!(await (call.head === "mkdir" ? (await isInTemp(path)) || isInProject(path) : isNewInTemp(path)))) return false
       return true
     }
     const source = await lookAt(call.source)
@@ -1065,6 +1073,7 @@ async function redactionContextOf($: EngineInterface, env: AskPathEnv) {
   return { roots: [env.root, env.realRoot], worktrees: boundaries.known ? boundaries.roots : [], home: env.home, literals }
 }
 
+const UNREAD_WHY = `jev-auto-allow could not confirm this call is safe (the secrets library could not read all of its text, so nothing was sent to Jev). Put JSON data in a file, or split the command.`
 const LITERALS_WHY = `jev-auto-allow could not confirm this call is safe (it could not verify its private-literals file, so nothing was sent to Jev).`
 
 // Spec B5: Jev judges the REDACTED command and the REDACTED blast radius. Every failure, escape, malformed or truncated answer abstains, and decideAsk turns an abstain into a deny with this why as its reason (USER 2026-12-06: the mod never leaves an ask to the person while it is on).
@@ -1078,15 +1087,21 @@ async function judgeCommand($: EngineInterface, command: string, env: AskPathEnv
     })
     const context = await redactionContextOf($, env)
     if (context === null) return { kind: "abstain", why: LITERALS_WHY }
-    // WHY the library decides whether Jev is asked at all (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod. it simply deactivate itself"): the library (shield-runtime) is what keeps secrets out of the evidence, so with it unusable (missing, no node or bun, failed run) no evidence is built for Jev and no Jev run starts; the result is "inactive", which decideAsk answers like Jev off. The library attempt itself still runs on every such ask (its release lookup and download are how it installs itself).
+    // WHY the library decides whether Jev is asked at all (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod. it simply deactivate itself"): the library (shield-runtime) is what keeps secrets out of the evidence, so with it unusable (missing, no node or bun, or it reads no text at all) no evidence is built for Jev and no Jev run starts; the result is "inactive", which decideAsk answers like Jev off. The library attempt itself still runs on every such ask (its release lookup and download are how it installs itself).
     // WHY the two redactions stay sequential and the first failure returns at once: each library run can cost a GitHub lookup (30 s limit) plus a node or bun run (40 s limit), and two at once could both start an install; after one failure the second would only repeat the wait. A failure of the second (the radius text) after a working first one also leaves the ask inactive: all of the evidence goes through the library or none of it is sent.
     let libraryFailure: string | null = null
     const shield: Shield = (input) => redactWithLibrary($, input)
-    const noteFailure = (reason: string) => { libraryFailure ??= reason }
+    let isUnread = false
+    const noteFailure = (reason: string, isTextUnread = false) => {
+      if (libraryFailure === null) isUnread = isTextUnread
+      libraryFailure ??= reason
+    }
+    // WHY a refusal for an unread text (TRDD-RWJYWWZY): "inactive" gets the default answer, which can be yes, so a command could avoid Jev by holding a text that the library refuses or reads too slowly.
+    const unjudged = (why: string): CommandJudgment => (isUnread ? { kind: "abstain", why: UNREAD_WHY } : { kind: "inactive", why })
     const shownCommand = await redactForJev(command, context, shield, noteFailure)
-    if (libraryFailure !== null) return { kind: "inactive", why: libraryFailure }
+    if (libraryFailure !== null) return unjudged(libraryFailure)
     const shownRadius = await redactForJev(nothingLost ? `${radius}\n${NOTHING_LOST_FACT}` : radius, context, shield, noteFailure)
-    if (libraryFailure !== null) return { kind: "inactive", why: libraryFailure }
+    if (libraryFailure !== null) return unjudged(libraryFailure)
     if (shownCommand.text.length + shownRadius.text.length + 64 > EVIDENCE_CAP) return { kind: "abstain", why: `jev-auto-allow could not confirm this command is safe (the command and what it touches are too large for the Jev check).` }
     // The interim abstain of a Jev allow (orchestrator 2026-12-06) is LIFTED by the USER answer 2026-12-06 "Jev judges all, its yes counts (Recommended)": a confident Jev allow authorizes again.
     // WHY two runs: Jev answers vary between runs (measured 2026-12-06: the same dangerous command got p(allow) 0.85, then 0.77), so an allow needs both to meet the allow conditions. This only tightens: the second run can never turn a refusal into an allow. In parallel, so both share one JEV_TIMEOUT_MS.
@@ -1159,7 +1174,8 @@ function selectedOf(stdout: string): string | null {
   }
 }
 // Spec H: the checkpoint plan of a command about to run, or null when it removes nothing inside the project or a worktree. Throws nothing the caller does not catch.
-type Checkpoint = { holder: string; paths: string[] }
+// patterns: the folder of each target that is a glob, relative to the holder; the files it matches are not known.
+type Checkpoint = { holder: string; paths: string[]; patterns: string[] }
 
 async function checkpointPlan($: EngineInterface, command: string): Promise<Checkpoint[] | "git-unknown" | null> {
   const parsed = parseRemoval(command)
@@ -1171,7 +1187,7 @@ async function checkpointPlan($: EngineInterface, command: string): Promise<Chec
   const containers = [...new Set([env.realRoot, ...(boundaries.known ? boundaries.roots : [])])].sort((a, b) => b.length - a.length)
   const { targets, hidden } = policyTargets(parsed, env.cwd, env.home)
   for (const operand of shape?.operands ?? []) targets.push({ abs: lexicalPath(operand.startsWith("/") ? operand : `${env.cwd}/${operand}`), glob: false, dir: "" })
-  const byHolder = new Map<string, string[]>()
+  const byHolder = new Map<string, Omit<Checkpoint, "holder">>()
   for (const target of targets) {
     const real = await targetRealPath($, target)
     const holder = containers.find((root) => nearUnder(real, root))
@@ -1182,32 +1198,45 @@ async function checkpointPlan($: EngineInterface, command: string): Promise<Chec
       if (landsInNormalProjectFolder(realDest, containers)) continue
     }
     const rel = (target.glob ? target.dir : real).slice(holder.length).replace(/^\/+/, "")
-    byHolder.set(holder, [...(byHolder.get(holder) ?? []), ...(rel === "" || target.glob ? [] : [rel])])
+    const plan = byHolder.get(holder) ?? { paths: [], patterns: [] }
+    if (target.glob) plan.patterns.push(rel === "" ? "." : rel)
+    else if (rel !== "") plan.paths.push(rel)
+    byHolder.set(holder, plan)
   }
   // An unread or hidden removal part has no target to name: the cwd decides which checkout to protect.
   if (hidden) {
     const realCwd = lexicalPath((await realPathOf($, env.cwd)) ?? env.cwd)
     const holder = containers.find((root) => nearUnder(realCwd, root))
-    if (holder !== undefined && !byHolder.has(holder)) byHolder.set(holder, [])
+    if (holder !== undefined && !byHolder.has(holder)) byHolder.set(holder, { paths: [], patterns: [] })
   }
   if (byHolder.size === 0) return null
   if (!boundaries.known) return "git-unknown"
   // Not a repository: no checkpoint is possible; project removals there are already limited to safe-delete and regenerable items.
   if (!boundaries.git) return null
-  return [...byHolder].map(([holder, paths]) => ({ holder, paths }))
+  return [...byHolder].map(([holder, plan]) => ({ holder, ...plan }))
 }
 
 const CHECKPOINT_MESSAGE_MAX = 200
 
 // Directives 2 and 3: the tracked targets are staged and everything staged is committed BEFORE the removal runs ("Staged + targets"). Returns null when done, else why it failed. WHY never `git add -u --` with no path: with an empty list it would stage every tracked change of the checkout.
+// hasSnapshot: this command's snapshot was saved, so the tracked changes and the staged files are kept under a ref. WHY it then commits only for a tracked target (TRDD-2SJYXO6A, issue 90): the owner ordered the commit "if they are tracked" (2026-12-06). For a removal whose target is untracked or cannot be read, the commit took the staged files of a person, or of a git commit still in its hook, under a message of the mod. The owner did not speak of a target that cannot be read; leaving it to the snapshot is the reading of an agent. A glob counts as tracked when its folder holds a tracked file. Without a snapshot the commit is made as before, because nothing else keeps the staged files.
 // `by`: the Date.now() past which no git call of the checkpoint starts (no end when absent); tool.run shares one CHECKPOINT_TOTAL_MS across every worktree.
-async function runCheckpoint($: EngineInterface, plan: Checkpoint, by: number = Infinity): Promise<string | null> {
+async function runCheckpoint($: EngineInterface, plan: Checkpoint, hasSnapshot: boolean, by: number = Infinity): Promise<string | null> {
   const lsFilesBy = Math.min(by, Date.now() + LS_FILES_TOTAL_MS)
   const tracked: string[] = []
   for (const path of plan.paths) {
     const isIn = await isTracked($, plan.holder, path, lsFilesBy)
     if (isIn === null) return "git ls-files failed"
     if (isIn) tracked.push(path)
+  }
+  if (tracked.length === 0 && hasSnapshot) {
+    let isAnyTracked = false
+    for (const folder of plan.patterns) {
+      const isIn = await isTracked($, plan.holder, folder, lsFilesBy)
+      if (isIn === null) return "git ls-files failed"
+      isAnyTracked ||= isIn
+    }
+    if (!isAnyTracked) return null
   }
   // WHY the shared end (review 2026-12-11): add, diff and commit run in each affected worktree, so several slow worktrees could pass the 20-minute $ limit of tool.run. Past `by` no git call starts and the checkpoint fails as a timeout does: the rejection reaches the catch of the tool.run hook, which refuses the removal.
   const run = (args: readonly string[]) => {
@@ -1238,20 +1267,20 @@ let snapshotSkipUntil = 0
 let snapshotFailed = false
 const SNAPSHOT_FAILED_LOG = "could not save a git snapshot; commands run without one."
 
-// The snapshot of one command: true = saved, nothing to save, or skipped after a recent failure (the command may run); false = failed and not skipped.
+// The snapshot of one command: "saved" = saved, or nothing to save; "partial" = saved, but not the staged files, which git cannot write during a merge conflict; "skipped" = not tried after a recent failure; "failed" = tried and failed.
 // noteSnapshot sits outside the try. A failed log call in it does not reach the .catch of the tool.run hook: the engine drops it (seen on 2026-12-10 with a throwing and a refusing ui.log stub).
-async function takeSnapshot($: EngineInterface, command: string): Promise<boolean> {
+async function takeSnapshot($: EngineInterface, command: string): Promise<"saved" | "partial" | "skipped" | "failed"> {
   const at = await clockNow($)
   // WHY `at < until` is false for NaN: a clock that cannot be read skips nothing.
-  if (!isDiscardCommand(command) && at < snapshotSkipUntil) return true
-  let saved = false
+  if (!isDiscardCommand(command) && at < snapshotSkipUntil) return "skipped"
+  let result: "saved" | "partial" | "failed" = "failed"
   try {
-    saved = await runSnapshot($, command)
+    result = await runSnapshot($, command)
   } catch {
-    saved = false
+    // stays "failed"
   }
-  noteSnapshot($, saved, at)
-  return saved
+  noteSnapshot($, result !== "failed", at)
+  return result
 }
 
 function noteSnapshot($: EngineInterface, saved: boolean, at: number): void {
@@ -1266,13 +1295,13 @@ function noteSnapshot($: EngineInterface, saved: boolean, at: number): void {
   logAt($, at, SNAPSHOT_FAILED_LOG)
 }
 
-// WHY these folders: the checkout holding the real cwd, plus every worktree or project root the command text names, since a command can discard work in a checkout other than its cwd. true when there is nothing to save (not a repository, no checkout involved).
-async function runSnapshot($: EngineInterface, command: string): Promise<boolean> {
+// WHY these folders: the checkout holding the real cwd, plus every worktree or project root the command text names, since a command can discard work in a checkout other than its cwd. "saved" also when there is nothing to save (not a repository, no checkout involved).
+async function runSnapshot($: EngineInterface, command: string): Promise<"saved" | "partial" | "failed"> {
   const env = await pathEnv($)
   const realCwd = lexicalPath((await realPathOf($, env.cwd)) ?? env.cwd)
   const boundaries = await boundariesOf($, env.realRoot)
-  if (!boundaries.known) return false
-  if (!boundaries.git) return true
+  if (!boundaries.known) return "failed"
+  if (!boundaries.git) return "saved"
   const containers = [...new Set([env.realRoot, ...boundaries.roots])].sort((a, b) => b.length - a.length)
   const folders = new Set<string>()
   const holder = containers.find((root) => nearUnder(realCwd, root))
@@ -1288,9 +1317,9 @@ async function runSnapshot($: EngineInterface, command: string): Promise<boolean
     if (!containers.some((container) => nearUnder(real, container))) continue
     folders.add(real)
   }
-  if (folders.size === 0) return true
+  if (folders.size === 0) return "saved"
   const result = await $.process.run(["sh", "-c", SNAPSHOT_SCRIPT, "jev-auto-allow", ...folders], { timeoutMs: SNAPSHOT_TIMEOUT_MS })
-  return result.exitCode === 0
+  return result.exitCode === 0 ? "saved" : result.exitCode === 3 ? "partial" : "failed"
 }
 
 // WHY only a command that can discard work is refused when the snapshot failed: an unattended agent must never stall on a git problem, so every other command runs without one.
@@ -2438,16 +2467,16 @@ export const register: Register = on => {
     if (!(await isOnNow($, false))) return next(e)
     const command = typeof e.command === "string" ? e.command : ""
     // WHY before checkpointPlan: the snapshot covers every command, a removal or not. A failure refuses only a command that can discard work (isDiscardCommand).
-    const snapshotSaved = await takeSnapshot($, command)
+    const snapshot = await takeSnapshot($, command)
     // Issue 56 (owner 2026-12-20: "grant full permission to the janitor, no matter what it does"): the snapshot is still tried for a janitor subagent, but neither a failed snapshot nor the checkpoint refuses its call. WHY no checkpoint at all: it commits whatever is staged, which the janitor did not ask for. The cost, stated to the owner: without a snapshot, what it deletes may not be recoverable.
     if (isJanitorAgent(e.agentId)) return redactToolError($, await next(e))
-    if (!snapshotSaved && isDiscardCommand(command)) return refused(e.agentId, SNAPSHOT_BLOCK_REASON)
+    if (snapshot === "failed" && isDiscardCommand(command)) return refused(e.agentId, SNAPSHOT_BLOCK_REASON)
     try {
       const plan = await checkpointPlan($, command)
       if (plan === "git-unknown") return refused(e.agentId, CHECKPOINT_BLOCK_REASON)
       const checkpointBy = Date.now() + CHECKPOINT_TOTAL_MS
       for (const one of plan ?? []) {
-        if ((await runCheckpoint($, one, checkpointBy)) !== null) return refused(e.agentId, CHECKPOINT_BLOCK_REASON)
+        if ((await runCheckpoint($, one, snapshot === "saved", checkpointBy)) !== null) return refused(e.agentId, CHECKPOINT_BLOCK_REASON)
       }
     } catch {
       return refused(e.agentId, CHECKPOINT_BLOCK_REASON)
