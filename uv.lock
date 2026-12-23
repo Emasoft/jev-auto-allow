@@ -201,7 +201,7 @@ wheels = [
 
 [[package]]
 name = "jev-auto-allow"
-version = "0.3.11"
+version = "0.3.12"
 source = { editable = "." }
 
 [package.optional-dependencies]
