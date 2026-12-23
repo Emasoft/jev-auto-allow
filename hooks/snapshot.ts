@@ -55,6 +55,38 @@ export const SNAPSHOT_SCRIPT: string = [
   "",
 ].join("\n")
 
+// The save before a forced removal of a worktree (issue 96). WHY apart from the snapshot above: that one leaves untracked files out, and here the folder itself goes.
+export const WORKTREE_SAVE_SCRIPT: string = [
+  "# Args: a worktree folder. Saves everything in it that git does not ignore under refs/jev-auto-allow/worktrees; changes no branch, index or file.",
+  "export GIT_AUTHOR_NAME=jev-auto-allow GIT_AUTHOR_EMAIL=jev-auto-allow@localhost GIT_COMMITTER_NAME=jev-auto-allow GIT_COMMITTER_EMAIL=jev-auto-allow@localhost GIT_OPTIONAL_LOCKS=0",
+  "export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=core.fsmonitor GIT_CONFIG_VALUE_0=false GIT_CONFIG_KEY_1=core.hooksPath GIT_CONFIG_VALUE_1=/dev/null",
+  "cd \"$1\" || exit 1",
+  "# The folder must be the top of a checkout, or the files of another one would be saved.",
+  "[ \"$(git rev-parse --show-toplevel)\" = \"$(pwd -P)\" ] || exit 1",
+  "index=$(git rev-parse --git-path index) || exit 1",
+  "dir=$(mktemp -d \"${TMPDIR:-/tmp}/jev-auto-allow.XXXXXX\") || exit 1",
+  "copy=$dir/index",
+  "trap 'rm -f \"$copy\" \"$copy.lock\"; rmdir \"$dir\"' EXIT",
+  "cp -p \"$index\" \"$copy\" || exit 1",
+  "staged=$(GIT_INDEX_FILE=$copy git write-tree) || exit 1",
+  "GIT_INDEX_FILE=$copy git add -A || exit 1",
+  "# A nested repository or a submodule is kept as a link only, without its files.",
+  "GIT_INDEX_FILE=$copy git ls-files -s > \"$dir/list\" || exit 1",
+  "links=$(grep -c '^160000 ' \"$dir/list\"); rm -f \"$dir/list\"",
+  "[ \"$links\" = 0 ] || exit 1",
+  "tree=$(GIT_INDEX_FILE=$copy git write-tree) || exit 1",
+  "head=$(git rev-parse -q --verify 'HEAD^{commit}') || exit 1",
+  "ref=refs/jev-auto-allow/worktrees/$head-$tree-$staged",
+  "set -- -p \"$head\"",
+  "if [ \"$staged\" != \"$tree\" ]; then",
+  "  second=$(git commit-tree \"$staged\" -p \"$head\" -m 'jev-auto-allow: staged files') || exit 1",
+  "  set -- \"$@\" -p \"$second\"",
+  "fi",
+  "commit=$(git commit-tree \"$tree\" \"$@\" -m 'jev-auto-allow: worktree before its removal') || exit 1",
+  "git update-ref \"$ref\" \"$commit\"",
+  "",
+].join("\n")
+
 // WHY this exists: it decides two things: whether a FAILED snapshot refuses the command, and whether the command still tries a snapshot in the 60 s after a failure. A miss lets the command run without a snapshot after a failure; a false hit costs a refusal.
 // WHY per segment and by the FIRST git or zip word: one regex over the whole text rescans the rest from every "git", which is quadratic on a long command, and this runs before every Bash command.
 export function isDiscardCommand(command: string): boolean {

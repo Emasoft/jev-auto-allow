@@ -19,7 +19,7 @@ import {
   policyTargets,
   policyTempPath,
   safeDeleteRemedy,
-  worktreeRemoveOperand,
+  worktreeRemoval,
 } from "../hooks/blast-radius.js"
 import { DENY_NUDGE, FLOOR_NO_BYPASS, markPlace, POLICY_PRIORITIES, policyJevRequest, redactForJev } from "../hooks/logic.js"
 import { register } from "../hooks/register.js"
@@ -75,6 +75,8 @@ type World = {
   // The release scripts are untracked (git ls-files --error-unmatch fails) or changed since HEAD (git diff --quiet HEAD fails).
   scriptsUntracked?: boolean
   scriptsDirty?: boolean
+  // What git says about one worktree (issue 96): its index entries, its status, its lock; saveFails: its files cannot be saved.
+  tree?: { root: string; entries?: string; status?: string; isLocked?: boolean; saveFails?: boolean }
   // The git snapshot before a command is saved; by default it fails, because no shell runs in the tests.
   snapshot?: boolean | "partial"
 }
@@ -161,6 +163,7 @@ function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on",
     }
     if (argv[0] === "ls") return answer(`${world.literals?.mode ?? "-rw-------"} 1 501 20 10 Dec 6 00:00 ${argv[3] ?? ""}`)
     if (argv[0] === "id") return answer("501\n")
+    if (argv[0] === "sh" && argv[3] === "jev-auto-allow-worktree") return answer("", world.tree?.saveFails ? 1 : 0)
     if (argv[0] === "sh" && world.snapshot !== undefined) return answer("", world.snapshot === "partial" ? 3 : 0)
     if (argv[0] !== "git") return { deny: "unexpected command" }
     const at = argv.indexOf("-C")
@@ -168,7 +171,9 @@ function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on",
     const sub = argv.slice(at + 2).filter((word) => word !== "--literal-pathspecs")
     if (world.git === "error") return answer("", 1, "fatal: synthetic failure")
     if (world.git === "plain") return answer("", 128, "fatal: not a git repository (or any of the parent directories): .git")
-    if (sub[0] === "worktree") return answer([world.root, ...(world.worktrees ?? [])].map((root) => `worktree ${root}\nHEAD 0000000\nbranch refs/heads/fixture\n`).join("\n"))
+    if (sub[0] === "worktree") return answer([world.root, ...(world.worktrees ?? [])].map((root) => `worktree ${root}\nHEAD 0000000\nbranch refs/heads/fixture\n${world.tree?.isLocked && world.tree.root === root ? "locked claude agent\n" : ""}`).join("\n"))
+    if (world.tree !== undefined && dir === world.tree.root && sub[0] === "ls-files" && sub.includes("-v")) return answer(world.tree.entries ?? "")
+    if (world.tree !== undefined && dir === world.tree.root && sub[0] === "status") return answer(world.tree.status ?? "")
     if (sub[0] === "ls-files" && sub.includes("--error-unmatch")) return answer("", world.scriptsUntracked ? 1 : 0)
     // committedUnchanged: the tagged index entries and the status of one path; a path the world does not list has neither.
     if (sub[0] === "ls-files" && sub.includes("-v")) return answer(world.committed?.[sub.at(-1) ?? ""]?.entries ?? "")
@@ -205,8 +210,8 @@ test("D: caches below the home cache folders, or an exact cache segment; never a
 })
 
 test("E: regenerable segments and files inside the project; *_dev folders are not", () => {
-  for (const yes of ["/dist", "/a/build/x.js", "/node_modules", "/.venv", "/.janitor/state/x", "/.janitor/logs", "/pkg/x.pyc", "/.coverage", "/obj/a.o", "/A.class", "/target/debug"]) expect([yes, policyRegenerableRel(yes)]).toEqual([yes, true])
-  for (const no of ["", "/", "/src/build.ts", "/.janitor", "/reports_dev/x", "/scripts_dev", "/src/a.ts", "/../dist"]) expect([no, policyRegenerableRel(no)]).toEqual([no, false])
+  for (const yes of ["/dist", "/a/build/x.js", "/node_modules", "/.venv", "/.janitor/state/x", "/.janitor/logs", "/pkg/x.pyc", "/.coverage", "/obj/a.o", "/A.class", "/target/debug", "/scripts_dev/__pycache__/x"]) expect([yes, policyRegenerableRel(yes)]).toEqual([yes, true])
+  for (const no of ["", "/", "/src/build.ts", "/.janitor", "/reports_dev/x", "/reports_dev/build/notes.md", "/docs_dev/coverage/x", "/scripts_dev", "/src/a.ts", "/../dist"]) expect([no, policyRegenerableRel(no)]).toEqual([no, false])
 })
 
 test("F: the newest janitor version is picked by semver, never by text sort", () => {
@@ -234,9 +239,7 @@ test("3e and 4: git rm --cached and a non-forced git worktree remove, written al
   expect(gitRmCachedOnly("git rm --cached src/a.ts")).toBe(true)
   expect(gitRmCachedOnly("git rm -r --cached -- dir")).toBe(true)
   for (const no of ["git rm src/a.ts", "git rm --cached a; rm b", "git rm --cached -f a", "git rm --cached", "git rm --cached \x27*.ts\x27"]) expect([no, gitRmCachedOnly(no)]).toEqual([no, false])
-  expect(worktreeRemoveOperand("git worktree remove /w/b")).toBe("/w/b")
-  expect(worktreeRemoveOperand("git worktree remove --force /w/b")).toBeNull()
-  expect(worktreeRemoveOperand("git worktree remove -f /w/b")).toBeNull()
+  expect(worktreeRemoval("git worktree remove /w/b")).toEqual({ path: "/w/b", isForced: false })
   expect(parseWorktreeList("worktree /a\nHEAD 1\n\nworktree /b\nbare\n")).toEqual(["/a", "/b"])
   expect(parseWorktreeList("")).toBeNull()
 })
@@ -704,6 +707,110 @@ test("checkpoint: while snapshots are skipped after a failure, an unread removal
   expect(await commits()).toEqual([1, 0])
 })
 
+// --- a forced removal of a worktree (issue 96) ---
+
+const WT = "/repo-wt/.claude/worktrees/done"
+const worktreeWorld = (tree: Partial<NonNullable<World["tree"]>> = {}): World => ({
+  root: "/repo-wt", git: "repo", worktrees: [WT, "/repo-wt/.claude/worktrees/other"], staged: false, snapshot: true, versions: ["3.11.1"],
+  tree: { root: WT, entries: entry("src/a.ts"), status: " M src/a.ts\0?? new.txt\0!! node_modules/x.js\0!! dist/y.js\0", ...tree },
+})
+
+test("forced worktree removal: only this exact form is read", () => {
+  for (const command of [`git worktree remove --force ${WT}`, `git worktree remove -f ${WT}`, `git worktree remove ${WT} --force`, `git -C /repo-wt worktree remove --force ${WT}`]) expect([command, worktreeRemoval(command)]).toEqual([command, { path: WT, isForced: true }])
+  for (const command of [`git worktree remove -f -f ${WT}`, `git worktree remove -ff ${WT}`, `git worktree remove --force ${WT}/../x`, `git worktree remove --force ${WT} /b`, `git -C sub worktree remove --force ${WT}`, `git worktree prune --force ${WT}`, `git worktree remove --force ${WT} && ls`]) expect([command, worktreeRemoval(command)]).toEqual([command, null])
+})
+
+test("forced worktree removal: allowed without Jev when nothing is lost, and its files are saved before it runs", async ($, on) => {
+  const { calls, ran, logs } = kit(on, worktreeWorld(), { jev: "off", yesNoDefault: "no" })
+  await $.command.run(run("on"))
+  for (const command of [`git worktree remove --force ${WT}`, `git -C /repo-wt worktree remove -f ${WT}`]) {
+    ran.length = 0
+    calls.length = 0
+    await $.tool.call({ tool: "Bash", command })
+    expect([command, ran]).toEqual([command, [command]])
+    const saves = calls.filter((call) => call.argv[3] === "jev-auto-allow-worktree")
+    expect(saves.map((call) => call.argv.slice(4))).toEqual([[WT]])
+    expect(calls.some((call) => call.argv[0] === "git" && gitSub(call)[0] === "commit")).toBe(false)
+  }
+  expect(logs.filter((line) => line.includes("the files of the worktree done are saved"))).toHaveLength(2)
+})
+
+test("forced worktree removal: refused when something in it would be lost, and the reason names it", async ($, on) => {
+  const world = worktreeWorld()
+  const { calls } = kit(on, world, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const cases: [Partial<NonNullable<World["tree"]>>, string][] = [
+    [{ isLocked: true }, "it is locked"],
+    [{ entries: entry("src/a.ts") + entry("vendor/lib", "H", "160000") }, "vendor/lib"],
+    [{ entries: entry("src/a.ts", "S") }, "src/a.ts"],
+    [{ entries: entry("src/a.ts", "h") }, "src/a.ts"],
+    [{ status: "?? clone/\0" }, "clone/"],
+    [{ status: "!! .env\0!! node_modules/x.js\0" }, "would be lost: .env. Move"],
+    [{ status: "!! reports_dev/notes.md\0" }, "reports_dev/notes.md"],
+    [{ status: "!! reports_dev/build/notes.md\0!! downloads_dev/x/node_modules/y.js\0" }, "would be lost: reports_dev/build/notes.md. Move"],
+    [{ status: ["a", "b", "c", "d", "e", "f", "g"].map((name) => `!! ${name}.sqlite\0`).join("") }, "and 2 more"],
+  ]
+  for (const [tree, text] of cases) {
+    world.tree = { ...worktreeWorld(tree).tree! }
+    const verdict = await $.tool.check(bash(`git worktree remove --force ${WT}`))
+    expect([text, verdict.decision, verdict.reason]).toEqual([text, "deny", expect.stringContaining(text)])
+  }
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("a worktree removal without --force is refused for ignored files too, and saves the worktree before it runs", async ($, on) => {
+  const world = worktreeWorld({ status: "!! .env\0" })
+  const { calls, ran } = kit(on, world, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const command = `git worktree remove ${WT}`
+  expect(await $.tool.check(bash(command))).toMatchObject({ decision: "deny", reason: expect.stringContaining("would be lost: .env. Move") })
+  world.tree = { ...worktreeWorld({ status: "!! node_modules/x.js\0" }).tree! }
+  await $.tool.call({ tool: "Bash", command })
+  expect([ran, calls.filter((call) => call.argv[3] === "jev-auto-allow-worktree").map((call) => call.argv[4])]).toEqual([[command], [WT]])
+})
+
+test("forced worktree removal: never the main checkout, an unknown folder or the worktree of this session", async ($, on) => {
+  const world = worktreeWorld()
+  kit(on, world, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  for (const path of ["/repo-wt", "/repo-wt/src", "/elsewhere"]) expect([path, (await $.tool.check(bash(`git worktree remove --force ${path}`))).decision]).toEqual([path, "deny"])
+  world.cwd = `${WT}/src`
+  world.dirs = [`${WT}/src`]
+  expect((await $.tool.check(bash(`git worktree remove --force ${WT}`))).decision).toBe("deny")
+})
+
+test("forced worktree removal: not run when its files could not be saved", async ($, on) => {
+  const { ran } = kit(on, worktreeWorld({ saveFails: true }), { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const failed = await $.tool.call({ tool: "Bash", command: `git worktree remove --force ${WT}` }) as { isError?: boolean; text?: string }
+  expect([failed.isError, failed.text, ran]).toEqual([true, expect.stringContaining("could not save the files of this worktree"), []])
+})
+
+test("forced worktree removal: a janitor subagent's runs even when its files could not be saved (issue 52), any other subagent's does not", async ($, on) => {
+  const { calls, ran, logs } = kit(on, { ...worktreeWorld({ saveFails: true }), verdict: "allow" }, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  await $.classic.SubagentStart({ agent_id: "a1", agent_type: JANITOR_AGENT })
+  const command = `git worktree remove --force ${WT}`
+  await $.tool.call({ tool: "Bash", command, agentId: "b1" })
+  expect(ran).toEqual([])
+  await $.tool.call({ tool: "Bash", command, agentId: "a1" })
+  expect([ran, calls.filter((call) => call.argv[3] === "jev-auto-allow-worktree").length]).toEqual([[command], 2])
+  expect(logs.filter((line) => line.includes("are saved under"))).toEqual([])
+})
+
+test("the advice for a path inside .claude names a command that works there, not the safe-delete", async ($, on) => {
+  kit(on, worktreeWorld(), { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("on"))
+  const reason = async (command: string) => (await $.tool.check(bash(command))).reason ?? ""
+  for (const command of [`rm -rf ${WT}`, "rm -rf /repo-wt/.claude/worktrees/unlisted", "rm -rf /repo-wt/.claude/worktrees/unlisted/src"]) {
+    const text = await reason(command)
+    expect([command, text.includes("git worktree remove --force /repo-wt/.claude/worktrees/"), text.includes("safe_delete.py")]).toEqual([command, true, false])
+  }
+  const other = await reason("rm /repo-wt/.claude/notes.md")
+  expect([other.includes("takes no path inside .claude"), other.includes("safe_delete.py")]).toEqual([true, false])
+  expect(await reason("rm /repo-wt/src/a.ts")).toContain("safe-delete")
+})
+
 // --- spec I: the classic permission dialog ---
 
 test("the classic dialog with Jev on and no remembered answer runs the same pipeline: fixed rules first, then Jev", async ($, on) => {
@@ -920,9 +1027,9 @@ test("the dialog applies the ceiling tool.check saw, lets a remembered deny win,
   expect([await ask(read, "plan"), await ask(write, "plan")]).toEqual(["allow", "deny"])
 })
 
-test("a remembered tool.check answer ends with its turn (per loop), its completed call, or after 10 minutes", async ($, on) => {
-  const root = "/repo-expire"
-  const world: World = { root, git: "repo" }
+// Four tests share this start. WHY not one test: each call runs the whole answer path, and together they passed the 5 s limit on a busy machine.
+async function rememberedAnswers($: Engine, on: On) {
+  const world: World = { root: "/repo-expire", git: "repo" }
   kit(on, world, { jev: "on", yesNoDefault: "no" })
   await $.command.run(run("on"))
   let count = 0
@@ -938,19 +1045,36 @@ test("a remembered tool.check answer ends with its turn (per loop), its complete
   }
   const start = (agentId?: string) => $.turn.start({ text: "go", turnId: "t", agentId })
   const complete = (agentId?: string) => $.turn.complete({ answer: "done", durationMs: 1, isAborted: false, turnId: "t", reason: "answer", agentId })
+  return { world, reused, start, complete }
+}
+
+test("a remembered tool.check answer ends with its turn, per loop", async ($, on) => {
+  const { reused, start, complete } = await rememberedAnswers($, on)
   expect(await reused(() => {})).toBe(true)
   expect([await reused(() => start()), await reused(() => complete())]).toEqual([false, false])
   // The turn of another loop leaves it alone, both ways; its own ends it.
   expect([await reused(() => start("a")), await reused(() => complete("a"))]).toEqual([true, true])
   expect([await reused(() => start(), "a"), await reused(() => complete(), "a"), await reused(() => complete("b"), "a")]).toEqual([true, true, true])
   expect([await reused(() => start("a"), "a"), await reused(() => complete("a"), "a")]).toEqual([false, false])
+})
+
+test("a remembered tool.check answer ends with its completed call", async ($, on) => {
+  const { reused } = await rememberedAnswers($, on)
   const done = (tool_use_id: string) => $.classic.PostToolUse({ tool_name: "Bash", tool_input: {}, tool_response: {}, tool_use_id })
   const failed = (tool_use_id: string) => $.classic.PostToolUseFailure({ tool_name: "Bash", tool_input: {}, error: "x", tool_use_id })
   expect([await reused(done), await reused(() => done("another")), await reused(failed), await reused(() => failed("another"))]).toEqual([false, true, false, true])
+})
+
+test("a remembered allow ends after 20 minutes, or when the clock cannot be trusted", async ($, on) => {
+  const { world, reused } = await rememberedAnswers($, on)
   for (const [ms, expected] of [[19 * 60_000, true], [21 * 60_000, false], [-60_000, false], [Number.NaN, false]] as const) {
     expect([ms, await reused(() => { world.now = (world.now ?? 0) + ms })]).toEqual([ms, expected])
     world.now = 0
   }
+})
+
+test("a remembered deny and a ceiling do not age out", async ($, on) => {
+  const { world } = await rememberedAnswers($, on)
   // A deny and a ceiling do not age out: by now Jev allows, so a deny can only be the remembered one.
   for (const ceiling of [undefined, "ask"] as const) {
     const input = { command: `make hello old-${ceiling ?? "deny"}` }

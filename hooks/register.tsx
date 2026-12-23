@@ -89,14 +89,17 @@ import {
   safeDeleteRemedy,
   safeDeleteScriptPath,
   under,
-  worktreeRemoveOperand,
+  type WorktreeRemoval,
+  worktreeRemoval,
+  parseWorktreeLocks,
+  shellWord,
 } from "./blast-radius.js"
 import type { FasteditWrite, GitAdd, PolicyTarget, TempWrite } from "./blast-radius.js"
 import { redactWithLibrary } from "./shield-runtime.js"
 import { clockNow, logAt, logNow } from "./log.js"
 import { redactPostToolUse, redactToolError, resetOutputRedaction, startLibraryInstall, writeGuard, writeGuardWithoutFile } from "./output-redaction.js"
 import { checkAfterTurn, resetAutoReload, startAutoReload } from "./auto-reload.js"
-import { foldersNamed, isDiscardCommand, refusalAfterHookFailure, SNAPSHOT_SCRIPT } from "./snapshot.js"
+import { foldersNamed, isDiscardCommand, refusalAfterHookFailure, SNAPSHOT_SCRIPT, WORKTREE_SAVE_SCRIPT } from "./snapshot.js"
 import { actionOf, answerModeRequest, ASK_REASON as MODE_ASK_REASON, currentMode, FAILED_REASON as MODE_FAILED_REASON, MODE_TOOL, modeChanged, modeCheckRefusal, modeTurnComplete, modeTurnStart, registerModeTool, runModeTool, withModeNudge } from "./mode-switch.js"
 
 const PANEL_ID = 'jev-auto-allow'
@@ -885,6 +888,10 @@ const OUTSIDE_REASON = "files outside the project and its worktrees must not be 
 const SAFE_DELETE_OUTSIDE_REASON = "the janitor safe-delete is for files inside the project and its worktrees; one of its paths is outside them or protected. Do not run it on that path; ask the person."
 const GLOB_IN_PROJECT_REASON = "files inside the project are removed only through the janitor safe-delete, with literal paths. Expand the pattern yourself and run: "
 
+// The advice for a path that the janitor safe-delete refuses: it takes nothing inside .claude or .claude-plugin (issue 96).
+const worktreeAdvice = (root: string) => `a git worktree is removed with a command of its own: git worktree remove --force ${shellWord(root)}. jev-auto-allow first saves everything in it that git does not ignore. Do not delete its folder by hand.`
+const CLAUDE_FOLDER_REASON = "the janitor safe-delete takes no path inside .claude or .claude-plugin, so an agent cannot remove this file. Leave it, and tell the person which file should go and why."
+
 export type PolicyOutcome =
   | { kind: "deny"; reason: string }
   | { kind: "allow" }
@@ -898,10 +905,49 @@ function landsInNormalProjectFolder(realDest: string, containers: readonly strin
   return !policyRegenerableRel(realDest.slice(holder.length))
 }
 
+// Whether the removal of a worktree loses nothing that cannot be brought back (issue 96; owner rules: a finished worktree is deleted). WHY without --force too: git then refuses changed and new files itself, but it deletes ignored ones without a word. null: not a worktree this rule may remove, so the ordinary removal rules decide. WHY the list is read fresh: agents make worktrees during a session, and the kept list would not know them. LIMIT: another session that works in the folder is only seen when the worktree is locked, as Claude Code does for the worktree of a running agent.
+const worktreePath = (call: WorktreeRemoval, cwd: string) => (call.path.startsWith("/") ? call.path : lexicalPath(`${cwd}/${call.path}`))
+async function worktreeOutcome($: EngineInterface, call: WorktreeRemoval, command: string, env: AskPathEnv): Promise<PolicyOutcome | null> {
+  if (!env.rootKnown || !env.rootResolved || !(await gitUsesProjectRepository($, command, env))) return null
+  const git = async (folder: string, args: readonly string[]): Promise<string | null> => {
+    const result = await $.process.run(gitArgv(folder, args), { timeoutMs: GIT_QUERY_TIMEOUT_MS })
+    return result.exitCode !== 0 || result.isStdoutTruncated ? null : result.stdout
+  }
+  const deny = (reason: string): PolicyOutcome => ({ kind: "deny", reason: `this worktree is not removed: ${reason}` })
+  try {
+    const list = await git(env.realRoot, ["worktree", "list", "--porcelain"])
+    if (list === null) return null
+    const real = await targetRealPath($, { abs: worktreePath(call, env.cwd), glob: false, dir: "" })
+    const realCwd = lexicalPath((await realPathOf($, env.cwd)) ?? env.cwd)
+    const found = parseWorktreeLocks(list).slice(1).find(({ root }) => evidenceKey(root) === evidenceKey(real) && !nearUnder(env.realRoot, root) && !nearUnder(realCwd, root))
+    if (found === undefined) return null
+    if (found.isLocked) return deny("it is locked, so an agent may still be working in it. Wait until that work has ended.")
+    // The same test as for a committed file: a submodule, an unmerged file or a file whose changes git was told to overlook would not be saved.
+    const entries = await git(found.root, ["ls-files", "-v", "-s", "-z"])
+    const status = await git(found.root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=traditional", "--ignore-submodules=none", "--no-renames"])
+    if (entries === null || status === null) return deny("git could not say what is in it. Try again later.")
+    const odd = entries.split("\0").find((entry) => entry !== "" && !COMMITTED_ENTRY.test(entry))
+    if (odd !== undefined) return deny(`it holds a submodule, an unmerged file or a file whose changes git overlooks (${shellWord(odd.slice(odd.indexOf("\t") + 1))}), which would not be saved. Commit or move that part first.`)
+    const files = status.split("\0").filter((entry) => entry !== "")
+    const nested = files.find((entry) => entry.startsWith("?? ") && entry.endsWith("/"))
+    if (nested !== undefined) return deny(`it holds another git repository (${shellWord(nested.slice(3))}), which would not be saved. Move that repository out first.`)
+    const lost = files.filter((entry) => entry.startsWith("!! ") && !policyRegenerableRel(`/${entry.slice(3)}`)).map((entry) => entry.slice(3))
+    if (lost.length > 0) return deny(`these ignored files in it are in no commit and would be lost: ${lost.slice(0, 5).map(shellWord).join(", ")}${lost.length > 5 ? `, and ${lost.length - 5} more` : ""}. Move what should stay to a folder of the project outside the worktree, then run the command again. If they are not needed, tell the person.`)
+    return { kind: "allow" }
+  } catch {
+    return null
+  }
+}
+
 // Spec B steps 2-4 for one Bash command: the blast radius parse, the prohibitions (3a-3e, most restrictive wins), then the fixed allows. Never calls Jev.
 async function removalPolicy($: EngineInterface, command: string, env: AskPathEnv): Promise<PolicyOutcome> {
   // 3e: `git rm --cached` deletes no file, so it is never prohibited; written alone it is a fixed allow (step 4).
   if (gitRmCachedOnly(command)) return { kind: "allow" }
+  const removal = worktreeRemoval(command)
+  if (removal !== null) {
+    const outcome = await worktreeOutcome($, removal, command, env)
+    if (outcome !== null) return outcome
+  }
   const parsed = parseRemoval(command)
   const call = parseSafeDelete(command, env.home)
   const shape = call ?? parseSafeDelete(command, env.home, true)
@@ -941,18 +987,8 @@ async function removalPolicy($: EngineInterface, command: string, env: AskPathEn
     return { kind: "none", removal: false, known: boundaries.known, boundaries }
   }
 
-  // 4 (checked here because 3a would otherwise refuse it): a non-forced `git worktree remove` of a known non-main worktree, written alone.
-  const worktreeOperand = worktreeRemoveOperand(command)
-  if (worktreeOperand !== null && boundaries.known && boundaries.git && classified.length === 1) {
-    const only = classified[0] as Classified
-    // WHY the session root and the worktree holding the cwd are excluded: when the session itself runs in a linked worktree, that worktree is the project root, which 3a protects first.
-    const realCwd = lexicalPath((await realPathOf($, env.cwd)) ?? env.cwd)
-    const others = boundaries.roots.slice(1)
-      .filter((root) => !nearUnder(env.realRoot, root) && !nearUnder(realCwd, root))
-      .map(evidenceKey)
-    if (!hidden && others.includes(evidenceKey(only.real))) return { kind: "allow" }
-  }
-
+  const linked = boundaries.known ? boundaries.roots.slice(1).find((root) => classified.length > 0 && classified.every((item) => evidenceKey(item.real) === evidenceKey(root)) && !nearUnder(env.realRoot, root)) : undefined
+  if (linked !== undefined) return { kind: "deny", reason: worktreeAdvice(linked) }
   // 3a-3d, most restrictive first.
   if (classified.some((item) => item.cls === "protected") || safeDeleteClassified.some((item) => item.cls === "protected")) return { kind: "deny", reason: floorDeny(PROTECTED_REASON) }
   if (classified.some((item) => item.cls === "outside")) return { kind: "deny", reason: floorDeny(OUTSIDE_REASON) }
@@ -965,6 +1001,8 @@ async function removalPolicy($: EngineInterface, command: string, env: AskPathEn
   const harmless = (item: Classified) => item.cls === "temp" || item.cls === "cache" || item.cls === "regenerable" || committed.has(item)
   const needSafeDelete = classified.filter((item) => item.cls === "project" && !committed.has(item))
   if (needSafeDelete.length > 0) {
+    const inClaude = needSafeDelete.map((item) => /^((?:\/\.claude\/worktrees\/[^/]+)|\/\.claude(?:-plugin)?(?=\/|$))/i.exec(item.real.slice((item.holder ?? "").length)) && { root: `${item.holder}${/^\/\.claude\/worktrees\/[^/]+/i.exec(item.real.slice((item.holder ?? "").length))?.[0] ?? ""}`, holder: item.holder }).find((found) => found !== null)
+    if (inClaude != null) return { kind: "deny", reason: inClaude.root === inClaude.holder ? CLAUDE_FOLDER_REASON : worktreeAdvice(inClaude.root) }
     const script = await newestSafeDelete($, env.home)
     const literal = needSafeDelete.filter((item) => !item.target.glob).map((item) => item.target.abs)
     if (needSafeDelete.some((item) => item.target.glob)) return { kind: "deny", reason: GLOB_IN_PROJECT_REASON + safeDeleteRemedy(script, [...literal, "<each path>"]) }
@@ -1324,6 +1362,26 @@ async function runSnapshot($: EngineInterface, command: string): Promise<"saved"
 
 // WHY only a command that can discard work is refused when the snapshot failed: an unattended agent must never stall on a git problem, so every other command runs without one.
 const SNAPSHOT_BLOCK_REASON = withNudge("jev-auto-allow could not save a git snapshot before this command, which can discard uncommitted work, so it was not run. Commit the work or fix the git state, then retry.")
+
+const WORKTREE_SAVE_REASON = withNudge("jev-auto-allow could not save the files of this worktree before its removal, so it was not removed. It may hold another git repository, or git failed. Commit what should stay, then try again.")
+
+// Saves a worktree that a command is about to delete, and says where. false: not saved.
+async function saveWorktree($: EngineInterface, call: WorktreeRemoval): Promise<boolean> {
+  let path = ""
+  try {
+    path = worktreePath(call, await $.session.cwd())
+    const result = await $.process.run(["sh", "-c", WORKTREE_SAVE_SCRIPT, "jev-auto-allow-worktree", path], { timeoutMs: CHECKPOINT_TIMEOUT_MS })
+    if (result.exitCode !== 0) return false
+  } catch {
+    return false
+  }
+  try {
+    await logNow($, `the files of the worktree ${path.slice(path.lastIndexOf("/") + 1)} are saved under refs/jev-auto-allow/worktrees (README: The git snapshot)`)
+  } catch {
+    // The log line is lost; the files are saved.
+  }
+  return true
+}
 
 // withNudge: USER directive 6 (2026-12-06), every deny the mod returns ends with DENY_NUDGE.
 const CHECKPOINT_BLOCK_REASON = withNudge("jev-auto-allow could not commit a checkpoint before this removal inside the project (a git command failed, timed out or the index is locked), so the removal was not run. Commit or resolve the git state, then retry.")
@@ -2468,8 +2526,11 @@ export const register: Register = on => {
     const command = typeof e.command === "string" ? e.command : ""
     // WHY before checkpointPlan: the snapshot covers every command, a removal or not. A failure refuses only a command that can discard work (isDiscardCommand).
     const snapshot = await takeSnapshot($, command)
+    const leaving = worktreeRemoval(command)
+    const isSaved = leaving === null || (await saveWorktree($, leaving))
     // Issue 56 (owner 2026-12-20: "grant full permission to the janitor, no matter what it does"): the snapshot is still tried for a janitor subagent, but neither a failed snapshot nor the checkpoint refuses its call. WHY no checkpoint at all: it commits whatever is staged, which the janitor did not ask for. The cost, stated to the owner: without a snapshot, what it deletes may not be recoverable.
     if (isJanitorAgent(e.agentId)) return redactToolError($, await next(e))
+    if (!isSaved) return refused(e.agentId, WORKTREE_SAVE_REASON)
     if (snapshot === "failed" && isDiscardCommand(command)) return refused(e.agentId, SNAPSHOT_BLOCK_REASON)
     try {
       const plan = await checkpointPlan($, command)

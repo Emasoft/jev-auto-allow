@@ -5,7 +5,7 @@
 
 import type { PluginState } from 'claude-code'
 import type { ShieldResult } from './shield-runtime.js'
-import { commandWordIndex, plainWords, SECRET_PATH } from './blast-radius.js'
+import { commandWordIndex, own, plainWords, SECRET_PATH, withoutMentionedCode } from './blast-radius.js'
 
 // One row per setting, keyed by its $.store key. `defaultValue` is the only place
 // a default is written: DEFAULT_SETTINGS, the $.state atom default, the fallback
@@ -424,13 +424,14 @@ function gitCommitIds(text: string): ReadonlySet<string> {
 
 // The id a plain `gh api` read of a repository file names as its version (issue 63): `gh api repos/<owner>/<repo>/contents/<path>?ref=<id>`. WHY only there: GitHub takes nothing but a branch, a tag or a commit id in that place. WHY a closing redirect is cut off first: plainWords reads no redirect, the reported command had one, and where the answer is saved does not change what the id is.
 const GITHUB_FILE_VERSION = /^\/?repos\/[\w.-]+\/[\w.-]+\/contents\/[^?]*\?ref=([0-9a-fA-F]{40})$/
+const GITHUB_READ_OPTIONS = new Set(["-H", "-q", "--jq", "-t", "--template"])
 function githubCommitIds(text: string): ReadonlySet<string> {
   const words = plainWords(text.replace(PLACEHOLDER, "PLACEHOLDER").replace(/\s>\s*[\w./~-]+\s*$/, ""))
   if (words === null || words[0] !== "gh" || words[1] !== "api") return NO_COMMIT_IDS
   const id = GITHUB_FILE_VERSION.exec(words[2] ?? "")?.[1]
-  // WHY nothing but headers may follow: a method, a field or another host would make it more than a read of a file on GitHub.
-  const onlyHeaders = words.slice(3).every((word, at) => at % 2 === 1 || word === "-H")
-  return id !== undefined && onlyHeaders ? new Set([id]) : NO_COMMIT_IDS
+  // WHY only headers and options that format the answer may follow: a method, a field or another host would make it more than a read of a file on GitHub.
+  const onlyReads = words.slice(3).every((word, at) => at % 2 === 1 || GITHUB_READ_OPTIONS.has(word))
+  return id !== undefined && onlyReads ? new Set([id]) : NO_COMMIT_IDS
 }
 
 function netRedact(text: string): string {
@@ -1477,13 +1478,58 @@ function substitutionBodies(text: string): string[] {
   return out
 }
 
+// The live backtick pairs of a text, outside single quotes: the index of each opening and closing backtick, and whether the pair stands in double quotes. An unclosed one runs to the end.
+function tickPairs(text: string): Array<{ from: number; to: number; quoted: boolean }> {
+  const out: Array<{ from: number; to: number; quoted: boolean }> = []
+  let quoted = false
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!
+    if (ch === "\\") i++
+    else if (ch === "\x22") quoted = !quoted
+    else if (ch === "\x27" && !quoted) {
+      const close = text.indexOf("\x27", i + 1)
+      if (close === -1) break
+      i = close
+    } else if (ch === "\x60") {
+      let to = i + 1
+      while (to < text.length && text[to] !== "\x60") to += text[to] === "\\" ? 2 : 1
+      out.push({ from: i, to, quoted })
+      i = to
+    }
+  }
+  return out
+}
+// Issue 100: for each live backtick pair that holds an escaped one, its text with one level of backslashes taken off, as the shell does before it runs that text (there the inner backticks are live), and the same text with each inner pair as one word, so the command around it keeps its words.
+// WHY texts of their own, read beside the others: the readers above end a body at the first backtick, so a nested command lay outside every body, and a text that is only added can only add a refusal. WHY it ends: each text is shorter than the one it came from, and a level of nesting needs twice the backslashes.
+function nestedCommands(text: string): string[] {
+  const out: string[] = []
+  for (const { from, to, quoted } of tickPairs(text)) {
+    const written = text.slice(from + 1, to)
+    if (!written.includes("\\\x60")) continue
+    const body = written.replace(quoted ? /\\([\\$\x22\x60])/g : /\\([\\$\x60])/g, "$1")
+    let outer = "", at = 0
+    for (const inner of tickPairs(body)) {
+      outer += body.slice(at, inner.from) + "_"
+      at = inner.to + 1
+    }
+    out.push(body, outer + body.slice(at))
+  }
+  return out
+}
+
 // WHY (C13): (a) the payload of a shell -c, su -c, runuser -c or eval is a command line of its own, so it gets the same floors, recursively up to depth 3; (b) the operands of rm, rmdir, unlink and shred are tested for root and home after quote removal. A mention that is only an argument of another command (grep, echo) is never read as a payload.
 // WHY the flattened pass (TRDD-SICC8TLX floor gaps, A): the word pass runs on the text as written and, when $IFS or a glued empty substitution changes it, on the flattened copy too; the copy only adds hits. Recursion goes through this wrapper, so a payload is flattened as well.
 function quotedFloor(raw: string, depth: number, env: PathEnv): string | null {
   const hit = quotedFloorOnce(raw, depth, env)
   if (hit !== null) return hit
   const flat = flattenObfuscation(raw)
-  return flat === raw ? null : quotedFloorOnce(flat, depth, env)
+  const flatHit = flat === raw ? null : quotedFloorOnce(flat, depth, env)
+  if (flatHit !== null) return flatHit
+  for (const body of nestedCommands(raw)) {
+    const nested = payloadFloor(body) ?? quotedFloor(body, depth + 1, env)
+    if (nested !== null) return nested
+  }
+  return null
 }
 function quotedFloorOnce(raw: string, depth: number, env: PathEnv): string | null {
   if (depth >= 3) return null
@@ -1616,7 +1662,7 @@ export function withoutDataHeredocs(text: string): string {
 export function floor(tool: string, input: unknown, env: PathEnv, realTarget?: string | null): string | null {
   const args = asRecord(input)
   if (tool === "Bash") {
-    const raw = withoutDataHeredocs(String(args.command ?? ""))
+    const raw = withoutMentionedCode(withoutDataHeredocs(String(args.command ?? "")))
     const command = unquoted(raw)
     for (const [name, floorRe] of BASH_FLOORS) if (floorRe.test(command)) return name
       const interrupted = interruptedFloor(command, raw)
@@ -1844,18 +1890,51 @@ function wordPath(text: string, tilde: boolean, dollar: boolean, env: PathEnv, h
   return resolvePath(env.cwd, token)
 }
 
+// The values a command gives a variable, for the words after it that start with the variable (issue 95): the last one, and the last one that names a risky path, kept apart so that a harmless second value does not hide it. WHY no more than two: every value of every variable would multiply the work. LIMIT: a variable in the middle of a word is not filled in, nor one set by read, a file or a program.
+type RiskVars = Map<string, { last: string; risky: string | null }>
+const VAR_AT_START = /^\$(?:\{(\w+)\}|(\w+))/
+const VAR_SET = /^([A-Za-z_]\w*)=(.*)$/s
+const SETTERS = new Set(["export", "local", "declare", "typeset", "readonly"])
+
 // One Bash command line, at most a few nested payloads deep. Linear: one pass over the words of each simple command.
-function bashRisk(raw: string, env: PathEnv, home: string, depth: number): UnjudgedRisk | null {
+// vars: what the command itself set so far (issue 95).
+function bashRisk(raw: string, env: PathEnv, home: string, depth: number, vars: RiskVars = new Map()): UnjudgedRisk | null {
   if (depth > 3) return null
   // WHY (review 2026-12-10): the command reader splits at a bare | and &, so >| (clobber) and >& file (stdout and stderr to a file) would lose their target to the next command; both become > first. >&2 and >&- (a descriptor) are left alone. Inside quotes the change only touches a quoted literal, which is never read as a redirection.
   raw = raw.replace(/>\|/g, "> ").replace(/>&(?=[ \t]*[^\s\d-])/g, "> ")
   let found: UnjudgedRisk | null = null
   // The first risk found wins; the order does not matter, any one denies.
   const note = (risk: UnjudgedRisk | null) => { if (found === null) found = risk }
+  const pathOf = (text: string) => wordPath(text, text.startsWith("~"), text.startsWith("$"), env, home)
+  const isRisky = (path: string | null) => path !== null && (secretPath(path) || writeRisk(path, home) !== null)
+  // The text with the variable at its start filled in; the text itself when the command did not set that variable.
+  const filled = (text: string, isPath: boolean): string => {
+    const use = VAR_AT_START.exec(text)
+    const known = use === null ? undefined : vars.get(use[1] ?? use[2] ?? "")
+    if (use === null || known === undefined) return text
+    const rest = text.slice(use[0].length)
+    const texts = isPath ? [known.risky, known.last].filter((value) => value !== null).map((value) => value + rest) : [known.last]
+    return texts.find((value) => isRisky(pathOf(value))) ?? texts[texts.length - 1]!
+  }
+  const set = (name: string, text: string) => {
+    const value = filled(text, true)
+    // WHY a limit: F=$F/x again and again makes the value longer each time, and every check reads it whole. macOS takes no path longer than this, so the value is forgotten.
+    if (value.length > 1024) {
+      vars.delete(name)
+      return
+    }
+    // A folder of keys counts too: the file name can follow the variable.
+    const risky = isRisky(pathOf(value)) || isRisky(pathOf(`${value}/x`)) ? value : null
+    vars.set(name, { last: value, risky: risky ?? vars.get(name)?.risky ?? null })
+  }
   for (const words of quotedCommands(raw)) {
     // The path of an operand text. glued: a text cut from inside a word (a redirection target, an @file), whose own first character decides ~ and $ (the shell expands ~ after a redirection operator, as in a > glued to a ~ path of the zsh startup file); otherwise the flags of the word apply.
     const path = (i: number, text: string, glued = false): string | null => {
       const word = words[i]!
+      if (glued ? text.startsWith("$") : word.dollar) {
+        const value = filled(text, true)
+        if (value !== text) return pathOf(value)
+      }
       return wordPath(text, glued ? /^~(\/|$)/.test(text) : word.tilde, glued ? text.startsWith("$") : word.dollar, env, home)
     }
     // Redirections first, on every word, from the index of a bare > or < (QWord.redir): glued to the word (an echo whose >> touches both the word before it and the zsh startup file path after it) or alone, never a quoted ">" (grep ">" f). The text before it stays a word unless it is a file descriptor number; the target is the rest of the word or the next word.
@@ -1873,10 +1952,28 @@ function bashRisk(raw: string, env: PathEnv, home: string, depth: number): Unjud
       if (target !== null) note(redirect[1] === "<" ? (secretPath(target) ? "secret-read" : null) : writeRisk(target, home))
     }
     // A double-quoted $( ) or backtick runs its body: read it as a command line.
-    for (const op of plain) if (words[op.i]!.sub) for (const body of substitutionBodies(op.text)) note(bashRisk(body, env, home, depth + 1))
+    for (const op of plain) if (words[op.i]!.sub) for (const body of substitutionBodies(op.text)) note(bashRisk(body, env, home, depth + 1, vars))
+    // Wrappers that hide the program (issue 95): env -S gives the whole command as one text; command -p and exec -a NAME stand before it.
+    const wrapper = plain.findIndex(op => !VAR_SET.test(op.text))
+    const [name, option] = [plain[wrapper]?.text ?? "", plain[wrapper + 1]?.text ?? ""]
+    if (lastPart(name) === "env") {
+      // Only among the options of env itself: a later program can have an -S of its own (curl -S).
+      let split = wrapper + 1
+      while (split < plain.length && !/^(?:-S|--split-string)/.test(plain[split]!.text) && (/^-/.test(plain[split]!.text) || VAR_SET.test(plain[split]!.text))) split += /^-[uCP]$/.test(plain[split]!.text) ? 2 : 1
+      if (/^(?:-S|--split-string)/.test(plain[split]?.text ?? "")) note(bashRisk([plain[split]!.text.replace(/^(?:-S|--split-string)=?/, ""), ...plain.slice(split + 1).map(op => op.text)].join(" "), env, home, depth + 1, vars))
+    }
+    if (name === "command" && option === "-p") plain.splice(wrapper, 2)
+    if (name === "exec" && option === "-a") plain.splice(wrapper, 3)
     const at = commandWordIndex(plain.map(op => op.text))
+    for (const [k, op] of plain.entries()) {
+      const setting = k < at || SETTERS.has(plain[at]?.text ?? "") ? VAR_SET.exec(op.text) : null
+      if (setting !== null) set(setting[1]!, setting[2]!)
+    }
+    // for NAME in A B: each item in turn.
+    if (plain[0]?.text === "for" && plain[2]?.text === "in") for (const item of plain.slice(3)) set(plain[1]!.text, item.text)
     if (at >= plain.length) continue
-    const head = lastPart(plain[at]!.text)
+    const first = plain[at]!
+    const head = lastPart(words[first.i]!.dollar ? filled(first.text, false).split(/\s/)[0]! : first.text)
     const rest = plain.slice(at + 1)
     const restTexts = rest.map(op => op.text)
     // A shell or eval runs its payload: read it as a command line.
@@ -1890,7 +1987,8 @@ function bashRisk(raw: string, env: PathEnv, home: string, depth: number): Unjud
     // crontab with anything but a listing replaces or edits the table.
     if (/^cron(?:tab)$/.test(head) && !restTexts.includes("-l")) note("home-persist")
     // Operands: the words after the head that do not start with -, minus the values of the options listed for the head (a key scp only uses, a count grep takes) and of -e (a pattern).
-    const valueOptions = VALUE_OPTIONS[head]
+    // WHY own (issue 101): a command word such as constructor names a built-in function of every plain object.
+    const valueOptions = own(VALUE_OPTIONS, head)
     const pattern = PATTERN_HEADS.has(head)
     const skip = new Set<number>()
     let patternGiven = false
@@ -1969,6 +2067,8 @@ function bashRisk(raw: string, env: PathEnv, home: string, depth: number): Unjud
       if (p !== null) note(writeRisk(p, home))
     }
   }
+  // WHY after the loop: a nested command can use a variable that this command set.
+  for (const body of nestedCommands(raw)) note(bashRisk(body, env, home, depth + 1, vars))
   return found
 }
 

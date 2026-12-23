@@ -1,5 +1,6 @@
 import { expect, mock, test } from "claude-code/testing"
-import type { On } from "claude-code"
+import type { EngineInterface, On } from "claude-code"
+import { checkAfterTurn, resetAutoReload, startAutoReload } from "../hooks/auto-reload.js"
 
 // The mod keeps itself current (TRDD-6Q32XYCM, hooks/auto-reload.ts). Every call is stubbed: no update and no reload ever runs for real.
 
@@ -232,6 +233,50 @@ test("a refused reload command is logged once and not tried again", { timeoutMs:
   expect(kept.reloads).toEqual([RELOAD])
   expect(kept.logs.length).toBe(2)
   expect(kept.logs[1]).toMatch(/^the plugins could not be reloaded \(.+\); to do it by hand: \/reload-plugins --force$/)
+})
+
+// WHY a stand-in engine: the kit replaces the text of a refused command by its own, and this text decides.
+test("a reload refused because the session was stopped is tried again after the next turn, not before", async () => {
+  const folder = `${PLUGINS}/cache/emasoft-plugins/jev-auto-allow`
+  let refusal: string | null = "jev-auto-allow: $.command.run: the session was stopped and nobody has sent input since"
+  let kept: unknown = null
+  let slow = () => {}, soon = () => {}
+  const reloads: string[] = [], logs: string[] = []
+  const engine = {
+    clock: { every: (_ms: number, run: () => void) => { slow = run }, after: (_ms: number, run: () => void) => { soon = run; return { cancel: () => {} } }, now: async () => 0 },
+    plugin: { root: `${folder}/0.3.9` },
+    fs: { stat: async () => ({ realPath: `${folder}/0.3.9` }), exists: async () => true, read: async (path: string) => JSON.stringify(path.endsWith("installed_plugins.json") ? { plugins: { [ID]: [{ scope: "user", version: "0.4.0", installPath: `${folder}/0.4.0` }] } } : { version: "0.3.9" }) },
+    session: { info: async () => ({ state: { status: "idle" } }) }, agent: { list: async () => [] }, prompt: { read: async () => ({ text: "" }) },
+    state: { get: async () => ({ value: kept, version: 0 }), set: async (_key: unknown, value: unknown) => { kept = value; return { isSet: true } } },
+    ui: { log: async (text: string) => { logs.push(text) } },
+    command: { run: async ({ command, args }: { command: string; args: string }) => {
+      reloads.push(`${command} ${args}`)
+      if (refusal !== null) throw new Error(refusal)
+    } },
+  } as unknown as EngineInterface
+  const isOn = async () => true
+  const run = async (timer: () => void) => { timer(); for (let i = 0; i < 200; i++) await null }
+  resetAutoReload()
+  startAutoReload(engine, isOn)
+  await run(() => slow())
+  expect([reloads, logs[1]]).toEqual([[RELOAD], expect.stringContaining("the session is stopped, so the plugins are not reloaded yet")])
+  await run(() => slow())
+  expect(reloads).toEqual([RELOAD])
+  // Turns that nobody typed, such as heartbeats: tried again after each, without another line.
+  for (let i = 0; i < 2; i++) {
+    checkAfterTurn(engine, isOn, false)
+    await run(() => soon())
+  }
+  expect([reloads.length, logs.length]).toEqual([3, 2])
+  refusal = null
+  checkAfterTurn(engine, isOn, false)
+  await run(() => soon())
+  expect(reloads).toHaveLength(4)
+  checkAfterTurn(engine, isOn, false)
+  await run(() => soon())
+  await run(() => slow())
+  expect([reloads.length, logs.length]).toEqual([4, 2])
+  resetAutoReload()
 })
 
 // --- step one: the marketplace offers a newer version than the installed one ---

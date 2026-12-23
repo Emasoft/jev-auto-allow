@@ -29,16 +29,20 @@ ok() { # ok <description> <command...>: the command is the assertion
 eq() { [ "$1" = "$2" ]; }
 gone() { ! git -C "$1" cat-file -e "$2" 2>/dev/null; } # gone <repository> <object>: the object is not there
 
-# The script text, taken out of the TypeScript file the mod ships (an array of JSON-quoted lines joined with a newline).
-node -e '
+# A script text, taken out of the TypeScript file the mod ships (an array of JSON-quoted lines joined with a newline).
+extract() { # extract <constant> <file>
+	node -e '
 const text = require("fs").readFileSync(process.argv[1], "utf8")
-const match = text.match(/export const SNAPSHOT_SCRIPT: string = (\[[\s\S]*?\n\])\.join\("\\n"\)/)
+const match = text.match(new RegExp("export const " + process.argv[2] + ": string = (\\[[\\s\\S]*?\\n\\])\\.join\\(\"\\\\n\"\\)"))
 if (match === null) process.exit(2)
 process.stdout.write(JSON.parse(match[1].replace(/,\s*\]$/, "]")).join("\n"))
-' "$ts" >"$base/snap.sh" || {
-	echo "FAIL: could not extract SNAPSHOT_SCRIPT from $ts"
-	exit 1
+' "$ts" "$1" >"$2" || {
+		echo "FAIL: could not extract $1 from $ts"
+		exit 1
+	}
 }
+extract SNAPSHOT_SCRIPT "$base/snap.sh"
+extract WORKTREE_SAVE_SCRIPT "$base/save.sh"
 ok "the extracted script is not empty" test -s "$base/snap.sh"
 snap() { sh "$base/snap.sh" "$@"; }
 refs() { git -C "$1" for-each-ref "$2" | wc -l | tr -d ' '; }
@@ -206,6 +210,64 @@ ok "merge conflict: exit 3 (the staged files are not saved) and nothing changed"
 snap "$mc"
 ok "merge conflict, already saved: still exit 3" eq "$?" 3
 ok "merge conflict: one snapshot ref, named -conflict" eq "$(git -C "$mc" for-each-ref --format="%(refname)" refs/jev-auto-allow/snapshots | grep -c -- "-conflict\$")" 1
+
+# --- the save before a forced removal of a worktree (issue 96) ---
+save() { sh "$base/save.sh" "$1"; }
+wm=$base/save-main
+mkdir "$wm"
+git -C "$wm" init -q -b main
+printf 'node_modules/\n.env\n' >"$wm/.gitignore"
+echo base >"$wm/a"
+git -C "$wm" add .
+git -C "$wm" commit -q -m base
+new_wt() { # new_wt <name>: a detached worktree with a commit of its own, a changed, a new and an ignored file
+	git -C "$wm" worktree add -q --detach "$base/$1"
+	echo own >"$base/$1/own"
+	git -C "$base/$1" add own
+	git -C "$base/$1" commit -q -m "own $1"
+	echo changed >"$base/$1/a"
+	echo new >"$base/$1/new file"
+	echo hidden >"$base/$1/.env"
+}
+saved_refs() { git -C "$wm" for-each-ref --format='%(refname)' refs/jev-auto-allow/worktrees; }
+new_wt w1
+printf 'staged\n' >"$base/w1/a"
+git -C "$base/w1" add a
+echo changed >"$base/w1/a"
+b=$(state "$base/w1")
+save "$base/w1"
+ok "worktree save: exit 0" eq "$?" 0
+ok "worktree save: nothing in the worktree changed" eq "$b" "$(state "$base/w1")"
+one=$(saved_refs)
+ok "worktree save: exactly one ref" eq "$(printf '%s\n' "$one" | grep -c .)" 1
+git -C "$wm" worktree remove --force "$base/w1"
+ok "worktree save: the worktree is gone" test ! -e "$base/w1"
+ok "worktree save: the changed file is in the ref" eq "$(git -C "$wm" show "$one:a")" changed
+ok "worktree save: the new file is in the ref" eq "$(git -C "$wm" show "$one:new file")" new
+ok "worktree save: the staged version that differed is kept too" eq "$(git -C "$wm" show "$one^2:a")" staged
+ok "worktree save: the commit made only there is reachable" eq "$(git -C "$wm" log -1 --format=%s "$one^1")" "own w1"
+ok "worktree save: an ignored file is not saved" eq "$(git -C "$wm" ls-tree -r --name-only "$one" | grep -c '^\.env$')" 0
+git -C "$wm" worktree add -q --detach "$base/back" "$one"
+ok "worktree save: a worktree made from the ref has the files back" eq "$(cat "$base/back/a" "$base/back/new file" | tr '\n' ' ')" "changed new "
+new_wt w2
+git -C "$base/w2" init -q nested
+echo inner >"$base/w2/nested/x"
+git -C "$base/w2/nested" add x
+git -C "$base/w2/nested" commit -q -m inner
+save "$base/w2" 2>/dev/null
+ok "worktree save: a nested repository makes it fail" eq "$?" 1
+new_wt w3
+git -C "$base/w3" -c protocol.file.allow=always submodule add -q "$wm" sub 2>/dev/null
+save "$base/w3" 2>/dev/null
+ok "worktree save: a submodule makes it fail" eq "$?" 1
+new_wt w4
+mkdir "$base/w4/deep"
+save "$base/w4/deep" 2>/dev/null
+ok "worktree save: a folder that is not the top of a checkout fails" eq "$?" 1
+save "$base/no-such-folder" 2>/dev/null
+ok "worktree save: a missing folder fails" eq "$?" 1
+ok "worktree save: the failed ones left no ref" eq "$(saved_refs)" "$one"
+ok "worktree save: no temporary folder is left" eq "$(find "$base/tmp" -mindepth 1 | wc -l | tr -d ' ')" 0
 
 # --- a linked worktree: its changed file is saved when the script is given the worktree folder ---
 lw=$base/linked

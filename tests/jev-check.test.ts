@@ -825,6 +825,8 @@ test("a commit id that is an operand of a read-only git command is no secret, an
     ["cat-file", `git cat-file -p ${id40}`],
     ["rev-parse", `git rev-parse ${id40}`],
     ["a GitHub file read at one version", `gh api "repos/some-owner/some.repo/contents/mods/a/main.js?ref=${id40}"`],
+    ["the same with a filter on the answer", `gh api 'repos/some-owner/repo/contents/README.md?ref=${id40}' --jq .size`],
+    ["the same with a header and a short filter", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" -H 'Accept: application/json' -q .sha`],
     ["the same saved to a file, as reported in issue 63", `gh api \x27repos/some-owner/repo/contents/a/main.js?ref=${id40}\x27 -H \x27Accept: application/vnd.github.raw\x27 > /tmp/x/a.js`],
   ]
   const loud: Array<[string, string]> = [
@@ -846,6 +848,7 @@ test("a commit id that is an operand of a read-only git command is no secret, an
     ["a GitHub call that deletes", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" -X DELETE`],
     ["a GitHub call with a field", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" -f a=b`],
     ["a GitHub call to another host", `gh api --hostname example.invalid "repos/some-owner/repo/contents/a.js?ref=${id40}"`],
+    ["the same id in a filter of the read", `gh api "repos/some-owner/repo/contents/a.js?ref=${other40}" --jq "${id40}"`],
     ["the same id in a header of the read", `gh api "repos/some-owner/repo/contents/a.js?ref=${other40}" -H "x: ${id40}"`],
   ]
   for (const library of [undefined, unavailableLibrary]) {

@@ -125,7 +125,7 @@ const REMOTE_HEADS: Record<string, string[]> = {
   kubectl: ["exec"], ssh: [], chroot: [],
 }
 // WHY own (batch 3b): RUN_HEADS, REMOTE_HEADS and the two wrapper option maps are plain objects indexed by a word of the command, so a command named toString, constructor, valueOf, hasOwnProperty or __proto__ read a property of Object.prototype: runHeadEnd threw inside codeFloor and parseRemoval, and toString or valueOf (functions, length 0) passed as remote heads. Only an own key of the map is an entry.
-function own(map: Readonly<Record<string, string[]>>, key: string): string[] | undefined {
+export function own<T>(map: Readonly<Record<string, T>>, key: string): T | undefined {
   return Object.prototype.hasOwnProperty.call(map, key) ? map[key] : undefined
 }
 const CONTAINER_LINE = "runs inside a container or remote host: cannot be previewed"
@@ -1158,6 +1158,24 @@ function textOnlySegment(text: string, textArgs = true): boolean {
   if (!DATA_HEADS.has(word)) return false
   if (word === "printf" && tokens.some((token) => token.text.startsWith("-v"))) return false
   return true
+}
+
+// Issue 99: a backslash before a backtick or a $ makes it plain text, so a command written behind one is only mentioned (Markdown code in a comment for GitHub). Gives the command back with those pairs as an ordinary character, so floor() reads the text as it reads the same words without backticks.
+// WHY only when every part of the command is text-only, a cd or a plain assignment, and nothing in it runs a substitution: a program that runs the text it is given reads it once more, and there the backticks are live (tcsh -c, perl -e, tmux, a trap, a pipe into a shell, a file that runs later). A program this list does not know, or a heredoc, keeps the strict reading: fail closed.
+const ESCAPED_CODE = /\\[\x60$]/
+export function withoutMentionedCode(command: string): string {
+  if (!ESCAPED_CODE.test(command) || runsSubstitution(command)) return command
+  const docs: HeredocBody[] = []
+  const segments = splitSegments(command, docs)
+  if (docs.length > 0 || !segments.every(({ text }) => textOnlySegment(text) || onlySetsUp(text))) return command
+  // The pairs are read from the left, so the second of two backslashes never counts as the start of one.
+  return command.replace(/\\[\s\S]/g, (pair) => (ESCAPED_CODE.test(pair) ? "_" : pair))
+}
+// A cd, or one assignment that no program is known to run. WHY not with escaped code in it: a variable such as EDITOR can be run by a later command.
+function onlySetsUp(text: string): boolean {
+  if (ESCAPED_CODE.test(text) || writesFile(text) || bareIndexes(text).some((at) => text[at] === "(")) return false
+  const words = tokenize(text).map((token) => token.text)
+  return words[0] === "cd" ? words.length <= 2 : words.length === 1 && /^(?!PATH=)[A-Za-z_]\w*=/.test(words[0]!)
 }
 
 // WHY (TRDD-P4FQU9TR): true when a simple command reached at position 0 (the caller checked the spelling of the head, the position and the redirects) is a text-argument tool: a TEXT_ARG_TOOLS head, a TEXT_ARG_SUBS head with a listed subcommand as its very next word (no option before it), gh issue or pr create or comment, or bare node running the installed quicksilver script with no option before it. A fastedit write counts only when proseWrite holds.
@@ -2844,6 +2862,8 @@ const REGENERABLE_FILE = /^(?:\.coverage|.+\.(?:pyc|o|class))$/
 export function policyRegenerableRel(rel: string): boolean {
   const parts = rel.split("/").filter((part) => part !== "")
   if (parts.length === 0 || parts.some((part) => part === "." || part === "..")) return false
+  // WHY fewer names inside a *_dev folder: it holds the owner's work that is not in git, and a folder called build or coverage there can be a report. Only caches that no person writes into count.
+  if (parts.some((part) => part.endsWith("_dev"))) return parts.some((part) => CACHE_SEGMENTS.includes(part))
   if (parts.some((part) => REGENERABLE_SEGMENTS.includes(part))) return true
   for (let i = 0; i + 1 < parts.length; i++) {
     if (REGENERABLE_PAIRS.some(([a, b]) => parts[i] === a && parts[i + 1] === b)) return true
@@ -3382,13 +3402,29 @@ export function gitRmCachedOnly(command: string): boolean {
   return cached && paths.length > 0 && paths.every((word) => !word.startsWith(":") && !/[*?[]/.test(word) && !hasDotComponent(word))
 }
 
-// 4: the operand of a non-forced `git worktree remove <path>` written alone, or null.
-export function worktreeRemoveOperand(command: string): string | null {
+// 4: a `git worktree remove` written alone, with at most a -C before it and one --force (issue 96); null for anything else. path is relative to the working folder only without -C. WHY one -f only: a second one also removes a locked worktree.
+export type WorktreeRemoval = { path: string; isForced: boolean }
+export function worktreeRemoval(command: string): WorktreeRemoval | null {
   const words = plainWords(command)
-  if (words === null || words[0] !== "git" || words[1] !== "worktree" || words[2] !== "remove") return null
-  const rest = words[3] === "--" ? words.slice(4) : words.slice(3)
-  if (rest.length !== 1 || (words[3] !== "--" && (rest[0] as string).startsWith("-"))) return null
-  return rest[0] ?? null
+  if (words === null || words[0] !== "git") return null
+  const at = words[1] === "-C" ? 3 : 1
+  if (at === 3 && !(words[2] ?? "").startsWith("/")) return null
+  if (words[at] !== "worktree" || words[at + 1] !== "remove") return null
+  const rest = words.slice(at + 2).filter((word) => word !== "--")
+  const paths = rest.filter((word) => !word.startsWith("-"))
+  const forces = rest.filter((word) => word === "--force" || word === "-f").length
+  const path = paths[0]
+  if (path === undefined || paths.length !== 1 || forces > 1 || rest.length !== 1 + forces || hasDotComponent(path)) return null
+  return at === 3 && !path.startsWith("/") ? null : { path, isForced: forces === 1 }
+}
+
+// The worktrees of `git worktree list --porcelain` with their lock, the main checkout first.
+export function parseWorktreeLocks(stdout: string): { root: string; isLocked: boolean }[] {
+  return stdout.split("\n\n").flatMap((block) => {
+    const lines = block.split("\n")
+    const root = lines.find((line) => line.startsWith("worktree "))?.slice("worktree ".length)
+    return root === undefined ? [] : [{ root, isLocked: lines.some((line) => /^locked(?: |$)/.test(line)) }]
+  })
 }
 
 // G: the roots of `git worktree list --porcelain`, the main checkout first; null when the output names none or a non-absolute one.

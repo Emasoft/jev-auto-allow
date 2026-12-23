@@ -34,6 +34,8 @@ let stopped = false
 let afterTurn: Timer | null = null
 // The offered version whose failed update was already logged by this load.
 let failedFor: string | null = null
+// The version whose reload was already logged as refused after a Stop. WHY: a session that only gets heartbeats tries after each of them, and two lines each time would fill the transcript.
+let heldFor: string | null = null
 
 export function resetAutoReload(): void {
   running = undefined
@@ -41,6 +43,7 @@ export function resetAutoReload(): void {
   stopped = false
   afterTurn = null
   failedFor = null
+  heldFor = null
 }
 
 // The slow check of an idle session. WHY isOn is handed in: the switch lives in register.tsx, which imports this file.
@@ -175,17 +178,27 @@ async function updateInstalled($: EngineInterface, plugins: string, installed: s
 // Reloads the plugins when the installed copy is newer than the running one, at most once per installed version in a session.
 async function reloadOnce($: EngineInterface, installed: InstalledCopy, from: string): Promise<void> {
   if (compareSemver(installed.version, from) <= 0) return
-  if ((await read($, reloadedForAtom)) === installed.version) return
+  const before = await read($, reloadedForAtom)
+  if (before === installed.version) return
   if (!(await $.fs.exists(`${installed.path}/.claude-plugin/plugin.json`))) return
   if (!(await isIdle($))) return
-  // WHY saved before the command, and never taken back: the reload replaces this copy, so nothing after it is sure to run, and a reload that changed nothing must not repeat. Owner, 2026-09-26, on repeated reloads: "you are burning money."
+  // WHY saved before the command, and taken back only when the engine did not run it at all: the reload replaces this copy, so nothing after it is sure to run, and a reload that changed nothing must not repeat. Owner, 2026-09-26, on repeated reloads: "you are burning money."
   await update($, reloadedForAtom, () => installed.version)
-  await logNow($, `version ${installed.version} is installed and this session runs ${from}: reloading the plugins, once`)
+  if (heldFor !== installed.version) await logNow($, `version ${installed.version} is installed and this session runs ${from}: reloading the plugins, once`)
   try {
     await $.command.run({ command: "reload-plugins", args: "--force" })
   } catch (error) {
     // WHY this text is no failure: it is what the engine answers a copy that a reload has just replaced.
     if (String(error).includes("no longer loaded")) return
+    // WHY again later: the engine runs no command of a mod after a Stop until the person sends something, and a Stop outside a turn, or one before this copy was loaded, is not in stopped. Seen live on 2026-12-23: the mod did not try again, and that session, which only got heartbeats, still ran the old version hours later.
+    if (String(error).includes("the session was stopped")) {
+      stopped = true
+      await update($, reloadedForAtom, () => before)
+      if (heldFor === installed.version) return
+      heldFor = installed.version
+      await logNow($, "the session is stopped, so the plugins are not reloaded yet: tried again after your next message")
+      return
+    }
     await logNow($, `the plugins could not be reloaded (${String(error)}); to do it by hand: /reload-plugins --force`)
   }
 }
