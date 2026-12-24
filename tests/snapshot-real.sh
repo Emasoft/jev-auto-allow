@@ -136,6 +136,115 @@ saved=${saved##*/}
 ok "the ref carries the dropped stash's hash" eq "$saved" "$hash"
 git -C "$s" stash apply -q "$saved"
 ok "the dropped stash is restored through the ref after reflog expire and gc" eq "$(cat "$s/f")" stashed
+# --- a clean tree is cheap, and nothing that git can see as changed is taken for clean (TRDD-3SBC0EYR) ---
+cl=$base/clean
+mkdir "$cl" "$cl/sub"
+git -C "$cl" init -q -b main
+echo one >"$cl/a"
+echo two >"$cl/sub/b"
+git -C "$cl" add .
+git -C "$cl" commit -q -m one
+git -C "$cl" config status.branch true
+git -C "$cl" config status.showStash true
+programs() { # programs <folder>: how many git commands one run of the script starts there
+	rm -f "$base/scratch/trace-count"
+	GIT_TRACE=$base/scratch/trace-count sh "$base/snap.sh" "$1" || return 1
+	grep -c 'built-in: git' "$base/scratch/trace-count"
+}
+ok "clean tree: three git commands" eq "$(programs "$cl")" 3
+ok "clean tree, from a subfolder: three git commands" eq "$(programs "$cl/sub")" 3
+ok "clean tree: no ref" eq "$(refs "$cl" refs/jev-auto-allow)" 0
+echo changed >"$cl/sub/b"
+snap "$cl/sub"
+ok "a change seen from a subfolder is saved" eq "$?:$(refs "$cl" refs/jev-auto-allow/snapshots)" "0:1"
+ok "a changed tree: at most ten git commands" test "$(programs "$cl")" -le 10
+git -C "$cl" add sub/b
+snap "$cl"
+ok "a change that is only staged is saved" eq "$?:$(refs "$cl" refs/jev-auto-allow/snapshots)" "0:2"
+git -C "$cl" commit -q -m two
+chmod +x "$cl/a"
+snap "$cl"
+ok "a changed file mode is saved" eq "$?:$(refs "$cl" refs/jev-auto-allow/snapshots)" "0:3"
+chmod -x "$cl/a"
+echo later >"$cl/later"
+git -C "$cl" add -N later
+snap "$cl"
+ok "a file named to git but not staged yet is saved" eq "$?:$(refs "$cl" refs/jev-auto-allow/snapshots)" "0:4"
+git -C "$cl" rm -q --cached later
+git -C "$cl" -c protocol.file.allow=always submodule add -q "$cl" module 2>/dev/null
+git -C "$cl" commit -q -m module
+git -C "$cl" config submodule.module.ignore all
+git -C "$cl/module" commit -q --allow-empty -m moved
+n=$(refs "$cl" refs/jev-auto-allow/snapshots)
+snap "$cl"
+ok "a submodule at another commit is saved, although the repository ignores submodules" eq "$?:$(refs "$cl" refs/jev-auto-allow/snapshots)" "0:$((n + 1))"
+cp "$cl/.git/index" "$base/scratch/index"
+echo damaged >"$cl/.git/index"
+snap "$cl" 2>/dev/null
+ok "an index git cannot read is a failure, never a clean tree" eq "$?" 1
+cp "$base/scratch/index" "$cl/.git/index"
+
+# --- many stashes: one that is saved already starts no git command of its own, a new one is still saved (TRDD-3SBC0EYR) ---
+ms=$base/many-stashes
+mkdir "$ms"
+git -C "$ms" init -q -b main
+echo base >"$ms/f"
+git -C "$ms" add f
+git -C "$ms" commit -q -m base
+add_stash() { # add_stash <text>
+	echo "$1" >"$ms/f"
+	git -C "$ms" stash -q
+}
+git_runs() { # git_runs <name>: how many git commands one run of the script starts
+	GIT_TRACE=$base/scratch/$1 sh "$base/snap.sh" "$ms"
+	grep -c 'built-in: git' "$base/scratch/$1"
+}
+add_stash 1
+snap "$ms"
+runs_one=$(git_runs trace-stash-one)
+for n in 2 3 4 5 6; do add_stash "$n"; done
+snap "$ms"
+ok "six stashes: every one gets a ref" eq "$(refs "$ms" refs/jev-auto-allow/stashes)" 6
+runs_six=$(git_runs trace-stash-six)
+ok "control: the trace records the git commands of a run" test "$runs_one" -gt 0
+ok "six saved stashes start no more git commands than one" eq "$runs_six" "$runs_one"
+add_stash 7
+new=$(git -C "$ms" rev-parse 'stash@{0}')
+touch "$ms/.git/refs/jev-auto-allow/stashes/$new.lock"
+snap "$ms" 2>/dev/null
+ok "a stash that cannot be saved makes the run fail" eq "$?" 1
+rm "$ms/.git/refs/jev-auto-allow/stashes/$new.lock"
+snap "$ms"
+ok "the same stash is saved by the next run" eq "$?:$(refs "$ms" refs/jev-auto-allow/stashes)" "0:7"
+# A git that fails on one command only: the snapshot must fail, not take the answer for nothing to save.
+mkdir "$base/failing"
+real_git=$(command -v git)
+cat >"$base/failing/git" <<'EOF'
+#!/bin/sh
+for word in "$@"; do [ "$word" = "$FAIL_ON" ] && exit 1; done
+exec "$REAL_GIT" "$@"
+EOF
+chmod +x "$base/failing/git"
+fails_on() { REAL_GIT=$real_git FAIL_ON=$1 PATH="$base/failing:$PATH" sh "$base/snap.sh" "$2" 2>/dev/null; }
+fails_on nothing-at-all "$ms"
+ok "control: the same git without a failure: exit 0" eq "$?" 0
+fails_on stash "$ms"
+ok "git stash list fails: the run fails" eq "$?" 1
+fails_on for-each-ref "$ms"
+ok "git for-each-ref fails: the run fails" eq "$?" 1
+fails_on status "$ms"
+ok "git status fails: the run fails" eq "$?" 1
+echo pending >"$ms/f"
+fails_on nothing-at-all "$ms"
+ok "control: a changed tree and git without a failure: exit 0" eq "$?" 0
+fails_on write-tree "$ms"
+ok "git write-tree fails without a merge conflict: the run fails" eq "$?" 1
+git -C "$ms" checkout -q -- f
+add_stash 8
+new=$(git -C "$ms" rev-parse 'stash@{0}')
+rm "$ms/.git/logs/refs/stash"
+snap "$ms"
+ok "a stash whose log is gone is saved" eq "$?:$(git -C "$ms" for-each-ref --format='%(refname:short)' "refs/jev-auto-allow/stashes/$new" | wc -l | tr -d ' ')" "0:1"
 # Control: the same steps without the script lose the stash, so the check above can fail.
 c=$base/control
 mkdir "$c"
@@ -380,12 +489,13 @@ ok "hooks repository: exit 0 and one snapshot ref" eq "$rc:$(refs "$hk" refs/jev
 ok "the script does not run post-index-change" test ! -e "$base/home/index-marker"
 ok "the script does not run reference-transaction" test ! -e "$base/home/ref-marker"
 
-# --- timing on 20000 small tracked files with one changed ---
+# --- timing on many small tracked files with one changed (SNAPSHOT_FILES, 20000 when not set) ---
+files=${SNAPSHOT_FILES:-20000}
 p=$base/big
 mkdir "$p"
 git -C "$p" init -q -b main
 i=0
-while [ "$i" -lt 20000 ]; do
+while [ "$i" -lt "$files" ]; do
 	echo "file $i" >"$p/f$i"
 	i=$((i + 1))
 done
@@ -396,8 +506,8 @@ t0=$(node -e 'console.log(Date.now())')
 snap "$p"
 rc=$?
 t1=$(node -e 'console.log(Date.now())')
-ok "20000 files, one changed: exit 0 and one snapshot ref" eq "$rc:$(refs "$p" refs/jev-auto-allow/snapshots)" "0:1"
-echo "timing: 20000 tracked files, one changed: $(node -e 'console.log(((process.argv[2] - process.argv[1]) / 1000).toFixed(2))' "$t0" "$t1") s"
+ok "$files files, one changed: exit 0 and one snapshot ref" eq "$rc:$(refs "$p" refs/jev-auto-allow/snapshots)" "0:1"
+echo "timing: $files tracked files, one changed: $(node -e 'console.log(((process.argv[2] - process.argv[1]) / 1000).toFixed(2))' "$t0" "$t1") s"
 t0=$(node -e 'console.log(Date.now())')
 snap "$p"
 t1=$(node -e 'console.log(Date.now())')

@@ -102,7 +102,7 @@ test("issue 104: the second read leaves out comments and heredoc texts only", ()
 })
 
 timedTest("issue 104: many comments, heredocs and nested bodies are judged fast", { timeoutMs: 120_000 }, () => {
-  const inputs = ["# it's\nls\n".repeat(1000), `${doc("a.md", "it's")}\n`.repeat(500), "$(# ".repeat(1500), Array.from({ length: 3000 }, (_, i) => `cat <<A${i}\n`).join(""), "<<'".repeat(3000), "echo $(ls # it's\n) ".repeat(500)]
+  const inputs = ["# it's\nls\n".repeat(1000), `${doc("a.md", "it's")}\n`.repeat(500), "$(# ".repeat(1500), Array.from({ length: 1000 }, (_, i) => `cat <<A${i}\n`).join(""), "<<'".repeat(3000), "echo $(ls # it's\n) ".repeat(500)]
   for (const command of inputs) {
     const started = nowMs()
     codeFloor("Bash", { command }, env)

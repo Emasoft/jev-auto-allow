@@ -213,33 +213,42 @@ test("the plan setting is local too, so auto-plan can differ between projects (g
   expect(world.bar).toBe("auto-allow ON | jev OFF | auto-plan OFF")
 })
 
-for (const surface of ["terminal", "desktop"] as const) test(`the panel shows and changes both scopes (${surface})`, async ($, on) => {
-  const world = kit(on, { enabled: true, jev: "on" })
-  await start($)
-  const ui = await $.ui.mount({ plugin: "jev-auto-allow", surface, component: "Pane", requestId: "jev-auto-allow", props: { title: "jev-auto-allow", isFocused: true, bodyColumns: 100, placement: "dock", scroll: { offset: 0, bodyRows: 40 }, view: {} } })
-  try {
-    expect(await ui.find({ type: "Text", text: /^Local settings/ })).toBeDefined()
-    expect(await ui.find({ type: "Text", text: /^Global settings/ })).toBeDefined()
-    const local = () => ui.find({ key: "local-jev" })
-    expect((await local())?.props).toMatchObject({ value: "inherit", options: [{ value: "inherit", label: "use global (on)" }, { value: "on" }, { value: "off" }] })
-    expect((await ui.find({ key: "local-enabled" }))?.props).toMatchObject({ value: "inherit", autoFocus: true })
-    expect(await ui.find({ type: "Text", text: "Jev classifier route: on (global)" })).toBeDefined()
-    await ui.select({ key: "local-jev", value: "off" })
-    expect([(await local())?.props.value, (await ui.find({ key: "jev" }))?.props.value, world.saved.get("jev"), world.saved.get("projects")]).toEqual(["off", "on", "on", { "/code/a": { jev: "off" } }])
-    expect(world.bar).toBe("auto-allow ON | jev OFF | auto-plan ON")
-    await ui.select({ key: "local-jev", value: "inherit" })
-    expect([(await local())?.props.value, world.saved.get("projects"), world.bar]).toEqual(["inherit", {}, "auto-allow ON | jev ON | auto-plan ON"])
-    // The switch, in both sections.
-    await ui.select({ key: "local-enabled", value: "off" })
-    expect([await answer($), world.saved.get("enabled")]).toEqual(["ask", true])
-    await ui.select({ key: "enabled", value: "off" })
-    await ui.select({ key: "local-enabled", value: "on" })
-    expect([await answer($), world.saved.get("enabled"), (await ui.find({ key: "enabled" }))?.props.value]).toEqual(["allow", false, "off"])
-    // A project where nothing is local shows the global values.
-    await goTo($, world, "/code/b")
-    expect([(await ui.find({ key: "local-enabled" }))?.props.value, await ui.find({ type: "Text", text: "jev-auto-allow: OFF" }) !== undefined]).toEqual(["inherit", true])
-  } finally { await ui.unmount() }
-})
+const openPane = ($: Test, surface: "terminal" | "desktop") => $.ui.mount({ plugin: "jev-auto-allow", surface, component: "Pane", requestId: "jev-auto-allow", props: { title: "jev-auto-allow", isFocused: true, bodyColumns: 100, placement: "dock", scroll: { offset: 0, bodyRows: 40 }, view: {} } })
+for (const surface of ["terminal", "desktop"] as const) {
+  test(`the panel shows both scopes and changes the local Jev setting (${surface})`, async ($, on) => {
+    const world = kit(on, { enabled: true, jev: "on" })
+    await start($)
+    const ui = await openPane($, surface)
+    try {
+      expect(await ui.find({ type: "Text", text: /^Local settings/ })).toBeDefined()
+      expect(await ui.find({ type: "Text", text: /^Global settings/ })).toBeDefined()
+      const local = () => ui.find({ key: "local-jev" })
+      expect((await local())?.props).toMatchObject({ value: "inherit", options: [{ value: "inherit", label: "use global (on)" }, { value: "on" }, { value: "off" }] })
+      expect((await ui.find({ key: "local-enabled" }))?.props).toMatchObject({ value: "inherit", autoFocus: true })
+      expect(await ui.find({ type: "Text", text: "Jev classifier route: on (global)" })).toBeDefined()
+      await ui.select({ key: "local-jev", value: "off" })
+      expect([(await local())?.props.value, (await ui.find({ key: "jev" }))?.props.value, world.saved.get("jev"), world.saved.get("projects")]).toEqual(["off", "on", "on", { "/code/a": { jev: "off" } }])
+      expect(world.bar).toBe("auto-allow ON | jev OFF | auto-plan ON")
+      await ui.select({ key: "local-jev", value: "inherit" })
+      expect([(await local())?.props.value, world.saved.get("projects"), world.bar]).toEqual(["inherit", {}, "auto-allow ON | jev ON | auto-plan ON"])
+    } finally { await ui.unmount() }
+  })
+  test(`the panel changes the switch in both sections, and another project shows the global values (${surface})`, async ($, on) => {
+    const world = kit(on, { enabled: true, jev: "on" })
+    await start($)
+    const ui = await openPane($, surface)
+    try {
+      await ui.select({ key: "local-enabled", value: "off" })
+      expect([await answer($), world.saved.get("enabled")]).toEqual(["ask", true])
+      await ui.select({ key: "enabled", value: "off" })
+      await ui.select({ key: "local-enabled", value: "on" })
+      expect([await answer($), world.saved.get("enabled"), (await ui.find({ key: "enabled" }))?.props.value]).toEqual(["allow", false, "off"])
+      // A project where nothing is local shows the global values.
+      await goTo($, world, "/code/b")
+      expect([(await ui.find({ key: "local-enabled" }))?.props.value, await ui.find({ type: "Text", text: "jev-auto-allow: OFF" }) !== undefined]).toEqual(["inherit", true])
+    } finally { await ui.unmount() }
+  })
+}
 
 test("a project lookup that hangs ends at the deadlines, never with the global switch", { timeoutMs: 60_000 }, async ($, on) => {
   const clock = mock.clock(on)

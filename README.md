@@ -372,7 +372,7 @@ To remove it, run `claude plugin marketplace remove jev-auto-allow`; this also u
 - `tests/removal-policy.test.ts` — tests of the removal policy: the closed lists, the prohibitions, the fixed allows, the redaction and the checkpoint commit
 - `tests/snapshot.test.ts` — tests of the snapshot hook: when it runs, the refusal after a failure, the 60 s skip, the log and status lines
 - `tests/nudges.test.ts` — tests of the note after a turn with trouble and of the continue prompt after an API error: the limits, the delays, the error kinds and what drops a waiting prompt
-- `tests/snapshot-real.sh` — runs the shipped snapshot script on real repositories (`sh tests/snapshot-real.sh`)
+- `tests/snapshot-real.sh` — runs the shipped snapshot script on real repositories (`sh tests/snapshot-real.sh`; the release runs it too, with 1000 files instead of 20000)
 - `tests/pane.test.tsx` — tests of the pane rows, the save failures and the pane text
 - `tests/elicitation.test.ts` — tests of the MCP elicitation decline and the decision ring
 - `tests/unjudged-risk.test.ts` — tests of the unjudged-risk deny: the secret-read, home-persist and Claude config patterns, their allowed look-alikes, the documented gaps and the four unjudged exits
