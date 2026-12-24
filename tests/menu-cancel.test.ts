@@ -71,7 +71,7 @@ test("the tool name and the deny text are the ones the menu mod and the owner or
 
 test("while on, a menu call by its real name is cancelled with the signed text, in the main loop and a subagent, before the menu mod runs", async ($, on) => {
   const kit = world(on)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const main = await $.tool.call(MENU_CALL)
   const sub = await $.tool.call({ ...MENU_CALL, agentId: "a1" })
   expect([main.deny, sub.deny]).toEqual([OWNER_TEXT, OWNER_TEXT])
@@ -91,8 +91,8 @@ test("never switched on (off by default), a menu call goes on to the menu mod un
 
 test("switched on, then off, a menu call goes on to the menu mod untouched", async ($, on) => {
   const kit = world(on)
-  await $.command.run(slash("on"))
-  await $.command.run(slash("off"))
+  await $.command.run(slash("global on"))
+  await $.command.run(slash("global off"))
   const answer = await $.tool.call(MENU_CALL)
   expect([answer.deny, answer.result]).toEqual([undefined, PICKED])
   expect(kit.reached).toEqual([REAL_NAME])
@@ -101,7 +101,7 @@ test("switched on, then off, a menu call goes on to the menu mod untouched", asy
 
 test("on here, but saved off by another session: the saved switch wins and a menu call goes on", async ($, on) => {
   const kit = world(on)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   kit.saved.set("enabled", false)
   const answer = await $.tool.call(MENU_CALL)
   expect([answer.deny, answer.result]).toEqual([undefined, PICKED])
@@ -111,8 +111,8 @@ test("on here, but saved off by another session: the saved switch wins and a men
 for (const last of ["on", "off", "never"] as const) {
   test(`an unreadable store, last known ${last}: a menu call gets the answer a question gets`, async ($, on) => {
     const kit = world(on)
-    if (last !== "never") await $.command.run(slash("on"))
-    if (last === "off") await $.command.run(slash("off"))
+    if (last !== "never") await $.command.run(slash("global on"))
+    if (last === "off") await $.command.run(slash("global off"))
     kit.failing = true
     const question = await $.tool.call(QUESTION)
     const menu = await $.tool.call(MENU_CALL)
@@ -125,7 +125,7 @@ for (const last of ["on", "off", "never"] as const) {
 
 test("while on, a tool whose name only resembles the menu tool is not cancelled", async ($, on) => {
   const kit = world(on)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const others = ["mcp__other-plugin__menu", "mcp__claude-menu-system__menu_extra", "mcp__claude-menu-system__show"] as const
   for (const tool of others) {
     const answer = await $.tool.call({ tool, n: 5 })
@@ -140,8 +140,8 @@ for (const last of ["on", "off"] as const) {
     // TRDD-6TKUAWVQ: the hung read throws at 2 minutes and the switch is the last value read, so the answer comes then, not at the 18-minute deadline.
     const clock = mock.clock(on)
     const kit = world(on, (ms) => clock.sleep(ms))
-    await $.command.run(slash("on"))
-    if (last === "off") await $.command.run(slash("off"))
+    await $.command.run(slash("global on"))
+    if (last === "off") await $.command.run(slash("global off"))
     kit.holdMs = ENGINE_LIMIT_MS + MINUTE
     const call = $.tool.call(MENU_CALL)
     await clock.settle()
@@ -160,7 +160,7 @@ test("a menu call whose switch reads hang past the deadline is cancelled at the 
   // The saved switch is read, and this session copy, read next to compare, never answers: only the 18-minute deadline can answer, from the last known switch.
   const clock = mock.clock(on)
   const kit = world(on)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   kit.hangState = true
   const call = $.tool.call(MENU_CALL)
   await clock.settle()

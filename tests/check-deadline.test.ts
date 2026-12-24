@@ -63,7 +63,7 @@ function kit(on: On) {
 
 test("an ask still being judged at the deadline is denied before the engine limit, and its late answer keeps and records nothing", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const check = $.tool.check({ tool: "Write", input: write, tool_use_id: "late" })
   await clock.settle()
@@ -80,7 +80,7 @@ test("an ask still being judged at the deadline is denied before the engine limi
 // TRDD-C4VOGDWG: the permission dialog hook runs under the same deadline. No tool.check runs first, so the dialog judges the call itself.
 test("a dialog whose saved-switch read hangs is denied at the deadline, and its late answer records nothing", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const dialog = $.classic.PermissionRequest({ tool_name: "Write", tool_input: write })
   await clock.settle()
@@ -96,7 +96,7 @@ test("a dialog whose saved-switch read hangs is denied at the deadline, and its 
 
 test("a dialog still being judged at the deadline is denied, and its late answer records nothing", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   // WHY the Jev setting: the dialog reads the saved switch before it judges; the Jev setting is first read inside the ask pipeline.
   world.holdKey = "jev"
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
@@ -113,7 +113,7 @@ test("a dialog still being judged at the deadline is denied, and its late answer
 // PRRD G1.1 (owner, 2026-12-22): a plan setting that was never read is not taken for ON.
 test("a plan dialog whose saved-switch read hangs goes to the user at the deadline when the plan setting was never read", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const dialog = $.classic.PermissionRequest({ tool_name: "ExitPlanMode", tool_input: { plan: "p" } })
   await clock.settle()
@@ -124,8 +124,8 @@ test("a plan dialog whose saved-switch read hangs goes to the user at the deadli
 
 test("a plan dialog whose saved-switch read hangs is approved at the deadline with auto-plan known ON, leaving plan mode for default", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
-  await $.command.run(run("plan first"))
+  await $.command.run(run("global on"))
+  await $.command.run(run("global plan first"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const dialog = $.classic.PermissionRequest({ tool_name: "ExitPlanMode", tool_input: { plan: "p" } })
   await clock.settle()
@@ -141,7 +141,7 @@ test("an MCP elicitation whose saved-switch read hangs is declined at the store-
   // TRDD-6TKUAWVQ: Elicitation reads the store with the 2-minute bound; the hung switch read throws there and the switch comes from this session copy (on), so the form is declined at 2 minutes, not at the 18-minute deadline.
   const { clock, world } = kit(on)
   on("classic.Elicitation", () => ({}))
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const form = $.classic.Elicitation({ mcp_server_name: "x", message: "m", mode: "form" })
   await clock.settle()
@@ -159,7 +159,7 @@ test("a question whose saved-switch and settings reads hang is cancelled at the 
   const { clock, world } = kit(on)
   world.verdict = "allow"
   on("tool.call", { tool: "AskUserQuestion" }, () => ({ deny: "beneath" }))
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const question = $.tool.call({ tool: "AskUserQuestion", questions: [{ question: "Pick one", header: "Pick", options: [{ label: "A", description: "a" }], multiSelect: false }] })
   await clock.settle()
@@ -180,7 +180,7 @@ test("a plan whose saved-switch read hangs follows the default path at the store
   const { clock, world } = kit(on)
   world.verdict = "allow"
   on("tool.call", { tool: "ExitPlanMode" }, () => ({ deny: "beneath" }))
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const plan = $.tool.call({ tool: "ExitPlanMode" })
   await clock.settle()
@@ -200,7 +200,7 @@ test("at the store-read bound an MCP form and a question go on unanswered when t
   world.verdict = "allow"
   on("classic.Elicitation", () => ({}))
   on("tool.call", { tool: "AskUserQuestion" }, () => ({ deny: "beneath" }))
-  await $.command.run(run("off"))
+  await $.command.run(run("global off"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const form = $.classic.Elicitation({ mcp_server_name: "x", message: "m", mode: "form" })
   await clock.settle()
@@ -236,7 +236,7 @@ test("a dialog whose hook threw is denied by its .catch from the last known swit
   // WHY this write fails: a hook in flight reads $.state as it was when it started, so only the module copy can tell it that the mod was turned on meanwhile (as in the MCP form test below).
   let unwritable = false
   on("state.set", (_$, e, next) => (unwritable && e.key === "lastSwitch" ? { deny: "state unwritable" } : next(e)))
-  await $.command.run(run("off"))
+  await $.command.run(run("global off"))
   let answered = false
   const dialog = $.classic.PermissionRequest({ tool_name: "Write", tool_input: write }).then((result) => {
     answered = true
@@ -245,7 +245,7 @@ test("a dialog whose hook threw is denied by its .catch from the last known swit
   await clock.settle()
   expect(answered).toBe(false)
   unwritable = true
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   release()
   await clock.settle()
@@ -261,7 +261,7 @@ test("a dialog whose first switch read fails and whose next one hangs is denied 
   const { clock, world } = kit(on)
   let failing = false
   on("state.get", (_$, e, next) => (failing && e.key === "enabled" ? { deny: "state unreadable" } : next(e)))
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   failing = true
   world.failKey = "enabled"
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
@@ -293,7 +293,7 @@ test("a question whose hook threw is cancelled by its .catch from the last known
     if (e.key === "lastSwitch") lastSwitchReads++
     return next(e)
   })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   // WHY the Jev setting: the body reads it after its last read of the saved switch, so the hang on the saved switch is armed only once the body is past its own reads of it.
   world.holdKey = "jev"
   world.holdMs = 1000
@@ -316,7 +316,7 @@ test("a question whose hook threw is cancelled by its .catch from the last known
 
 test("a check as slow as the documented worst chain (1000 s) still gets its own answer", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = 1_000_000
   const check = $.tool.check({ tool: "Write", input: write, tool_use_id: "slow" })
   await clock.settle()
@@ -326,7 +326,7 @@ test("a check as slow as the documented worst chain (1000 s) still gets its own 
 
 test("a host allow of a command that removes nothing, still being checked at the deadline, keeps the allow", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.verdict = "allow"
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const check = $.tool.check({ tool: "Bash", input: { command: "ls /work" }, tool_use_id: "listing" })
@@ -338,7 +338,7 @@ test("a host allow of a command that removes nothing, still being checked at the
 
 test("a host allow of a deletion, still being checked at the deadline, is denied, and its late answer, no objection, replaces nothing", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.verdict = "allow"
   // In time the mod has no objection, so the deny below comes from the deadline alone.
   expect((await $.tool.check({ tool: "Bash", input: DELETION, tool_use_id: "in-time" })).decision).toBe("allow")
@@ -361,7 +361,7 @@ test("a host allow of a deletion, still being checked at the deadline, is denied
 
 test("a host allow the mod objects to too late: the objection neither replaces the kept deny nor enters the history", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.verdict = "allow"
   // A deletion that a fixed rule denies with a text of its own.
   const input = { command: "r" + "m -rf /" }
@@ -393,7 +393,7 @@ test("a host allow the mod objects to in time, whose entry in the history takes 
     }
     return next(e)
   })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.verdict = "allow"
   slow = true
   const input = { command: "r" + "m -rf /" }
@@ -411,7 +411,7 @@ test("a host allow the mod objects to in time, whose entry in the history takes 
 
 test("a host allow of a deletion stands at the deadline when the mod was last read off", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("off"))
+  await $.command.run(run("global off"))
   world.verdict = "allow"
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const check = $.tool.check({ tool: "Bash", input: DELETION, tool_use_id: "off-deletion" })
@@ -423,7 +423,7 @@ test("a host allow of a deletion stands at the deadline when the mod was last re
 
 test("a host allow whose check fails is denied for a deletion and stands for any other command", async ($, on) => {
   const { world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.verdict = "allow"
   world.cwdFails = true
   const deletion = await $.tool.check({ tool: "Bash", input: DELETION, tool_use_id: "failed-deletion" })
@@ -436,7 +436,7 @@ test("a host allow whose check fails is denied for a deletion and stands for any
 
 test("at the deadline the host verdict stands when the mod was last read off", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("off"))
+  await $.command.run(run("global off"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   const check = $.tool.check({ tool: "Write", input: write, tool_use_id: "off" })
   await clock.settle()
@@ -447,14 +447,14 @@ test("at the deadline the host verdict stands when the mod was last read off", a
 
 test("a check whose chain beneath fails is denied while the mod is on, the deny kept for its dialog, and left to the engine while it is off", async ($, on) => {
   const { world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.chainFails = true
   const answer = await $.tool.check({ tool: "Write", input: write, tool_use_id: "failed-on" })
   expect([answer.decision, DECISION_FAILED.test(answer.reason ?? ""), answer.reason?.endsWith(DENY_NUDGE)]).toEqual(["deny", true, true])
   // Judged afresh, this Write would be allowed (Jev off, fallback yes): only the kept deny answers deny.
   expect((await $.classic.PermissionRequest({ tool_name: "Write", tool_input: write })).decision?.behavior).toBe("deny")
   world.chainFails = false
-  await $.command.run(run("off"))
+  await $.command.run(run("global off"))
   world.chainFails = true
   await expect($.tool.check({ tool: "Write", input: write, tool_use_id: "failed-off" })).rejects.toThrow()
 })
@@ -469,7 +469,7 @@ test("a tool result whose saved-switch read hangs goes on within the store-read 
   const { clock, world } = kit(on)
   on("classic.PostToolUse", () => ({ additionalContext: ["beneath"] }))
   // Off: the answer is the plain result, with no redaction run this kit does not stub.
-  await $.command.run(run("off"))
+  await $.command.run(run("global off"))
   world.holdMs = 10 * MINUTE
   let answered = false
   const result = $.classic.PostToolUse({ tool_name: "Read", tool_input: {}, tool_response: {}, tool_use_id: "held" }).then((answer) => {
@@ -522,7 +522,7 @@ const NOTHING_BENEATH = "HooksError: no implementation for classic.Elicitation"
 // Pins the .catch answer (the replayed next(e) failure, so it fails when the .catch always declines) and that the .catch does not wait on a hung store.
 test("an MCP form whose hook threw while the mod was last read off goes on from the .catch, without waiting on a hung store", async ($, on) => {
   const { clock, probe } = elicitationKit(on)
-  await $.command.run(run("off"))
+  await $.command.run(run("global off"))
   probe.armOnSwitchCopy = true
   const answer = watch($.classic.Elicitation(form))
   await clock.settle()
@@ -566,7 +566,7 @@ test("an MCP form whose hook threw after the mod was turned on is declined by th
     await gate
     throw new Error("the elicitation hook beneath failed")
   })
-  await $.command.run(run("off"))
+  await $.command.run(run("global off"))
   probe.armOnSwitchCopy = false
   const answer = watch($.classic.Elicitation(form))
   await clock.settle()
@@ -574,7 +574,7 @@ test("an MCP form whose hook threw after the mod was turned on is declined by th
   expect(beneath).toBe(1)
   // The person turns the mod on meanwhile. WHY its $.state write fails: a dispatch in flight reads $.state as it was when it started (measured: a later write is not seen there), so only the module copy, the fresher one when that write fails, carries the on into the .catch.
   probe.denyLastSwitchWrite = true
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.holdMs = ENGINE_LIMIT_MS + MINUTE
   release()
   await clock.settle()
@@ -610,7 +610,7 @@ const PLAN_ANSWERS = ["plan injection", "plan sent back", "injection cap reached
 
 test("a plan on its send-back path at the deadline goes on, and its abandoned work counts and logs nothing", async ($, on) => {
   const { clock, world, counter } = planKit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   counter.hold = true
   const plan = $.tool.call({ tool: "ExitPlanMode" })
   await clock.settle()
@@ -629,8 +629,8 @@ test("a plan on its send-back path at the deadline goes on, and its abandoned wo
 
 test("a plan on its approve-and-reset path at the deadline goes on, and its abandoned work writes no count and logs nothing", async ($, on) => {
   const { clock, world, counter } = planKit(on)
-  await $.command.run(run("on"))
-  await $.command.run(run("plan-injection off"))
+  await $.command.run(run("global on"))
+  await $.command.run(run("global plan-injection off"))
   counter.hold = true
   const plan = $.tool.call({ tool: "ExitPlanMode" })
   await clock.settle()
@@ -651,7 +651,7 @@ test("a plan on its approve-and-reset path at the deadline goes on, and its aban
 test("a tool result with the mod on and a store read that never settles goes on at the store-read bound", async ($, on) => {
   const { clock, world } = kit(on)
   on("classic.PostToolUse", () => ({ additionalContext: ["beneath"] }))
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.hang = true
   let answered = false
   const result = $.classic.PostToolUse({ tool_name: "Read", tool_input: {}, tool_response: {}, tool_use_id: "hung" }).then((answer) => {

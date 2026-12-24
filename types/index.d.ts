@@ -15,6 +15,9 @@ export type JevAutoAllowSettings = {
   planInjection: "off" | "message"
 }
 
+// The switch and the settings as they are saved in one scope, unchecked: a key is there only when it was set.
+export type JevAutoAllowSaved = Partial<Record<"enabled" | keyof JevAutoAllowSettings, unknown>>
+
 declare module 'claude-code' {
   interface PluginState {
     // settings: the four settings, copied from $.store by loadSettings.
@@ -30,6 +33,8 @@ declare module 'claude-code' {
       // tick: the moon position of the pane sky, 0 up to the sky width minus one.
       tick: number
       settings: JevAutoAllowSettings
+      // scopes: what the last load found saved for all projects and for this one (TRDD-VQ0GTN6U); settings and enabled above are what applies. The panel and status show both.
+      scopes: { global: JevAutoAllowSaved; local: JevAutoAllowSaved }
       loadError: string | null
       // invalidLogged: per setting key, the JSON of the invalid saved value last
       // logged, so loadSettings logs each bad value once, not on every load.

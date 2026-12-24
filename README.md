@@ -19,11 +19,11 @@ A hard floor deny (for example a force push, a settings write, a removal outside
 
 ## Usage
 
-Run `/jev-auto-allow` to turn the mod on, and run it again to turn it off. `/jev-auto-allow status` shows the switch and the settings. The other commands are listed under Settings.
+Run `/jev-auto-allow` to turn the mod on in this project, and run it again to turn it off. `/jev-auto-allow global on` turns it on in every project that has no switch of its own. `/jev-auto-allow status` shows the switch and the settings. The other commands are listed under Settings.
 
 ## Settings
 
-jev-auto-allow keeps five settings in its store, next to the on/off switch. The yes/no default answers what the floors, the removal policy and (with Jev on) Jev leave open. The menu, plan and injection settings answer the question tool (AskUserQuestion) and the plan tool (ExitPlanMode) themselves, while the switch is ON.
+jev-auto-allow keeps five settings in its store, next to the on/off switch. Each of the six has a global value, for all projects, and can have a local one for this project; **the local value wins** (see Global and local settings below). The yes/no default answers what the floors, the removal policy and (with Jev on) Jev leave open. The menu, plan and injection settings answer the question tool (AskUserQuestion) and the plan tool (ExitPlanMode) themselves, while the switch is ON.
 
 The menu tool of the claude-menu-system mod (`mcp__claude-menu-system__menu`) never opens while the switch is ON: every call is cancelled before its pane opens, whatever the menu setting, and the agent reads `jev-auto-allow: the user is not asked while this mod is on. Do not use the menu. Decide yourself from verified facts, say which option you chose and why, and continue.` as the error result of the call. With the switch OFF the call goes on to the menu mod untouched (TRDD-URD7ZJUY).
 
@@ -43,13 +43,22 @@ The feedback is returned as a refusal of the plan tool; per the engine types, a 
 
 Commands:
 
-- `/jev-auto-allow` toggles the switch; `/jev-auto-allow on` and `/jev-auto-allow off` set it.
-- `/jev-auto-allow status` shows the switch and the five settings, each with the command that changes it.
-- `/jev-auto-allow show` opens the pane and requests keyboard focus on the five settings rows. Each pick saves its setting; a failed save is reported in the transcript and the old value is restored.
+- `/jev-auto-allow` toggles the switch; `/jev-auto-allow on` and `/jev-auto-allow off` set it. These and the commands of the table change **this project only**.
+- `global` in front changes the value for all projects: `/jev-auto-allow global off`, `/jev-auto-allow global jev on`. A project with a value of its own keeps it; the answer to `global off` says how many projects stay on.
+- `inherit` as the value removes the local one, so the global value holds again: `/jev-auto-allow jev inherit`, and `/jev-auto-allow inherit` for the switch.
+- `/jev-auto-allow status` shows the switch and the five settings as they hold in this project, each with the command that changes it; a value set for this project is marked, with the global one beside it.
+- `/jev-auto-allow show` opens the pane with a local and a global section, each with the switch and the five settings, and requests keyboard focus on the first local row. A local row can also be set to `use global`. Each pick saves its setting; a failed save is reported in the transcript and the old value is restored.
 - Any other argument prints a usage line and changes nothing. Earlier versions toggled the switch on an unknown argument.
 - Arguments are not case-sensitive.
 
-The settings and the on/off switch are shared by every session. A session reads the five settings and the switch on every turn, as well as at session start and on the `/clear`, `/resume` and fork reload events. Thus `/jev-auto-allow off` or a setting saved in another session reaches this one at its next turn. Loading never writes the store back. An invalid saved setting uses its default, stays visibly marked in status and the pane, and logs once per distinct invalid value (again if it returns after a valid value). It stays saved until you set that setting again. A real state reset may log it again; whether `/clear` resets state is not yet verified live.
+### Global and local settings
+
+- **Where:** in the mod's own store file under `~/.claude/plugins/store/`. The global values are what earlier versions saved, so nothing changes until you set a local value. The local values stand in one entry, `projects`, by project folder. Claude Code offers a plugin no settings place inside a project or under `~/.claude/projects/`, and it ignores plugin options in a project's settings files on purpose, so that a cloned repository cannot supply them; the same holds here.
+- **What a project is:** a git repository with all its worktrees and every folder in it, by its real path, as for Claude Code's memory; outside git, the project folder. A submodule and a separate clone are projects of their own. A repository that is moved or renamed is a new project, and its old values stay in the file unused.
+- **When the project cannot be read:** the mod never takes the global values instead. It does what it does when the settings cannot be read (below). If no project has a local value, the project is not looked up at all.
+- **auto-plan** follows the plan setting that holds in the project, so it can differ between projects.
+
+The settings and the on/off switch are shared by the sessions of a project, and the global values by every session. A session reads the five settings and the switch on every turn, as well as at session start and on the `/clear`, `/resume` and fork reload events. Thus `/jev-auto-allow off` or a setting saved in another session reaches this one at its next turn. Loading never writes the store back. An invalid saved setting uses its default, stays visibly marked in status and the pane, and logs once per distinct invalid value (again if it returns after a valid value). It stays saved until you set that setting again. A real state reset may log it again; whether `/clear` resets state is not yet verified live.
 
 If the settings cannot be read, jev-auto-allow retains the switch and settings values the session already has and retries at each turn. `/jev-auto-allow status` shows the read error, and the mod logs a transcript notice and another when the store becomes readable again. A session reset can make the notice recur. The decision path does not use a cached yes/no answer when its store read fails: while the switch is on it denies the ask after the floors, cancels a question and follows the default plan path. A session that has never been enabled by a good load leaves asks alone. If a change cannot be saved, `/jev-auto-allow` answers with that and changes nothing; a failed pane save is logged in the transcript.
 
@@ -65,7 +74,7 @@ While the mod is on, it keeps the copy installed from the `emasoft-plugins` mark
 - **When:** 5 seconds after a turn ends, and every 5 minutes. Both steps wait until no turn, dialog or agent is active and the prompt box is empty. A permission decision never waits for them.
 - **Never after a first install:** only a copy that is already loaded looks for a newer one.
 - **Cost:** the reload applies the pending changes of every plugin, not only this one, and the next request may have to read the whole conversation again at full price.
-- **To stop it:** turn the mod off. `DISABLE_UPDATES`, `DISABLE_AUTOUPDATER` or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` stops step 1 only, unless `FORCE_AUTOUPDATE_PLUGINS` is set. The automatic-update choice of the marketplace in `/plugin` is not read.
+- **To stop it:** turn the mod off with `/jev-auto-allow global off`; a plain `off` stops it only for the sessions of this project, and any other session keeps the shared copy current. `DISABLE_UPDATES`, `DISABLE_AUTOUPDATER` or `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` stops step 1 only, unless `FORCE_AUTOUPDATE_PLUGINS` is set. The automatic-update choice of the marketplace in `/plugin` is not read.
 - **Not covered:** Windows, and a copy loaded from a folder or from another marketplace. If the reload is refused, the transcript says so once and names the command to run by hand. After you stopped the session, Claude Code runs no command of a mod until you send something, so the reload then waits for the end of your next turn.
 - **Checked live on 2026-12-20:** a small test mod ran `/reload-plugins --force` this way in a terminal session on Claude Code 2.1.353. **On 2026-12-23**, on 2.1.354, a session in a separate test installation updated the mod by itself from its marketplace and reloaded once. A further version, installed by hand, was reloaded once too, and the session then named the first one as running. In ordinary sessions the reload has worked for 0.3.11 and 0.3.12.
 ## How an ask is judged
@@ -351,6 +360,8 @@ To remove it, run `claude plugin marketplace remove jev-auto-allow`; this also u
 - `hooks/shield-runtime.ts` — downloads the latest `Emasoft/secrets-shield-core` release into the plugin data folder and runs it as a child process to hide secrets before a command is sent to Jev (see Hiding secrets before Jev); the mod holds none of that library's code
 - `hooks/output-redaction.ts` — redacts tool results with the installed library while the mod is on, starts the install at session start, and holds the write guard against redaction marks (see Output redaction)
 - `types/index.d.ts` — the values the mod keeps in session state
+- `hooks/project-scope.ts` — finds the project a session belongs to, for the local settings (see Global and local settings)
+- `tests/local-settings.test.ts` — tests of the global and local settings
 - `hooks/auto-reload.ts` — updates the installed copy of the mod and reloads the plugins when a newer version is installed (see Updating itself)
 - `tests/auto-reload.test.ts` — tests of that: once per version, only while idle, never after a first install, and what happens when the update or the reload fails
 - `tests/jev-auto-allow.test.ts` — tests of the switch and the permission hooks

@@ -43,7 +43,7 @@ const stop = ($: Engine, mode: string) => $.classic.Stop({ stop_hook_active: fal
 
 test("auto-plan OFF: the plan approval, a question and a menu asked during planning all reach the user", async ($, on) => {
   const kit = world(on, { planApproval: "off", planInjection: "message" })
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   await $.tool.call(PLAN)
   expect(await dialog($)).toBeUndefined()
   await $.tool.call(QUESTION)
@@ -55,7 +55,7 @@ test("auto-plan OFF: the plan approval, a question and a menu asked during plann
 
 test("auto-plan OFF: a permission prompt during planning is still answered, for the agent and for a subagent", async ($, on) => {
   world(on, { planApproval: "off" })
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const write = { tool: "Write", input: { file_path: "/work/notes.md", content: "x" } }
   expect((await $.tool.check(write)).decision).toBe("allow")
   expect((await $.tool.check({ ...write, agentId: "worker" } as never)).decision).toBe("allow")
@@ -64,7 +64,7 @@ test("auto-plan OFF: a permission prompt during planning is still answered, for 
 
 test("auto-plan OFF: outside plan mode questions follow the menu setting and menus are cancelled, as before", async ($, on) => {
   const kit = world(on, { planApproval: "off" }, "default")
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   expect((await $.tool.call(QUESTION) as { result?: { answers?: unknown } }).result?.answers).toEqual({ "Which way?": "A" })
   expect((await $.tool.call(MENU)).deny).toContain("Do not use the menu")
   expect(kit.reached).toEqual([])
@@ -72,14 +72,14 @@ test("auto-plan OFF: outside plan mode questions follow the menu setting and men
 
 test("auto-plan OFF: with an unreadable permission mode a question goes to the user", async ($, on) => {
   const kit = world(on, { planApproval: "off" }, null)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   await $.tool.call(QUESTION)
   expect(kit.reached).toEqual(["AskUserQuestion"])
 })
 
 test("auto-plan OFF: a question written as text during planning ends the turn, and is answered outside it", async ($, on) => {
   const kit = world(on, { planApproval: "off" })
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   expect((await stop($, "plan")).block).toBeUndefined()
   kit.mode = "default"
   expect((await stop($, "default")).block).toBeDefined()
@@ -87,7 +87,7 @@ test("auto-plan OFF: a question written as text during planning ends the turn, a
 
 test("auto-plan ON: the plan, a question, a menu and a question written as text are answered for the user", async ($, on) => {
   const kit = world(on, { planApproval: "first", planInjection: "off" })
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   expect((await dialog($))?.behavior).toBe("allow")
   expect((await $.tool.call(QUESTION) as { result?: unknown }).result).toBeDefined()
   expect((await $.tool.call(MENU)).deny).toContain("Do not use the menu")
@@ -97,7 +97,7 @@ test("auto-plan ON: the plan, a question, a menu and a question written as text 
 
 test("auto-plan OFF stays OFF when the store fails later", async ($, on) => {
   const kit = world(on, { planApproval: "off" })
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   await $.turn.start({ text: "go", turnId: "t1" } as never)
   kit.failing = true
   await $.tool.call(PLAN)
@@ -108,7 +108,7 @@ test("auto-plan OFF stays OFF when the store fails later", async ($, on) => {
 
 test("a plan setting that was never read counts as OFF for the plan approval", async ($, on) => {
   const kit = world(on, { planApproval: "first", planInjection: "message" })
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   kit.failing = true
   await $.tool.call(PLAN)
   expect(await dialog($)).toBeUndefined()

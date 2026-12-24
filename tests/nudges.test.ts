@@ -61,7 +61,7 @@ const typed = { origin: { kind: 'composer' } as const, text: '', cursor: 0, star
 
 test('a turn with a failed tool call goes on once, with added context; a clean or interrupted one ends', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   expect((await $.classic.Stop(stopped('Done 1.'))).additionalContext).toBeUndefined()
   await $.classic.PostToolUseFailure(failure())
@@ -85,9 +85,9 @@ test('a turn with a failed tool call goes on once, with added context; a clean o
 
 test('a refusal of any kind and a recorded API error are trouble', async ($, on) => {
   kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
-  await $.command.run(slash('menu off'))
+  await $.command.run(slash('global menu off'))
   const sources: [string, () => Promise<unknown>][] = [
     ['an auto mode denial', () => $.classic.PermissionDenied({ tool_name: 'Bash', tool_input: {}, tool_use_id: 'd', reason: 'no' })],
     ['a tool.check deny', () => $.tool.check({ tool: 'Bash', input: { command: 'ls' }, tool_use_id: 'c' })],
@@ -106,7 +106,7 @@ test('a refusal of any kind and a recorded API error are trouble', async ($, on)
 
 test('trouble nudges and question answers share 3 in a row, and each has its own 20 per prompt', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   let count = 0
   const trouble = async () => {
@@ -137,7 +137,7 @@ test('trouble nudges and question answers share 3 in a row, and each has its own
 
 test('a tool call that works after the trouble ends it, in its own loop only', async ($, on) => {
   kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   await $.classic.PostToolUseFailure(failure())
   await $.classic.PostToolUse(ran)
@@ -155,7 +155,7 @@ test('no trouble nudge when off, while work will wake the session, or on a janit
   }
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   expect(await nudge('a')).toBeUndefined()
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   state.saved.set('enabled', false)
   expect(await nudge('b')).toBeUndefined()
   state.saved.set('enabled', true)
@@ -177,7 +177,7 @@ const FIVE_HOURS_ON = new Date(5 * HOUR).toISOString()
 
 test('a used-up usage limit gets one prompt 2 minutes past its reset, which does not count in the backoff', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const fail = async (error: 'rate_limit' | 'overloaded') => {
     await $.classic.StopFailure({ error })
@@ -202,7 +202,7 @@ test('a used-up usage limit gets one prompt 2 minutes past its reset, which does
 
 test('a reset more than 8 days off, a full window with no reset time, a past reset or a window not full gets the backoff', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const cases: [string, { percentUsed: number; resetsAt?: string }][] = [
     ['9 days off', { percentUsed: 100, resetsAt: new Date(9 * DAY).toISOString() }],
@@ -223,7 +223,7 @@ test('a reset more than 8 days off, a full window with no reset time, a past res
 
 test('a keystroke does not drop a usage reset wait days long: it goes out at the reset, or 5-minute looks later when the keystroke is still recent', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const failUntil = async (reset: number) => {
     state.limits = [{ kind: 'seven_day', percentUsed: 100, resetsAt: new Date(reset).toISOString() }]
@@ -255,7 +255,7 @@ test('a keystroke does not drop a usage reset wait days long: it goes out at the
 
 test('nothing is sent or counted while a dialog is open; it is looked at again every 5 minutes', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const fail = async () => {
     await $.classic.StopFailure({ error: 'overloaded' })
@@ -280,7 +280,7 @@ test('nothing is sent or counted while a dialog is open; it is looked at again e
 
 test('a dialog open for 8 days ends the wait with one log line', { timeoutMs: 120_000 }, async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const gaveUp = () => state.logs.filter(line => line.includes('for 8 days a dialog has been open or the person has been typing')).length
   await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
@@ -297,7 +297,7 @@ test('a dialog open for 8 days ends the wait with one log line', { timeoutMs: 12
 
 test('a keystroke holds the continue prompt back, sending and counting nothing, while it is under 10 minutes old; then the prompt goes out', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const fail = async () => {
     await $.classic.StopFailure({ error: 'overloaded' })
@@ -320,7 +320,7 @@ test('a keystroke holds the continue prompt back, sending and counting nothing, 
 
 test('a cancel while a prompt is being sent stops the retry its failure would schedule', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   state.refuse = true
   state.submitTakes = MINUTE
@@ -348,7 +348,7 @@ test('after a reload the saved wait is armed again, once, with the saved count; 
     if (e.key === 'retry') left = null
     return next(e)
   })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const reload = () => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   const fail = async () => {
@@ -396,7 +396,7 @@ test('a cancel while the wait is still being saved leaves nothing for a reload t
     }
     return next(e)
   })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   await $.classic.StopFailure({ error: 'overloaded' })
   holdNextSave = true
@@ -415,7 +415,7 @@ test('a cancel while the wait is still being saved leaves nothing for a reload t
 
 test('an API error sends the continue prompt after 1, 5, 15, 30 and 60 minutes, then every 60 minutes', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const fail = async () => {
     await $.classic.StopFailure({ error: 'rate_limit' })
@@ -462,7 +462,7 @@ test('an API error sends the continue prompt after 1, 5, 15, 30 and 60 minutes, 
 
 test('a continue prompt that cannot be sent is tried again after the next wait, and keeps coming every 60 minutes', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   state.refuse = true
   await $.classic.StopFailure({ error: 'overloaded' })
@@ -478,7 +478,7 @@ test('a continue prompt that cannot be sent is tried again after the next wait, 
 
 test('every kind of API error sends the continue prompt', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const after = async (error: string) => {
     await $.turn.complete(done('answer'))
@@ -500,7 +500,7 @@ test('every kind of API error sends the continue prompt', async ($, on) => {
 
 test('a waiting continue prompt is dropped when the person submits, interrupts, or the mod is turned off', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const fail = async () => {
     await $.classic.StopFailure({ error: 'overloaded' })
@@ -511,8 +511,8 @@ test('a waiting continue prompt is dropped when the person submits, interrupts, 
     ['an interrupt', () => $.turn.complete(done('aborted'))],
     ['an answered turn', () => $.turn.complete(done('answer'))],
     ['off', async () => {
-      await $.command.run(slash('off'))
-      await $.command.run(slash('on'))
+      await $.command.run(slash('global off'))
+      await $.command.run(slash('global on'))
     }],
     ['off saved by another session', async () => { state.saved.set('enabled', false) }],
   ]
@@ -533,7 +533,7 @@ test('one continue prompt waits at a time; none for a subagent, a janitor turn o
     await $.turn.complete(done('error', agent.agentId === undefined ? {} : { agentId: agent.agentId }))
   }
   await fail()
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await state.clock.advance(DAY)
   expect(state.sent.length).toBe(0)
   await fail({ agent_id: 'a', agentId: 'a' })
@@ -557,7 +557,7 @@ test('one continue prompt waits at a time; none for a subagent, a janitor turn o
 test("use of the machine holds the continue prompt back, for an hour of holding at most", async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   await $.turn.start({ text: "fix the bug", turnId: "t" })
   await $.classic.StopFailure({ error: "overloaded" })
   await $.turn.complete(done("error"))
@@ -570,7 +570,7 @@ test("use of the machine holds the continue prompt back, for an hour of holding 
 
 test("a prompt the person sent under 10 minutes ago holds the continue prompt back", async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   await $.prompt.submit({ text: "fix the bug", wait: false, origin: { kind: "composer" } })
   await $.turn.start({ text: "fix the bug", turnId: "t" })
   await $.classic.StopFailure({ error: "overloaded" })

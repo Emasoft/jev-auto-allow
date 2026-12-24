@@ -119,13 +119,13 @@ const JEV_OFF = { jev: "off", yesNoDefault: "yes" }
 for (const [id, command] of DENY) {
   test(id + ": Jev on, confident Jev allow: a fixed rule denies, 0 Jev runs", async ($, on) => {
     const { jevCalls } = kit(on, JEV_ON)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     const verdict = await $.tool.check(bash(command))
     expect([id, verdict.decision, jevCalls.length, String(verdict.reason ?? "").includes(FIXED)]).toEqual([id, "deny", 0, true])
   })
   test(id + ": Jev off, yes fallback: stays deny", async ($, on) => {
     kit(on, JEV_OFF)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     expect([id, (await $.tool.check(bash(command))).decision]).toEqual([id, "deny"])
   })
 }
@@ -133,12 +133,12 @@ for (const [id, command] of DENY) {
 for (const [id, command] of ALLOW) {
   test(id + ": Jev on, confident Jev allow: stays allow", async ($, on) => {
     kit(on, JEV_ON)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     expect([id, command, (await $.tool.check(bash(command))).decision]).toEqual([id, command, "allow"])
   })
   test(id + ": Jev off, yes fallback: stays allow", async ($, on) => {
     kit(on, JEV_OFF)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     expect([id, command, (await $.tool.check(bash(command))).decision]).toEqual([id, command, "allow"])
   })
 }
@@ -147,18 +147,18 @@ for (const [id, command] of ALLOW) {
 const PIPED_LISTING = "echo " + SQ + LISTING + SQ + " " + PIPE + " " + SHELL
 test("host allow, Jev on: text from echo piped into a shell is denied by the fixed rule, 0 Jev runs", async ($, on) => {
   const { jevCalls } = kit(on, JEV_ON, "allow")
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const verdict = await $.tool.check(bash(PIPED_LISTING))
   expect([verdict.decision, jevCalls.length, String(verdict.reason ?? "").includes(FIXED)]).toEqual(["deny", 0, true])
 })
 test("host allow, Jev off: the same line keeps the host allow", async ($, on) => {
   kit(on, JEV_OFF, "allow")
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   expect((await $.tool.check(bash(PIPED_LISTING))).decision).toBe("allow")
 })
 test("host allow, settings unreadable: text from echo piped into a shell is denied", async ($, on) => {
   const { store } = kit(on, JEV_ON, "allow")
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   store.broken = true
   expect((await $.tool.check(bash(PIPED_LISTING))).decision).toBe("deny")
 })

@@ -84,8 +84,8 @@ function hasText(node: unknown, depth = 0): boolean {
   return Object.entries(node).some(([key, child]) => key !== "" || hasText(child, depth + 1))
 }
 
-// partial: the result was read for secrets, but not completely (shield-runtime.ts, unfinished).
-export type PassCause = "library" | "size" | "mark" | "shape" | "partial"
+// partial: the result was read for secrets, but not completely (shield-runtime.ts, unfinished). error: this module failed itself (noteError).
+export type PassCause = "library" | "size" | "mark" | "shape" | "partial" | "error"
 
 export type OutputVerdict =
   | { kind: "same" }
@@ -163,11 +163,16 @@ export async function notePassed($: EngineInterface, verdict: { cause: PassCause
   }
 }
 
+// WHY (issue 97): a failure of this module lets the result go on with its secrets visible, and that was silent. Only the name of the error is written: its message can quote the text.
+async function noteError($: EngineInterface, error: unknown): Promise<void> {
+  await notePassed($, { cause: "error", reason: `the redaction failed (${error instanceof Error ? error.name : typeof error})` })
+}
+
 // ===== the two rewrite points =====
 
 type PostToolUseAnswer = { updatedToolOutput?: unknown; updatedMCPToolOutput?: unknown }
 
-// classic.PostToolUse: what the model will read is a settings hook's rewrite when one was made, else the tool's own result. The redacted copy goes back in the same field (`updatedToolOutput` works for every tool, MCP included, per the hooks reference). Returns `below` itself when nothing changes. Never throws.
+// classic.PostToolUse: what the model will read is a settings hook's rewrite when one was made, else the tool's own result. The redacted copy goes back in the same field (`updatedToolOutput` works for every tool, MCP included, per the hooks reference). Returns `below` itself when nothing changes, also when it fails itself (one log line). Never throws.
 export async function redactPostToolUse<A extends PostToolUseAnswer>($: EngineInterface, toolResponse: unknown, below: A): Promise<A> {
   try {
     const field = below.updatedToolOutput === undefined && below.updatedMCPToolOutput !== undefined ? "updatedMCPToolOutput" : "updatedToolOutput"
@@ -175,12 +180,13 @@ export async function redactPostToolUse<A extends PostToolUseAnswer>($: EngineIn
     if (verdict.kind === "redacted") return { ...below, [field]: verdict.value } as A
     if (verdict.kind === "passed") await notePassed($, verdict)
     return below
-  } catch {
+  } catch (error) {
+    await noteError($, error)
     return below
   }
 }
 
-// tool.run for Bash: a failed command (non-zero exit) never reaches PostToolUse, whose failure event cannot rewrite, so its error text is redacted here and handed back as the call's error (`{ deny }` "is the call's error, as a tool's own"). The error reads as core's `{ isError, text }` or, from a hook beneath, as `{ deny }`; both are what the model reads. Returns `ran` itself otherwise. Never throws: the hook's .catch would run next(e) a second time, which resolves to a deny.
+// tool.run for Bash: a failed command (non-zero exit) never reaches PostToolUse, whose failure event cannot rewrite, so its error text is redacted here and handed back as the call's error (`{ deny }` "is the call's error, as a tool's own"). The error reads as core's `{ isError, text }` or, from a hook beneath, as `{ deny }`; both are what the model reads. Returns `ran` itself otherwise, also when it fails itself (one log line). Never throws: in the hook's .catch next(e) replays what the call answered, so the text would go on unredacted without that line.
 export async function redactToolError<R>($: EngineInterface, ran: R): Promise<R | { deny: string }> {
   try {
     const answer = ran as { isError?: unknown; text?: unknown; deny?: unknown }
@@ -190,7 +196,8 @@ export async function redactToolError<R>($: EngineInterface, ran: R): Promise<R 
     if (verdict.kind === "redacted" && typeof verdict.value === "string") return { deny: verdict.value }
     if (verdict.kind === "passed") await notePassed($, verdict)
     return ran
-  } catch {
+  } catch (error) {
+    await noteError($, error)
     return ran
   }
 }

@@ -46,7 +46,7 @@ for (const fallback of ["yes", "no"] as const) {
   // Every read fails: the saved fallback is never read, so both fallbacks give the same answer.
   test(`store throws on every read, switch read earlier (on), fallback ${fallback} unread: tool.check on a Write ask denies with the settings-unreadable text`, async ($, on) => {
     const world = kit(on, fallback)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     world.failing = true
     const answer = await $.tool.check({ tool: "Write", input: write, tool_use_id: `seeded-${fallback}` })
     expect([answer.decision, answer.reason]).toEqual(["deny", withNudge(SETTINGS_UNREADABLE)])
@@ -61,7 +61,7 @@ for (const fallback of ["yes", "no"] as const) {
 
   test(`store throws on every read, switch read earlier (on), fallback ${fallback} unread: the permission dialog of a Write denies with the settings-unreadable text`, async ($, on) => {
     const world = kit(on, fallback)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     world.failing = true
     const decision = dialogOf(await $.classic.PermissionRequest({ tool_name: "Write", tool_input: write }))
     expect([decision?.behavior, decision?.message]).toEqual(["deny", withNudge(SETTINGS_UNREADABLE)])
@@ -78,7 +78,7 @@ for (const fallback of ["yes", "no"] as const) {
   const fallbackAnswer = fallback === "yes" ? ["allow", undefined] : ["deny", withNudge(FALLBACK_NO)]
   test(`store throws once on the switch read, switch read earlier (on), fallback ${fallback}: tool.check on a Write ask answers the fallback`, async ($, on) => {
     const world = kit(on, fallback)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     world.failKey = "enabled"
     const answer = await $.tool.check({ tool: "Write", input: write, tool_use_id: `once-${fallback}` })
     expect([answer.decision, answer.reason]).toEqual(fallbackAnswer)
@@ -93,7 +93,7 @@ for (const fallback of ["yes", "no"] as const) {
 
   test(`store throws once on the switch read, switch read earlier (on), fallback ${fallback}: the permission dialog of a Write answers the fallback`, async ($, on) => {
     const world = kit(on, fallback)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     world.failKey = "enabled"
     const decision = dialogOf(await $.classic.PermissionRequest({ tool_name: "Write", tool_input: write }))
     expect([decision?.behavior, decision?.message]).toEqual(fallback === "yes" ? ["allow", undefined] : ["deny", withNudge(FALLBACK_NO)])
@@ -193,7 +193,7 @@ test("the switch was never read and every read fails: everything is left to the 
 // TRDD-PL4P69XU: this kit has no clock, so the timer of the deadline is refused. The engine reports that and does not throw, so the check runs with no deadline of its own (the residual named at beforeDeadline); it must still be judged.
 test("a check whose deadline timer is refused is still judged", async ($, on) => {
   kit(on, "no")
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const answer = await $.tool.check({ tool: "Write", input: write, tool_use_id: "no-clock" })
   expect([answer.decision, answer.reason]).toEqual(["deny", withNudge(FALLBACK_NO)])
 })

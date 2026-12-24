@@ -35,13 +35,14 @@ for (const surface of ["terminal", "desktop"] as const) for (const width of [40,
     expect(seen.opens[0]).toMatchObject({ focus: true, closeOnEscape: true })
     const ui = await $.ui.mount(pane)
     try {
-      expect((await ui.findAll({ type: "Select" })).length).toBe(5)
+      // The switch and the five settings, in the local and in the global section.
+      expect((await ui.findAll({ type: "Select" })).length).toBe(12)
       for (const [i, key] of keys.entries()) {
         const row = await ui.find({ key })
         expect(row?.props.label).toBe(labels[i])
         expect(row?.props.options).toEqual(values[i]!.map(value => ({ value })))
         expect(row?.props.value).toBe(defaults[i])
-        if (i === 0) expect(row?.props.autoFocus).toBe(true)
+        expect(row?.props.autoFocus).toBeUndefined()
         await ui.select({ key, value: alternatives[i]! })
         expect(seen.writes[i]).toEqual([key, alternatives[i]])
         expect((await ui.find({ key }))?.props.value).toBe(alternatives[i])
@@ -107,9 +108,9 @@ for (const surface of ["terminal", "desktop"] as const) for (const width of [40,
       keys.forEach((key, i) => seen.saved.set(key, alternatives[i]))
       seen.saved.set("enabled", false)
       await $.turn.start({ text: "next", turnId: "t1" })
-      expect(seen.reads).toBe(12)
+      expect(seen.reads).toBe(14)
       const status = (await $.command.run(command("status"))).text
-      expect(seen.reads).toBe(12)
+      expect(seen.reads).toBe(14)
       expect(status?.split("\n")[0]).toBe("OFF.")
       for (const [i, key] of keys.entries()) {
         expect((await ui.find({ key }))?.props.value).toBe(alternatives[i])

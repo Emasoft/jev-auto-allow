@@ -17,6 +17,7 @@ Around a release
   blockers [--no-judge]        check that a publishing agent is not blocked (publishing-commands.tsv)
   check                        all tests plus blockers
   release [--publish]          export HEAD into the release clone and run the publish.py gates; --publish publishes
+  release --publish --when-calm  the same, started when the machine is calm and repeated when tests were only slow
 
 Put --dir DIR before the command to work on a scratch copy instead of this repository.
 In FILE, one command per line; the two characters backslash-n mean a newline.
@@ -499,7 +500,7 @@ def cmd_blockers(args):
 def cmd_check(args):
     args.files, args.no_judge = [], False
     tests = cmd_test(args)
-    own = max(subprocess.run([sys.executable, str(REPO / "tests" / name)]).returncode for name in ("moddev-denials.test.py", "moddev-sync.test.py"))
+    own = max(subprocess.run([sys.executable, str(REPO / "tests" / name)]).returncode for name in ("moddev-denials.test.py", "moddev-release.test.py", "moddev-sync.test.py"))
     return cmd_blockers(args) or tests or own
 
 
@@ -567,7 +568,112 @@ def release_env():
     return env
 
 
+# Issue 69: the release runs the whole suite up to four times, and on an overloaded machine a test then passes the 5 second limit of the test kit. The limits stay as they are; what helps is a calm start and another run after a run that was only slow.
+# WHY this value: a guess from 14 cores. A run that started at a load of 89 was published, one that started at 103 failed when the load rose to 208, and runs at 135 and more mostly failed. It is no promise: on 2026-12-20 tests passed the limit at a load of 60 to 75 too.
+CALM_LOAD_PER_CORE = 7.8
+# After PATIENCE_HOURS without a calm start, a quiet moment is enough: the 5 minute load within a tenth of the lowest one seen in this wait and not rising (the 1 minute load is not above it), and under this cap.
+# WHY a cap at all, from three runs of 2026-12-22, none of them published: one at a load of 239 to 259 failed in the first full suite; one that started at 173 passed it and failed in the second at 217; one at 135 to 148 passed it and stopped on another gate. The only publication with a recorded load started at 89.
+QUIET_LOAD_PER_CORE = 11.5
+PATIENCE_HOURS = 2
+CALM_CHECKS = 10
+CHECK_EVERY_S = 30
+CALM_RUNS = 5
+CALM_HOURS = 9
+CUT_SHORT = "the file ran to its end"
+
+
+def failed_tests(log, speed_tests):
+    """(slow, other, cut) of a release log: the number of failed tests that were only slow, the names of the rest, and how many files ended early beside slow tests of their own."""
+    slow, other, cut, slow_files, file = 0, [], [], set(), ""
+    # Each piece starts at a heading of a test file or at the line of one test, and holds the error text of that test.
+    for piece in re.split(r"(?m)^(?=E?[ ]*(?:tests/\S+:$|\((?:pass|fail|skip)\) ))", log):
+        head, _, text = piece.partition("\n")
+        heading = re.match(r"E?\s*(tests/\S+):$", head)
+        found = re.match(r"E?\s*\(fail\) (.+?)(?: \[[\d.]+ms\])?$", head)
+        if heading:
+            file = heading[1]
+        elif found is None:
+            continue
+        elif "timed out after 5000 ms" in text or "exceeded 40000ms budget" in text or found[1] in speed_tests:
+            slow += 1
+            slow_files.add(file)
+        elif found[1] == CUT_SHORT:
+            cut.append(file)
+        else:
+            other.append(found[1])
+    # A file ends early, for example, by a call left over from a test that had run out of time.
+    beside = [name for name in cut if name in slow_files]
+    return slow, other + [CUT_SHORT + " (" + name + ")" for name in cut if name not in slow_files], len(beside)
+
+
+def speed_test_names(folder):
+    """The names given to timedTest(...): tests of elapsed time, which a busy machine fails too."""
+    names = set()
+    for path in folder.glob("*.ts"):
+        names |= {name for _, name in re.findall(r"timedTest\(\s*([\"'`])(.+?)\1\s*,", path.read_text())}
+    return names
+
+
+def uncommitted(repo):
+    return git("status", "--porcelain", "--untracked-files=no", repo=repo).strip()
+
+
+def wait_for_calm(limit, end, quiet_limit=0, patience=0, load=None, sleep=time.sleep, clock=time.time, dirty=lambda: uncommitted(REPO)):
+    """True once the load was under limit (over 5 minutes: under a tenth more) for CALM_CHECKS looks in a row and nothing is uncommitted; False at the end time.
+
+    After patience seconds a quiet moment under quiet_limit counts as well (see QUIET_LOAD_PER_CORE)."""
+    # WHY looked up here: Windows has no getloadavg, and the other commands must still load there.
+    load = load or os.getloadavg
+    calm = looks = 0
+    lowest, began = float("inf"), clock()
+    while (now := clock()) < end:
+        one, five = load()[:2]
+        lowest = min(lowest, five)
+        is_quiet = now - began >= patience and one <= five < quiet_limit and five <= lowest * 1.1
+        calm = calm + 1 if (one < limit and five < limit * 1.1) or is_quiet else 0
+        if calm >= CALM_CHECKS:
+            # WHY wait and not stop: an edit in progress is committed sooner or later, and the release exports the last commit.
+            if not dirty():
+                return True
+            if (calm - CALM_CHECKS) % 40 == 0:
+                print("{} the repository has uncommitted changes, waiting".format(time.strftime("%H:%M:%S")), flush=True)
+        if looks % 40 == 0:
+            print("{} waiting for a load under {:.0f}{}, now {:.0f} and {:.0f} over 5 minutes".format(time.strftime("%H:%M:%S"), limit, " or a quiet moment under {:.0f}".format(quiet_limit) if now - began >= patience and quiet_limit else "", one, five), flush=True)
+        looks += 1
+        sleep(CHECK_EVERY_S)
+    return False
+
+
+def release_when_calm(args):
+    """Exit code 0: done; 1: a check before the gates stopped it (the clone is not set up or not clean, a spelling finding); 2: a failure that is not slowness, for a person or an agent to look at; 3: gave up.
+
+    WHY another run may follow a failed push: publish.py deletes or moves a leftover version tag only when the remote says it was never pushed, and stops otherwise. It worked twice (2026-12-20, 2026-12-22), with a newer commit each time; for the same commit this is read from the code only."""
+    limit = args.load_limit or CALM_LOAD_PER_CORE * (os.cpu_count() or 1)
+    end = time.time() + CALM_HOURS * 3600
+    for run in range(1, CALM_RUNS + 1):
+        if not wait_for_calm(limit, end, QUIET_LOAD_PER_CORE * (os.cpu_count() or 1), args.patience * 3600):
+            break
+        print("{} run {} starts at a load of {:.0f}".format(time.strftime("%H:%M:%S"), run, os.getloadavg()[0]), flush=True)
+        code, log = release_once(args)
+        if code == 0:
+            return 0
+        text = log.read_text(errors="replace")
+        slow, other, cut = failed_tests(text, speed_test_names(REPO / "tests"))
+        print("{} run {} failed: {} tests were only slow, {} files ended early beside them, {} others; {}".format(time.strftime("%H:%M:%S"), run, slow, cut, len(other), log), flush=True)
+        # WHY the last test too: a gate after the tests can stop a run, and running it again cannot help.
+        if other or not slow or re.search(r"BLOCKED: tests fail", text, re.IGNORECASE) is None:
+            print("stopping: " + ("not only slowness:\n" + "\n".join(other) if other else "no slow test explains this failure, or another gate stopped it; read " + str(log)))
+            return 2
+    print("gave up; nothing was published")
+    return 3
+
+
 def cmd_release(args):
+    return release_when_calm(args) if args.when_calm else release_once(args)[0]
+
+
+def release_once(args):
+    """One run of the release; its exit code and its log file."""
     # Owner order 2026-12-17: publish.py runs all its gates first, then pushes straight to main (no PR, no staging branch). TRDD-C7BUJ8U2.
     if args.bump and not args.publish:
         sys.exit("--bump only applies with --publish; the gate-only run changes no version")
@@ -583,7 +689,7 @@ def cmd_release(args):
     if args.publish and not (clone / ".git" / "outgoing-private-literals").is_file():
         sys.exit("the release clone has no .git/outgoing-private-literals, so the leak scan would block the push; copy it from the previous release clone")
     for label, repo in (("this repository", REPO), ("the release clone", clone)):
-        dirty = git("status", "--porcelain", "--untracked-files=no", repo=repo).strip()
+        dirty = uncommitted(repo)
         if dirty:
             sys.exit("{} has uncommitted changes:\n{}".format(label, dirty))
     paths = [".", *(":(exclude)" + name for name in NOT_EXPORTED)]
@@ -616,7 +722,7 @@ def cmd_release(args):
         print("\n".join(bad))
     elif args.publish:
         sync_source_version(clone)
-    return done.returncode
+    return done.returncode, log
 
 
 def main():
@@ -659,6 +765,10 @@ def main():
     p.add_argument("--publish", action="store_true")
     p.add_argument("--bump", choices=("patch", "minor", "major"), help="with --publish, force this version bump instead of publish.py's auto-detection")
     p.add_argument("--clone", default=str(REPO / "reports_dev" / "publish" / "jev-auto-allow"))
+    p.add_argument("--when-calm", action="store_true", help="wait until the machine is calm, and run again after a run in which tests were only slow (up to {} runs in {} hours); no gate changes".format(CALM_RUNS, CALM_HOURS))
+    p.add_argument("--load-limit", type=float, help="with --when-calm: the highest load to start at (default {} per core)".format(CALM_LOAD_PER_CORE))
+
+    p.add_argument("--patience", type=float, default=PATIENCE_HOURS, help="with --when-calm: hours after which a quiet moment under {} per core is enough (default {})".format(QUIET_LOAD_PER_CORE, PATIENCE_HOURS))
 
     args = parser.parse_args()
     try:

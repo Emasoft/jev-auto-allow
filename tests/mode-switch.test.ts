@@ -41,7 +41,7 @@ function modeSet(answer: Answer): string | undefined {
 
 test('from Auto, Accept edits and Bypass permissions: start switches to Manual and end goes back once', async ($, on) => {
   const state = kit(on, 'auto')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   for (const before of ['auto', 'acceptEdits', 'bypassPermissions']) {
     state.mode = before
     const check = await $.tool.check({ tool: TOOL, input: { action: 'start' } })
@@ -63,7 +63,7 @@ test('from Auto, Accept edits and Bypass permissions: start switches to Manual a
 
 test('never loosens: Plan and dontAsk are refused, Manual changes nothing', async ($, on) => {
   const state = kit(on, 'plan')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   for (const before of ['plan', 'dontAsk']) {
     state.mode = before
     const start = await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: before })
@@ -79,7 +79,7 @@ test('never loosens: Plan and dontAsk are refused, Manual changes nothing', asyn
 
 test('an unknown or disagreeing mode refuses the switch', async ($, on) => {
   const state = kit(on, '')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const unknown = await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' } })
   expect([unknown.decision?.behavior, modeSet(unknown)]).toEqual(['deny', undefined])
   state.mode = 'auto'
@@ -89,7 +89,7 @@ test('an unknown or disagreeing mode refuses the switch', async ($, on) => {
 
 test('a second start keeps the first saved mode', async ($, on) => {
   const state = kit(on, 'auto')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'auto' }))).toBe('default')
   state.mode = 'default'
   const second = await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'default' })
@@ -99,7 +99,7 @@ test('a second start keeps the first saved mode', async ($, on) => {
 
 test('a mode changed by hand during the test is never changed back', async ($, on) => {
   const state = kit(on, 'bypassPermissions')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'bypassPermissions' }))).toBe('default')
   state.mode = 'acceptEdits'
   const end = await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'end' }, permission_mode: 'acceptEdits' })
@@ -115,7 +115,7 @@ test('off, start is refused before any dialog; a subagent and a core deny are re
   expect(offCheck.decision).toBe('deny')
   const offRequest = await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'auto' })
   expect([offRequest.decision?.behavior, modeSet(offRequest)]).toEqual(['deny', undefined])
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const sub = await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'auto', agent_id: 'a1' })
   expect([sub.decision?.behavior, modeSet(sub)]).toEqual(['deny', undefined])
   const bad = await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'loosen' }, permission_mode: 'auto' })
@@ -128,7 +128,7 @@ test('off, start is refused before any dialog; a subagent and a core deny are re
 })
 test('an interrupted test: the user is told once, the next turn end asks the model to go back, and no other approval changes the mode', async ($, on) => {
   const state = kit(on, 'auto')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'auto' }))).toBe('default')
   state.mode = 'default'
   await $.turn.complete(done('aborted'))
@@ -145,7 +145,7 @@ test('an interrupted test: the user is told once, the next turn end asks the mod
 
 test('a turn end with the switch standing sends the model back once per stop cycle, at most 3 times', async ($, on) => {
   const state = kit(on, 'auto')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'auto' }))).toBe('default')
   state.mode = 'default'
   expect((await $.classic.Stop(stopped({ stop_hook_active: true }))).block).toBe(undefined)
@@ -157,7 +157,7 @@ test('a turn end with the switch standing sends the model back once per stop cyc
 
 test('no turn-end nudge once the mode went back', async ($, on) => {
   const state = kit(on, 'acceptEdits')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'acceptEdits' }))).toBe('default')
   state.mode = 'default'
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'end' }, permission_mode: 'default' }))).toBe('acceptEdits')
@@ -189,7 +189,7 @@ test('session start registers the mode tool with no log line; a refused registra
 
 test('a switch that does not land is reported and logged, and leaves nothing to change back', async ($, on) => {
   const state = kit(on, 'auto')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'auto' }))).toBe('default')
   // The engine did not apply it: the session is still in Auto.
   const report = JSON.stringify(await $.tool.run({ tool: TOOL, action: 'start', tool_use_id: 'u4' }))
@@ -203,7 +203,7 @@ test('a switch that does not land is reported and logged, and leaves nothing to 
 
 test('a switch whose result cannot be read names the saved mode and keeps the way back', async ($, on) => {
   const state = kit(on, 'bypassPermissions')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'bypassPermissions' }))).toBe('default')
   // The mode cannot be read when the call runs: the report and the log name the saved mode, and the record stays.
   state.mode = ''
@@ -218,7 +218,7 @@ test('a switch whose result cannot be read names the saved mode and keeps the wa
 
 test('a way back that does not land tells the model and the user the mode it was in', async ($, on) => {
   const state = kit(on, 'bypassPermissions')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'bypassPermissions' }))).toBe('default')
   state.mode = 'default'
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'end' }, permission_mode: 'default' }))).toBe('bypassPermissions')
@@ -231,7 +231,7 @@ test('a way back that does not land tells the model and the user the mode it was
 
 test('a new prompt clears a way back that was answered but never reported', async ($, on) => {
   const state = kit(on, 'auto')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'auto' }))).toBe('default')
   state.mode = 'default'
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'end' }, permission_mode: 'default' }))).toBe('auto')
@@ -242,7 +242,7 @@ test('a new prompt clears a way back that was answered but never reported', asyn
 
 test('a janitor heartbeat turn is never sent back; after the cap the switch is dropped and the user told', async ($, on) => {
   const state = kit(on, 'acceptEdits')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect(modeSet(await $.classic.PermissionRequest({ tool_name: TOOL, tool_input: { action: 'start' }, permission_mode: 'acceptEdits' }))).toBe('default')
   state.mode = 'default'
   await $.turn.start({ text: '[janitor-heartbeat]\npython3 /x/dispatcher-stub.py', turnId: 'h1' })

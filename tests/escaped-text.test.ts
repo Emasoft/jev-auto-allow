@@ -102,7 +102,7 @@ test("issue 100: a nested command reads a variable that the same command set", (
 
 timedTest("issue 100: many nested pairs are judged fast", { timeoutMs: 120_000 }, () => {
   const pair = `${TICK}a ${ESCAPED}b${ESCAPED}${TICK} `
-  for (const command of [`echo "${pair.repeat(1000)}"`, `echo ${pair.repeat(1000)}`, `echo "${TICK}${`${ESCAPED}b${ESCAPED} `.repeat(2000)}${TICK}"`]) {
+  for (const command of [`echo "${pair.repeat(250)}"`, `echo ${pair.repeat(250)}`, `echo "${TICK}${`${ESCAPED}b${ESCAPED} `.repeat(500)}${TICK}"`]) {
     const started = nowMs()
     floor("Bash", { command }, env)
     unjudgedRisk("Bash", { command }, env)

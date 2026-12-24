@@ -61,7 +61,7 @@ function watch<T>(promise: Promise<T>) {
 
 test("classic.Stop with a question to the person settles after two store-read bounds and keeps the turn going", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.hang = true
   const stop = watch($.classic.Stop(stopped("Shall I continue?")))
   await clock.settle()
@@ -79,7 +79,7 @@ test("classic.Stop with a question to the person settles after two store-read bo
 
 test("classic.SubagentStop with a question to the person settles after two store-read bounds and keeps the subagent going", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.hang = true
   const stop = watch($.classic.SubagentStop(stopped("Shall I continue?", { agent_id: "sub", agent_type: "general-purpose" }) as never))
   await clock.settle()
@@ -95,7 +95,7 @@ test("classic.SubagentStop with a question to the person settles after two store
 
 test("turn.start settles at the store-read bound and logs the load failure", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.hang = true
   const turn = watch($.turn.start({ text: "go", turnId: "t1" }))
   await clock.settle()
@@ -109,7 +109,7 @@ test("turn.start settles at the store-read bound and logs the load failure", asy
 
 test("turn.complete after an API error settles after two store-read bounds and still arms the continue prompt", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   await $.turn.start({ text: "fix the bug", turnId: "t" })
   world.hang = true
   await $.classic.StopFailure({ error: "overloaded" })
@@ -132,7 +132,7 @@ test("turn.complete after an API error settles after two store-read bounds and s
 
 test("session.start settles at the store-read bound and logs the load failure", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.hang = true
   const session = watch($.session.start(start))
   await clock.settle()
@@ -146,7 +146,7 @@ test("session.start settles at the store-read bound and logs the load failure", 
 
 test("prompt.submit settles with the store hung and no clock move, because it reads no store key", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   world.hang = true
   const prompt = watch($.prompt.submit({ text: "go on", wait: false, origin: { kind: "composer" } }))
   await clock.settle()
@@ -155,7 +155,7 @@ test("prompt.submit settles with the store hung and no clock move, because it re
 
 test("the sendRetry timer path settles after two store-read bounds and sends the continue prompt", async ($, on) => {
   const { clock, world } = kit(on)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   await $.turn.start({ text: "fix the bug", turnId: "t" })
   await $.classic.StopFailure({ error: "overloaded" })
   await $.turn.complete(done("error"))

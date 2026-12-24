@@ -36,8 +36,8 @@ function stubWorld(on: On) {
 // The switch is held in $.state (switchAtom), loaded from the store by
 // session.start or a command: the Elicitation handler reads the atom, so a test
 // turns it on through the command, as a person would.
-const switchOn = ($: Engine) => $.command.run(run('on'))
-const switchOff = ($: Engine) => $.command.run(run('off'))
+const switchOn = ($: Engine) => $.command.run(run('global on'))
+const switchOff = ($: Engine) => $.command.run(run('global off'))
 
 // --- Elicitation (I8, item 1) ---
 

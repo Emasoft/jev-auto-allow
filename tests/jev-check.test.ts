@@ -208,7 +208,7 @@ function stubJevKit(on: On, decide = DENY_ANSWER, verdict: 'ask' | 'deny' | 'all
 
 test('F1 denies a dangerous rm ask before Jev runs, 0 Jev calls, reason tells Claude to rewrite', async ($, on) => {
   const calls = stubJevKit(on, undefined, 'ask', 'Dangerous rm: recursive delete')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'rm -rf $W/$n' }, tool_use_id: 't1' })
   expect(verdict.decision).toBe('deny')
   expect(verdict.reason).toContain('rm -rf $W/$n')
@@ -218,7 +218,7 @@ test('F1 denies a dangerous rm ask before Jev runs, 0 Jev calls, reason tells Cl
 
 test('the second deny of the same dangerous command carries different text (repeat cap, clause 5)', async ($, on) => {
   stubJevKit(on, undefined, 'ask', 'Dangerous rm: recursive delete')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const event = { tool: 'Bash' as const, input: { command: 'rm -rf $W/$n' }, tool_use_id: 't1' }
   const first = await $.tool.check(event)
   const second = await $.tool.check(event)
@@ -233,7 +233,7 @@ test('the second deny of the same dangerous command carries different text (repe
 
 test('F2 denies an organization-ceiling ask before Jev runs, 0 Jev calls', async ($, on) => {
   const calls = stubJevKit(on, { stdout: decideOutput({ allow: 0.95, deny: 0.05 }), exitCode: 0 })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   // The ceiling is a property of the question, not of the beneath stub: it is
   // carried by the event, and the kit call passes it the same way the engine does.
   const verdict = await $.tool.check({ ...TEMP_ASK, ceiling: 'ask' })
@@ -250,7 +250,7 @@ test('F2 denies an organization-ceiling ask before Jev runs, 0 Jev calls', async
 // `e.ceiling ?? decided.ceiling` fallback is UNVERIFIED (no test, not seen live).
 test('F2 denies a deny ceiling with its own reason, 0 Jev calls', async ($, on) => {
   const calls = stubJevKit(on, { stdout: decideOutput({ allow: 0.95, deny: 0.05 }), exitCode: 0 })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const verdict = await $.tool.check({ ...TEMP_ASK, ceiling: 'deny' })
   expect(verdict.decision).toBe('deny')
   // USER directive 6 + floor correction (2026-12-06): a floor deny ends with DENY_NUDGE then FLOOR_NO_BYPASS.
@@ -262,7 +262,7 @@ test('F2 denies a deny ceiling with its own reason, 0 Jev calls', async ($, on) 
 // it; the ask passes through unchanged with 0 Jev calls.
 test('AskUserQuestion and ExitPlanMode asks pass through unchanged, 0 Jev calls', async ($, on) => {
   const calls = stubJevKit(on, { stdout: decideOutput({ allow: 0.95, deny: 0.05 }), exitCode: 0 })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   for (const tool of ['AskUserQuestion', 'ExitPlanMode'] as const) {
     const verdict = await $.tool.check({ tool, input: {} })
     expect(verdict.decision).toBe('ask')
@@ -273,7 +273,7 @@ test('AskUserQuestion and ExitPlanMode asks pass through unchanged, 0 Jev calls'
 test('an existing deny and an existing allow short-circuit an eligible removal unchanged', async ($, on) => {
   const fixture: JevFixture = { verdict: { decision: 'deny', reason: 'host deny' } }
   const calls = stubJevKit(on, DENY_ANSWER, 'ask', 'no rule', undefined, [], fixture)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const deny = await $.tool.check(TEMP_ASK)
   expect([deny.decision, deny.reason]).toEqual(['deny', 'host deny'])
   fixture.verdict = { decision: 'allow', reason: 'host allow' }
@@ -284,7 +284,7 @@ test('an existing deny and an existing allow short-circuit an eligible removal u
 
 test('SubagentHandback stays an untouched ask, 0 Jev calls', async ($, on) => {
   const calls = stubJevKit(on, undefined, 'ask', 'SubagentHandback requires auto-mode classifier review.')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const handback = await $.tool.check({ tool: 'SubagentHandback', input: { message: 'done' } })
   expect(handback.decision).toBe('ask')
   expect(handback.reason).toBe('SubagentHandback requires auto-mode classifier review.')
@@ -296,7 +296,7 @@ test('SubagentHandback stays an untouched ask, 0 Jev calls', async ($, on) => {
 test('tool.check decides unexplained and delegated asks and an unread ceiling too (USER directive 7)', async ($, on) => {
   const fixture: JevFixture = {}
   const calls = stubJevKit(on, DENY_ANSWER, 'ask', 'no rule', undefined, [], fixture)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const rule = 'Bash(fixture-host-rule:*)'
   for (const metadata of [
     { reason: undefined, rule }, { reason: '  ', rule }, { reason: 'host setting ask', setting: 'fixture-setting', rule },
@@ -318,8 +318,8 @@ test('tool.check decides unexplained and delegated asks and an unread ceiling to
 
 test('Jev off (master on) answers the fallback, never an ask, 0 runs', async ($, on) => {
   const calls = stubJevKit(on)
-  await $.command.run(slash('on'))
-  await $.command.run(slash('jev off'))
+  await $.command.run(slash('global on'))
+  await $.command.run(slash('global jev off'))
   const verdict = await $.tool.check({ tool: 'Write', input: { file_path: 'notes.md', content: 'x' } })
   expect(verdict.decision).toBe('deny')
   expect(verdict.reason).toContain('fallback denies (Jev judgment is off)')
@@ -328,9 +328,9 @@ test('Jev off (master on) answers the fallback, never an ask, 0 runs', async ($,
 
 test('the yes fallback allows when the configured default is yes', async ($, on) => {
   const calls = stubJevKit(on)
-  await $.command.run(slash('on'))
-  await $.command.run(slash('yes-no yes'))
-  await $.command.run(slash('jev off'))
+  await $.command.run(slash('global on'))
+  await $.command.run(slash('global yes-no yes'))
+  await $.command.run(slash('global jev off'))
   const verdict = await $.tool.check({ tool: 'Write', input: { file_path: 'notes.md', content: 'x' } })
   expect(verdict.decision).toBe('allow')
   expect(calls).toEqual([])
@@ -345,7 +345,7 @@ test('the yes fallback allows when the configured default is yes', async ($, on)
 test('a failed decision-time store read denies the ask with a reason (never allow on no-copy)', async ($, on) => {
   const store = stubStore(on, ON_STORE)
   const calls = stubJevKit(on, { stdout: decideOutput({ allow: 0.95, deny: 0.05 }), exitCode: 0 }, 'ask', 'no rule', store)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   // Only the read made at decision time fails: the switch was already saved.
   store.failWith('disk unreadable')
   const verdict = await $.tool.check({ tool: 'Write', input: { file_path: 'notes.md', content: 'x' } })
@@ -366,7 +366,7 @@ test('a failed decision-time store read still applies F1, the ceiling and the co
     return { value: undefined }
   })
   const calls = stubJevKit(on, { stdout: decideOutput({ allow: 0.95, deny: 0.05 }), exitCode: 0 }, 'ask', 'no rule', { failWith: () => {} })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   failing = true
   for (const command of ['rm -rf /', 'git push --force origin main', ':(){ :|:& };:']) {
     const verdict = await $.tool.check({ tool: 'Bash', input: { command } })
@@ -391,7 +391,7 @@ test('a failed decision-time store read with the floors unevaluable (session.cwd
     return { value: undefined }
   })
   stubJevKit(on, undefined, 'ask', 'no rule', { failWith: () => {} })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   failing = true
   cwdFailing = true
   try {
@@ -431,15 +431,15 @@ test('while the load is failing and the switch is on, an ask is denied unjudged 
 test('Jev off writes its fallback line once, not on every ask; a changed answer writes a new one', async ($, on) => {
   const logs: string[] = []
   const calls = stubJevKit(on, undefined, 'ask', 'no rule', undefined, logs)
-  await $.command.run(slash('on'))
-  await $.command.run(slash('jev off'))
+  await $.command.run(slash('global on'))
+  await $.command.run(slash('global jev off'))
   const first = await $.tool.check({ tool: 'Write', input: { file_path: 'a.md', content: 'x' } })
   const second = await $.tool.check({ tool: 'Write', input: { file_path: 'b.md', content: 'y' } })
   expect(first.decision).toBe('deny')
   expect(second.decision).toBe('deny')
   expect(logs).toEqual(['Jev judgment is off; every ask gets the configured fallback (no).'])
   // A changed configured answer is a new line, not a repeat.
-  await $.command.run(slash('yes-no yes'))
+  await $.command.run(slash('global yes-no yes'))
   expect((await $.tool.check({ tool: 'Write', input: { file_path: 'c.md', content: 'z' } })).decision).toBe('allow')
   expect(logs).toEqual([
     'Jev judgment is off; every ask gets the configured fallback (no).',
@@ -478,7 +478,7 @@ test('classic while off leaves a normally floored dialog untouched', async ($, o
 
 test('classic leaves questions and subagent reports untouched', async ($, on) => {
   const calls = stubJevKit(on, DENY_ANSWER)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   for (const tool_name of ['AskUserQuestion', 'SubagentHandback'] as const) {
     const passed = await $.classic.PermissionRequest({ tool_name, tool_input: {} })
     expect(passed.decision).toBeUndefined()
@@ -493,7 +493,7 @@ for (const [name, answer, fixture, cause] of [
 ] as const) {
   test(`${name} denies a Bash ask with its cause and no process output`, async ($, on) => {
     const calls = stubJevKit(on, answer, 'ask', 'no rule', undefined, [], fixture)
-    await $.command.run(slash('on'))
+    await $.command.run(slash('global on'))
     const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'make hello' } })
     expect([verdict.decision, verdict.reason]).toEqual(['deny', expect.stringContaining(cause)])
     expect(verdict.reason).not.toContain('SENTINEL')
@@ -505,7 +505,7 @@ for (const [name, answer, fixture, cause] of [
 // Owner order 2026-12-17: a frozen or starved host kills a Jev run with no fault of Jev; the mod waits for it and runs again. Both parallel first runs time out, the two second runs answer.
 test('a Jev run that times out is run again, and the later answer decides', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, [], { timeoutsFirst: 2 })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'make hello' } })
   expect(verdict.decision).toBe('allow')
   expect(calls.length).toBe(4)
@@ -515,7 +515,7 @@ test('a Jev run that times out is run again, and the later answer decides', asyn
 test('with the shield library missing a Bash ask is answered by the configured default with no Jev run and one note; the library attempt still runs', async ($, on) => {
   const logs: string[] = []
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, logs)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   libraryReply = null
   try {
     libraryTouches.length = 0
@@ -532,7 +532,7 @@ test('with the shield library missing a Bash ask is answered by the configured d
     expect(logs.length).toBe(1)
     expect(logs.join('')).not.toContain(lc32)
     // With the yes default the same ask is allowed: the same answer as with Jev off.
-    await $.command.run(slash('yes-no yes'))
+    await $.command.run(slash('global yes-no yes'))
     const yes = await $.tool.check({ tool: 'Bash', input: { command }, tool_use_id: 't-lib-missing-3' })
     expect(yes.decision).toBe('allow')
     expect(calls).toEqual([])
@@ -547,7 +547,7 @@ test('with the shield library missing a Bash ask is answered by the configured d
 test('a library that fails after the command text, or answers an unusable reply, leaves the ask inactive with no Jev run', async ($, on) => {
   const logs: string[] = []
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, logs)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   let call = 0
   try {
     // First reply good, second (the radius text) not JSON.
@@ -565,8 +565,8 @@ test('a library that fails after the command text, or answers an unusable reply,
 test('with the library missing and Jev off the answer is the Jev-off fallback and the library is never touched', async ($, on) => {
   const logs: string[] = []
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, logs)
-  await $.command.run(slash('on'))
-  await $.command.run(slash('jev off'))
+  await $.command.run(slash('global on'))
+  await $.command.run(slash('global jev off'))
   libraryReply = null
   try {
     libraryTouches.length = 0
@@ -582,8 +582,8 @@ test('with the library missing and Jev off the answer is the Jev-off fallback an
 
 test('a floor deny still wins when the library is missing, and the library is not even tried', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'Dangerous rm: recursive delete')
-  await $.command.run(slash('on'))
-  await $.command.run(slash('yes-no yes'))
+  await $.command.run(slash('global on'))
+  await $.command.run(slash('global yes-no yes'))
   libraryReply = null
   try {
     libraryTouches.length = 0
@@ -599,12 +599,12 @@ test('a floor deny still wins when the library is missing, and the library is no
 // WHY: the permission dialog (classic PermissionRequest) with no earlier tool.check answer runs the same pipeline; with the library missing it must answer too (owner IRON RULE: never leave an ask to the host prompt), with no Jev run.
 test('the classic dialog answers a Bash ask with the library missing, with no Jev run', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   libraryReply = null
   try {
     const denied = await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'mytool run' }, permission_mode: 'default' })
     expect(denied.decision?.behavior).toBe('deny')
-    await $.command.run(slash('yes-no yes'))
+    await $.command.run(slash('global yes-no yes'))
     const allowed = await $.classic.PermissionRequest({ tool_name: 'Bash', tool_input: { command: 'mytool run' }, permission_mode: 'default' })
     expect(allowed.decision?.behavior).toBe('allow')
     expect(calls).toEqual([])
@@ -646,7 +646,7 @@ test('redactInput reports a reply of the wrong kind and a run that throws, once 
 
 test('with the library missing and a no default a plain command is denied with the library as the reason', async ($, on) => {
   stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   libraryReply = null
   try {
     const verdict = await $.tool.check({ tool: 'Bash', input: { command: 'mytool run' }, tool_use_id: 't-lib-reason' })
@@ -659,7 +659,7 @@ test('with the library missing and a no default a plain command is denied with t
 // WHY the real chain with the library working (the stubs answer the plugin data folder, the release lookup, the installed bridge and the node run): the fake Shield tests above reach redactInput directly; this one proves judgeCommand hands redactWithLibrary to redactForJev, that the library's redaction is what Jev receives, and that its hits downgrade a Jev allow.
 test('with the shield library working its redaction is what Jev receives and its hits downgrade a Jev allow', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const secret = 'hunter2' + 'hunter2'
   const command = `export API_PASS=${secret}`
   try {
@@ -686,7 +686,7 @@ test('with the shield library working its redaction is what Jev receives and its
 // WHY (behaviour change 2 of TRDD-1H5E0GI7): the oversize gate measures the net-redacted evidence; the cap check after the library's redaction is the second line, and a library marker longer than its secret can push a command over it. The ask is then denied by judgeCommand with its own text, with no Jev run.
 test('an input that passes the gate but grows past the cap under the library markers is denied after redaction with no Jev run', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const secrets = Array.from({ length: 380 }, () => 'sk-' + 'a1B2'.repeat(5)).join(' ')
   try {
     libraryReply = LIBRARY_PASS_THROUGH
@@ -703,7 +703,7 @@ test('an input that passes the gate but grows past the cap under the library mar
 
 test('an oversize Bash input is denied by the local gate with no Jev run and the library never reached', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule')
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   libraryTouches.length = 0
   try {
     // Even with a working library: the gate passes no shield, so nothing starts a process for an oversize input.
@@ -1340,9 +1340,9 @@ test("the model id line names an id other than the measured one", () => {
 
 test("a floor denies with Jev off and 0 runs, even when the fallback answer is yes", async ($, on) => {
   const calls = stubJevKit(on)
-  await $.command.run(slash("on"))
-  await $.command.run(slash("yes-no yes"))
-  await $.command.run(slash("jev off"))
+  await $.command.run(slash("global on"))
+  await $.command.run(slash("global yes-no yes"))
+  await $.command.run(slash("global jev off"))
   const verdict = await $.tool.check({ tool: "Bash", input: { command: "git push --force origin main" } })
   expect(verdict.decision).toBe("deny")
   expect(verdict.reason).toContain("fixed jev-auto-allow rule")
@@ -1352,9 +1352,9 @@ test("a floor denies with Jev off and 0 runs, even when the fallback answer is y
 // WHY the ALLOW answer, then Jev off with yes: either would approve the write, so only the floor can deny it.
 test("the git-directory and auto-run-file floors deny with Jev on or off and the yes default, 0 Jev runs, and end like every floor", async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER)
-  await $.command.run(slash("on"))
-  await $.command.run(slash("yes-no yes"))
-  for (const jev of ["jev on", "jev off"]) {
+  await $.command.run(slash("global on"))
+  await $.command.run(slash("global yes-no yes"))
+  for (const jev of ["global jev on", "global jev off"]) {
     await $.command.run(slash(jev))
     for (const [tool, key] of [["Write", "file_path"], ["Edit", "file_path"], ["MultiEdit", "file_path"], ["NotebookEdit", "notebook_path"]] as const) {
       for (const [target, name] of [["/work/.git/config", "git-directory"], ["/alias/.GIT/hooks/pre-commit", "git-directory"], ["/work/link-git/config", "git-directory"], ["/work/.envrc", "auto-run-file"], ["/work/.vscode/tasks.json", "auto-run-file"]] as const) {
@@ -1371,14 +1371,14 @@ test("the git-directory and auto-run-file floors deny with Jev on or off and the
 // WHY: the floors run on asks and on host-allowed Bash only; a file edit the host already allows stays allowed.
 test("the git-directory and auto-run-file floors leave a host-allowed edit alone", async ($, on) => {
   stubJevKit(on, DENY_ANSWER, "allow")
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   for (const file_path of ["/work/.git/config", "/work/.envrc"]) expect((await $.tool.check({ tool: "Write", input: { file_path, content: "x" } })).decision).toBe("allow")
 })
 
 test("an input too big for 8 parts is no longer denied: Jev judges its metadata only, and the content never reaches Jev", async ($, on) => {
   const calls = stubJevKit(on, { stdout: decideOutput({ allow: 0.95, deny: 0.05 }), exitCode: 0 })
-  await $.command.run(slash("on"))
-  await $.command.run(slash("yes-no yes"))
+  await $.command.run(slash("global on"))
+  await $.command.run(slash("global yes-no yes"))
   const status = (await $.command.run(slash("status"))).text
   expect(status).toContain("yes/no questions default answer: yes")
   const content = "CONTENT-SENTINEL\n" + bigContent(1800)
@@ -1434,7 +1434,7 @@ test("runsCodeLater tells git hooks and CI workflows from package or build manif
 
 test("a write sends the hook-or-CI flag and the manifest flag apart, never its path or content", async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const targets = [["/work/.github/workflows/path-sentinel.yml", "yes", "no"], ["/work/path-sentinel/package.json", "no", "yes"], ["/work/src/path-sentinel.ts", "no", "no"]] as const
   for (const [file_path, hook, manifest] of targets) {
     await $.tool.check({ tool: "Write", input: { file_path, content: "CONTENT-SENTINEL" } })
@@ -1473,7 +1473,7 @@ test('parseJev reads the --json form', () => {
 // WHY: "/alias" is another spelling of "/work" (a symlinked path); the real path is inside the project, so the floor must not deny it.
 test("a Write through another spelling of the project folder is not floored", async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const verdict = await $.tool.check({ tool: "Write", input: { file_path: "/alias/notes.md", content: "x" } })
   // Old: not floored => the Jev-on ask was left to the person ("ask"). New (USER answer 2026-12-06 "Jev judges all, its yes counts"): Jev judges the metadata and its allow approves; not floored is shown by the allow.
   expect(verdict.decision).toBe("allow")
@@ -1484,7 +1484,7 @@ test("a Write through another spelling of the project folder is not floored", as
 // WHY: a link inside the project that lands outside is the case the text comparison could not see; the floor denies before Jev runs.
 test("a Write through a link inside the project that lands outside is floored, 0 Jev calls", async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const verdict = await $.tool.check({ tool: "Write", input: { file_path: "/work/link-out/a.txt", content: "x" } })
   expect(verdict.decision).toBe("deny")
   expect(verdict.reason).toContain("fixed jev-auto-allow rule")
@@ -1495,7 +1495,7 @@ test("a Write through a link inside the project that lands outside is floored, 0
 // WHY: a file about to be created has no real path; it resolves through its nearest existing folder ("/work").
 test("a Write to a file in missing folders is resolved through its nearest existing folder and is not floored", async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const verdict = await $.tool.check({ tool: "Write", input: { file_path: "/work/new-folder/deep/a.txt", content: "x" } })
   // Old: not floored => the Jev-on ask was left to the person ("ask"). New (USER answer 2026-12-06 "Jev judges all, its yes counts"): Jev judges the metadata and its allow approves; not floored is shown by the allow.
   expect(verdict.decision).toBe("allow")
@@ -1508,7 +1508,7 @@ test("the project root comes from session.root, not from the cwd", async ($, on)
   const calls = stubJevKit(on, ALLOW_ANSWER)
   sessionCwd = "/work/src"
   try {
-    await $.command.run(slash("on"))
+    await $.command.run(slash("global on"))
     const verdict = await $.tool.check({ tool: "Write", input: { file_path: "/work/README.md", content: "x" } })
     // Old: not floored => the Jev-on ask was left to the person ("ask"). New (USER answer 2026-12-06 "Jev judges all, its yes counts"): Jev judges the metadata and its allow approves; not floored is shown by the allow.
     expect(verdict.decision).toBe("allow")
@@ -1522,7 +1522,7 @@ test("the project root comes from session.root, not from the cwd", async ($, on)
 // WHY: a symbolic link that leads nowhere has no real path; a write through it would create its target somewhere the text cannot show, so the floor denies it.
 test("a Write through a dangling symbolic link is floored, 0 Jev calls", async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER)
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const verdict = await $.tool.check({ tool: "Write", input: { file_path: "/work/dangle", content: "x" } })
   expect(verdict.decision).toBe("deny")
   expect(verdict.reason).toContain("fixed jev-auto-allow rule")
@@ -1535,7 +1535,7 @@ test("when fs.stat refuses every path a missing real target takes the text compa
   const calls = stubJevKit(on, ALLOW_ANSWER)
   statFailing = true
   try {
-    await $.command.run(slash("on"))
+    await $.command.run(slash("global on"))
     // Old: not floored => the Jev-on ask was left to the person ("ask"). New (USER answer 2026-12-06 "Jev judges all, its yes counts"): Jev judges the metadata and its allow approves; not floored is shown by the allow.
     expect((await $.tool.check({ tool: "Write", input: { file_path: "/work/notes.md", content: "x" } })).decision).toBe("allow")
     const other = await $.tool.check({ tool: "Write", input: { file_path: "/alias/notes.md", content: "x" } })
@@ -1554,7 +1554,7 @@ test("a refused session.root falls back to the cwd as the project folder", async
   rootFailing = true
   sessionCwd = "/work/src"
   try {
-    await $.command.run(slash("on"))
+    await $.command.run(slash("global on"))
     // Old: not floored => the Jev-on ask was left to the person ("ask"). New (USER answer 2026-12-06 "Jev judges all, its yes counts"): Jev judges the metadata and its allow approves; not floored is shown by the allow.
     expect((await $.tool.check({ tool: "Write", input: { file_path: "/work/src/a.ts", content: "x" } })).decision).toBe("allow")
     const top = await $.tool.check({ tool: "Write", input: { file_path: "/work/README.md", content: "x" } })
@@ -2023,7 +2023,7 @@ test("floor gaps C: find-root-delete has words and a remedy that reach the deny 
 // WHY (stdin script with an argument): readsScriptFromStdin (blast-radius.ts) answers true for a language runner given a lone - and an argument (python3 - arg), because for a runner the lone - IS the program on stdin. The only exported surface is $.tool.check; with the stub every ask reaches Jev and is denied, so the decision alone cannot tell the two paths apart. What differs is the evidence sent to Jev: a stdin script adds the line "cannot be previewed" (the strict radius line). A sudo head (fixed sudo floor) and a bash head (pipe-to-shell regex floor) are decided by those floors whatever readsScriptFromStdin returns, so they are not used here; bash - file is pinned at radius level in blast-radius.test.ts (T3-4).
 test("a script fed on stdin with an argument sends the stdin line to Jev; a script file does not", async ($, on) => {
   const calls = stubJevKit(on, undefined, "ask", "no rule")
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   const PREVIEW = "cannot be previewed"
   const evidenceOf = async (command: string) => {
     const before = calls.length

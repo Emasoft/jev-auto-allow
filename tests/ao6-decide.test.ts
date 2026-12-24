@@ -29,7 +29,7 @@ for (const verdict of ["ask", "allow"] as const) {
   test(`a push to a local path is allowed on the whole check path (host verdict ${verdict})`, async ($, on) => {
     const world = kit(on)
     world.verdict = verdict
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     const got: Array<[string, string]> = []
     for (const command of local) got.push([command, (await $.tool.check({ tool: "Bash", input: { command }, tool_use_id: command })).decision])
     expect(got).toEqual(local.map((command) => [command, "allow"]))

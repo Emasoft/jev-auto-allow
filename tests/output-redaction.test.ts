@@ -1,7 +1,7 @@
 import { expect, mock, test } from 'claude-code/testing'
 import type { EngineInterface, On } from 'claude-code'
 import { installLibrary, redactInstalled, redactWithLibrary } from '../hooks/shield-runtime.js'
-import { OUTPUT_MAX_CHARS, redactOutput, writeGuard } from '../hooks/output-redaction.js'
+import { OUTPUT_MAX_CHARS, redactOutput, redactPostToolUse, redactToolError, resetOutputRedaction, writeGuard } from '../hooks/output-redaction.js'
 
 // Output redaction (TRDD-SI80L1C3): while the mod is on, a tool result goes through the installed secrets library before the model reads it; no Edit, Write or NotebookEdit may add a redaction mark to a file; the library is installed at session start, never on a tool call.
 // Synthetic secret and mark, assembled at run time so no secret-shaped literal or mark sits in this file (the write guard would refuse to add a mark to it).
@@ -412,6 +412,25 @@ test('the write guard refuses an Edit, a Write or a NotebookEdit that adds a mar
   expect(await guard({ tool: 'Write', file_path: '/work/plain.md', content: 'no mark here' })).toBeNull()
 })
 
+// Issue 97: a failure of the redaction itself was silent, and the result went on with its secrets visible.
+test('when the redaction fails itself, the result goes on and one log line says so without quoting the text', async () => {
+  const lines: string[] = []
+  const $ = { ...fakeEngine(makeWorld()), ui: { log: (line: string) => lines.push(line) }, clock: { now: async () => 0 } } as unknown as EngineInterface
+  const fail = (): never => {
+    throw new TypeError(`bad ${TOKEN}`)
+  }
+  const below = {}
+  const ran = Object.defineProperty({}, 'deny', { get: fail })
+  for (const failing of [async () => expect(await redactPostToolUse($, { toJSON: fail }, below)).toBe(below), async () => expect(await redactToolError($, ran)).toBe(ran)]) {
+    resetOutputRedaction()
+    lines.length = 0
+    await failing()
+    await failing()
+    expect(lines).toEqual([expect.stringContaining('went to the model unredacted: the redaction failed (TypeError)')])
+    expect(lines.join('')).not.toContain(TOKEN)
+  }
+})
+
 // ===== through the mod's own hooks =====
 
 const slash = (args: string) => ({ command: 'jev-auto-allow', args, origin: { kind: 'composer' } as const, presentation: { isFullscreen: false, columns: 120 } })
@@ -485,14 +504,14 @@ const bashResult = (stdout: string) => ({ tool_name: 'Bash', tool_input: { comma
 
 test('with the mod on, a Bash result holding a token reaches the model with the mark, every other field as it was', async ($, on) => {
   kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const answer = await $.classic.PostToolUse(bashResult(`export T=${TOKEN}\n`))
   expect(answer.updatedToolOutput).toEqual({ stdout: `export T=${MARK}\n`, stderr: '', interrupted: false, isImage: false })
 })
 
 test('a result with no secret goes on exactly as the hooks beneath answered, with no rewrite', async ($, on) => {
   const world = kit(on, { below: { additionalContext: ['a note'] } })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const answer = await $.classic.PostToolUse(bashResult('hello\n'))
   expect(JSON.stringify(answer)).toBe(JSON.stringify({ additionalContext: ['a note'] }))
   expect(world.runs).toEqual(['node'])
@@ -507,14 +526,14 @@ test('with the mod off, no result is redacted and the library never runs', async
 
 test('a rewrite made by a settings hook beneath is the one redacted', async ($, on) => {
   kit(on, { below: { updatedToolOutput: { stdout: `shown ${TOKEN}`, stderr: '', interrupted: false, isImage: false } } })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const answer = await $.classic.PostToolUse(bashResult('original\n'))
   expect(answer.updatedToolOutput).toEqual({ stdout: `shown ${MARK}`, stderr: '', interrupted: false, isImage: false })
 })
 
 test('a further reading that fails keeps what the first one hid, and one log line says that a secret may be visible', async ($, on) => {
   const world = kit(on, { piecesFail: true })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   for (const id of ['a', 'b']) {
     const answer = await $.classic.PostToolUse({ ...bashResult(`x ${TOKEN}\n1 ${escaped('a')}`), tool_use_id: id })
     expect(answer.updatedToolOutput).toEqual({ stdout: `x ${MARK}\n1 ${escaped('a')}`, stderr: '', interrupted: false, isImage: false })
@@ -525,7 +544,7 @@ test('a further reading that fails keeps what the first one hid, and one log lin
 
 test('with the library missing, results go on unchanged and one log line names the cause', async ($, on) => {
   const world = kit(on, { library: 'missing' })
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   for (const id of ['a', 'b']) {
     const answer = await $.classic.PostToolUse({ ...bashResult(`export T=${TOKEN}\n`), tool_use_id: id })
     expect(answer.updatedToolOutput).toBeUndefined()
@@ -536,7 +555,7 @@ test('with the library missing, results go on unchanged and one log line names t
 // Core answers a failed command as { isError, text }; a hook beneath answers with { deny }. The model reads either text.
 test('the output of a failed Bash command reaches the model with the mark, from core or from a hook beneath', async ($, on) => {
   kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   for (const command of ['fail core', 'fail hook']) {
     const result = (await $.tool.call({ tool: 'Bash', command })) as { isError?: boolean; text?: string; deny?: string }
     const text = result.text ?? result.deny ?? ''
@@ -568,7 +587,7 @@ test('a failed install is logged once, with the first unredacted result, and tri
   const world = kit(on, { library: 'missing' })
   const start = () => $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
   await start()
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   for (const id of ['a', 'b']) await $.classic.PostToolUse({ ...bashResult(`export T=${TOKEN}\n`), tool_use_id: id })
   await start()
   await $.classic.PostToolUse({ ...bashResult(`export T=${TOKEN}\n`), tool_use_id: 'c' })

@@ -32,7 +32,7 @@ function kit(on: On) {
 test('a prompt that is not from the person leaves a held answer in place', async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   await $.prompt.submit({ text: 'a build finished', wait: false, origin: { kind: 'plugin', name: 'x' } })
   state.idleSeconds = 3600
@@ -43,7 +43,7 @@ test('a prompt that is not from the person leaves a held answer in place', async
 test('use of the machine alone holds an answer for an hour at most', async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   // TRDD-VLYAEOXA: 3 s could expire on a slow machine, and then nobody counted as here.
   expect(state.idleLimits).toEqual([20_000])
@@ -60,7 +60,7 @@ const person = { text: 'hi', wait: false, origin: { kind: 'composer' } as const 
 test('nobody around: the question is answered at once, and the answer does not claim the user is away', async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 3600
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   const block = (await $.classic.Stop(stopped())).block
   expect(block).toMatch(AUTO)
   expect(block).not.toMatch(/is away/)
@@ -68,7 +68,7 @@ test('nobody around: the question is answered at once, and the answer does not c
 
 test('a recent keystroke holds the answer, and it is sent once the person has been gone', async ($, on) => {
   const state = kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await ($.prompt as unknown as { edit: (e: typeof typed) => Promise<unknown> }).edit(typed)
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   await state.clock.advance(5 * MINUTE)
@@ -81,7 +81,7 @@ test('a recent keystroke holds the answer, and it is sent once the person has be
 
 test('a prompt the person just sent holds the answer', async ($, on) => {
   kit(on)
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   await $.prompt.submit(person)
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
 })
@@ -89,7 +89,7 @@ test('a prompt the person just sent holds the answer', async ($, on) => {
 test('keyboard or mouse use elsewhere on the machine holds the answer, for as long as it goes on', async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   await state.clock.advance(30 * MINUTE)
   expect(state.sent.length).toBe(0)
@@ -101,7 +101,7 @@ test('keyboard or mouse use elsewhere on the machine holds the answer, for as lo
 test('a held answer is dropped when the person replies', async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   await $.prompt.submit(person)
   state.idleSeconds = 3600
@@ -112,7 +112,7 @@ test('a held answer is dropped when the person replies', async ($, on) => {
 test('a subagent is answered even while the person is there: nobody can reply to it', async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expect((await $.classic.SubagentStop({ ...stopped(), agent_id: 'a', agent_type: 'worker', agent_transcript_path: '/tmp/a.jsonl' })).block).toMatch(AUTO)
 })
 
@@ -120,7 +120,7 @@ test('a subagent is answered even while the person is there: nobody can reply to
 test("review 1: a second question while one is held keeps the one-hour cap of the first", async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   await state.clock.advance(40 * MINUTE)
   expect((await $.classic.Stop(stopped({ last_assistant_message: "Which file should I change?" }))).block).toBeUndefined()
@@ -131,7 +131,7 @@ test("review 1: a second question while one is held keeps the one-hour cap of th
 test("review 3: a held answer is dropped when a later main turn ends with no question and no trouble", async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   await $.classic.Stop(stopped({ last_assistant_message: "Done: the tests pass." }))
   state.idleSeconds = 3600
@@ -142,7 +142,7 @@ test("review 3: a held answer is dropped when a later main turn ends with no que
 test("review 3: a subagent that ends with no question leaves the held answer of the main loop in place", async ($, on) => {
   const state = kit(on)
   state.idleSeconds = 20
-  await $.command.run(slash("on"))
+  await $.command.run(slash("global on"))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   await $.classic.SubagentStop({ ...stopped({ last_assistant_message: "Done." }), agent_id: "a", agent_type: "worker", agent_transcript_path: "/tmp/a.jsonl" })
   state.idleSeconds = 3600
@@ -160,8 +160,8 @@ test("auto-plan off, plan mode: a subagent that ends by asking still goes on, an
   const state = kit(on)
   const seen = planning(on, "default")
   state.idleSeconds = 20
-  await $.command.run(slash("on"))
-  await $.command.run(slash("plan off"))
+  await $.command.run(slash("global on"))
+  await $.command.run(slash("global plan off"))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   seen.mode = "plan"
   expect((await $.classic.SubagentStop({ ...stopped({ last_assistant_message: "Which file should I change?" }), agent_id: "a", agent_type: "worker", agent_transcript_path: "/tmp/a.jsonl" })).block).toMatch(AUTO)
@@ -175,8 +175,8 @@ test("auto-plan off: an answer held before plan mode began is not sent into the 
   const state = kit(on)
   const seen = planning(on, "default")
   state.idleSeconds = 20
-  await $.command.run(slash("on"))
-  await $.command.run(slash("plan off"))
+  await $.command.run(slash("global on"))
+  await $.command.run(slash("global plan off"))
   expect((await $.classic.Stop(stopped())).block).toBeUndefined()
   seen.mode = "plan"
   state.idleSeconds = 3600

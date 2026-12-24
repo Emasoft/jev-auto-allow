@@ -1171,6 +1171,43 @@ export function withoutMentionedCode(command: string): string {
   // The pairs are read from the left, so the second of two backslashes never counts as the start of one.
   return command.replace(/\\[\s\S]/g, (pair) => (ESCAPED_CODE.test(pair) ? "_" : pair))
 }
+// Issue 103: the one literal file that the first line of a text block writes it to, when the delimiter is quoted and the file does not run by itself, such as notes.md; else null.
+// WHY a list of extensions and not of exceptions: which files run by themselves cannot be listed in full (scripts, login items, startup files). WHY a name before the dot: .eslintrc.json and the like configure a program. WHY no Ruby, Perl or PHP: a line between backticks runs there.
+const PLAIN_FILE = /(?:^|\/)[\w@+-][\w@+.-]*\.(?:md|markdown|txt|rst|log|csv|json|yaml|yml|toml|ts|tsx|js|jsx|mjs|cjs|py|rs|go|swift|java|kt|c|h|cc|cpp|hpp|css|html|sql)$/i
+const BLOCK_WRITE = /^[ \t]*(?:cat[ \t]*>>?[ \t]*(['"]?)([\w./~@+-]+)\1[ \t]*<<-?[ \t]*(['"])\w+\3|cat[ \t]*<<-?[ \t]*(['"])\w+\4[ \t]*>>?[ \t]*(['"]?)([\w./~@+-]+)\5|tee[ \t]+(?:-a[ \t]+)?(['"]?)([\w./~@+-]+)\7[ \t]*<<-?[ \t]*(['"])\w+\9(?:[ \t]*>[ \t]*\/dev\/null)?)[ \t]*\n?$/
+function plainFile(firstLine: string): string | null {
+  const found = BLOCK_WRITE.exec(firstLine)
+  const target = found?.[2] ?? found?.[6] ?? found?.[8]
+  return target !== undefined && PLAIN_FILE.test(target) && !PLANTED_TARGET.test(target) && !CONFIG_TARGET.test(target) ? target : null
+}
+// Words that can run a file or a text they are given, looked for anywhere in a call. The single dot also stands for a program named with ./ before it.
+// WHY a set of words and not one pattern: the publish scanner reads a pattern that holds these names as the injection it looks for.
+const TEXT_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish", "csh", "tcsh", "su", "runuser", "busybox", "eval", "source", "exec", "ssh", "xargs", "."])
+const namesTextRunner = (text: string): boolean => text.split(/[\s;&|()/\x60"\x27]+/).some((word) => TEXT_RUNNERS.has(word))
+// The steps of a call that could run a file they name, or pass it on, as one text. WHY by what is known to be harmless: the programs that run a file cannot be listed in full, and a file can be run by its own name. WHY a step with a live substitution always counts: what runs inside it is not the first word of the step.
+const ONLY_HANDLES_FILES = /^[ \t]*(?:rm|chmod|ls|wc)[ \t]/
+const stepsThatUseFiles = (segments: Segment[]): string => segments.filter(({ text }) => substitutionBodies(text, true).length > 0 || (!ONLY_HANDLES_FILES.test(text) && plainFile(text) === null && !textOnlySegment(text))).map(({ text }) => text).join("\n")
+
+// Issue 104: the commands of a call without its comments and without the text of its heredocs, for a second read by the fixed rules. An apostrophe in such prose paired with a later one, and the commands between the two were read as one quoted text.
+// WHY the bodies of $( ) and backticks are added as lines of their own: comments and heredocs inside them are left out the same way. A script given to a shell in a heredoc stays, as splitSegments keeps it. WHY texts: every other heredoc text is collected there and read by itself, because it can reach a shell in many ways (a pipe, ssh, a file that is then run) and an apostrophe in a comment inside it hides a command from the read as written. WHY not a quoted text that only goes into a plain file while nothing else in the call names a shell or uses the file: notes and source texts name commands, and two of 4973 saved calls were refused for that alone. WHY a depth limit: each level is a call of its own; what lies deeper is read as before.
+const PROSE = /(?:^|[\s;&|()\x60])#|<</
+export function withoutProse(command: string, texts: string[] = [], depth = 0): string {
+  if (!PROSE.test(command)) return command
+  const docs: HeredocBody[] = []
+  const segments = splitSegments(command, docs)
+  const alone = segments.map(({ text, sep, open, close }) => sep + "(".repeat(open) + text + ")".repeat(close)).join("")
+  // WHY both once and not per text: with thousands of heredocs the search would be quadratic.
+  const mayRun = depth > 0 || (docs.length > 0 && namesTextRunner(alone))
+  const users = mayRun || docs.length === 0 ? "" : stepsThatUseFiles(segments)
+  for (const { owner, lines } of docs) {
+    const isPiped = segments[owner + 1]?.sep === "|"
+    const file = plainFile(segments[owner]?.text ?? "")
+    if (mayRun || isPiped || file === null || users.includes(basename(file))) texts.push(lines.join("\n"))
+  }
+  if (depth >= SUBSTITUTION_DEPTH_MAX) return alone
+  const bodies = [...segments.flatMap(({ text }) => substitutionBodies(text, true)), ...docs.flatMap((doc) => (doc.quoted ? [] : substitutionBodies(doc.lines.join("\n"), false)))]
+  return [alone, ...bodies.map(({ body }) => withoutProse(body, texts, depth + 1))].join("\n")
+}
 // A cd, or one assignment that no program is known to run. WHY not with escaped code in it: a variable such as EDITOR can be run by a later command.
 function onlySetsUp(text: string): boolean {
   if (ESCAPED_CODE.test(text) || writesFile(text) || bareIndexes(text).some((at) => text[at] === "(")) return false

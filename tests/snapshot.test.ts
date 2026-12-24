@@ -93,7 +93,7 @@ const foldersOf = (call: Call) => call.argv.slice(4)
 
 test("snapshot: with the mod on, one sh call carries the script and the cwd checkout, and it runs before the command", async ($, on) => {
   const { calls, order } = kit(on, { root: "/repo-snap" })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const result = await $.tool.call({ tool: "Bash", command: "ls" })
   expect(result.deny).toBeUndefined()
   const sh = shCalls(calls)
@@ -114,7 +114,7 @@ test("snapshot: with the mod off, no sh call is made and the command runs", asyn
 
 test("snapshot: a failed snapshot refuses a command that can discard work, and lets every other command run", async ($, on) => {
   const { calls, order } = kit(on, { root: "/repo-fail", snapshotExit: 1, now: 100_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const refused = (await $.tool.call({ tool: "Bash", command: "git checkout -- a" })) as { isError?: boolean; text?: string }
   expect([refused.isError, refused.text ?? ""]).toEqual([true, expect.stringContaining(NAME_OF_SNAPSHOT_REASON)])
   expect(order).toEqual(["sh"])
@@ -127,7 +127,7 @@ test("snapshot: a failed snapshot refuses a command that can discard work, and l
 
 test("snapshot: a worktree root named in the command is handed to the script too, and one not named is not", async ($, on) => {
   const { calls } = kit(on, { root: "/repo-main", worktrees: ["/repo-main-wt"], now: 200_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   await $.tool.call({ tool: "Bash", command: "ls /repo-main-wt/src" })
   await $.tool.call({ tool: "Bash", command: "ls" })
   const sh = shCalls(calls)
@@ -136,7 +136,7 @@ test("snapshot: a worktree root named in the command is handed to the script too
 
 test("snapshot: a cwd inside a nested repository is handed to the script too", async ($, on) => {
   const { calls } = kit(on, { root: "/repo-nested", cwd: "/repo-nested/sub", dirs: ["/repo-nested/sub"], now: 3_000_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   await $.tool.call({ tool: "Bash", command: "ls" })
   expect(shCalls(calls).map(foldersOf)).toEqual([["/repo-nested", "/repo-nested/sub"]])
 })
@@ -183,7 +183,7 @@ timedTest("isDiscardCommand: a very long command is read in linear time", { time
 
 test("snapshot: a command the mod refuses makes no sh call", async ($, on) => {
   const { calls, order } = kit(on, { root: "/repo-refused", verdict: "ask", now: 300_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const result = (await $.tool.call({ tool: "Bash", command: "rm -rf /" })) as { deny?: unknown; isError?: boolean }
   expect(result.deny !== undefined || result.isError === true).toBe(true)
   expect(shCalls(calls)).toEqual([])
@@ -195,7 +195,7 @@ const refusalText = (result: unknown) => (result as { isError?: boolean; text?: 
 test("snapshot: after a failure or a timeout, a command that cannot discard work skips the snapshot for 60 s; one that can still tries", async ($, on) => {
   const world: World = { root: "/repo-skip", snapshotExit: "timeout", now: 1_000_000 }
   const { calls } = kit(on, world)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   // The timeout fails the snapshot, and the command still runs.
   expect((await $.tool.call({ tool: "Bash", command: "ls" })).deny).toBeUndefined()
   expect(shCalls(calls).length).toBe(1)
@@ -220,7 +220,7 @@ test("snapshot: after a failure or a timeout, a command that cannot discard work
 test("snapshot: the first failure after a good snapshot logs one line, the status shows it until a snapshot succeeds", async ($, on) => {
   const world: World = { root: "/repo-log", now: 2_000_000 }
   const { logs } = kit(on, world)
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   await $.tool.call({ tool: "Bash", command: "ls" })
   const line = "could not save a git snapshot; commands run without one."
   expect(logs).not.toContain(line)
@@ -292,7 +292,7 @@ timedTest("foldersNamed: a 200000-character command is read in under a second", 
 
 test("snapshot: a folder named by cd inside the project is handed to the script too", async ($, on) => {
   const { calls } = kit(on, { root: "/repo-cd", dirs: ["/repo-cd/inner"], now: 4_200_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   await $.tool.call({ tool: "Bash", command: "cd inner && git checkout -- x" })
   expect(shCalls(calls).length).toBe(1)
   expect(foldersOf(shCalls(calls)[0] as Call)).toContain("/repo-cd/inner")
@@ -300,7 +300,7 @@ test("snapshot: a folder named by cd inside the project is handed to the script 
 
 test("snapshot: a folder named by cd outside the project is not handed to the script", async ($, on) => {
   const { calls } = kit(on, { root: "/repo-cd", now: 4_100_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   await $.tool.call({ tool: "Bash", command: "cd /elsewhere && ls" })
   expect(shCalls(calls).length).toBe(1)
   expect(foldersOf(shCalls(calls)[0] as Call)).not.toContain("/elsewhere")
@@ -308,7 +308,7 @@ test("snapshot: a folder named by cd outside the project is not handed to the sc
 
 test("snapshot: a folder named by cd inside the project is handed over with the cwd outside it", async ($, on) => {
   const { calls } = kit(on, { root: "/a/x", cwd: "/a/b", now: 4_300_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   await $.tool.call({ tool: "Bash", command: "cd ../x/inner && git checkout -- y" })
   expect(shCalls(calls).length).toBe(1)
   expect(foldersOf(shCalls(calls)[0] as Call)).toEqual(["/a/x/inner"])
@@ -316,7 +316,7 @@ test("snapshot: a folder named by cd inside the project is handed over with the 
 
 test("snapshot: a working folder outside git runs the command with no snapshot", async ($, on) => {
   const { calls, order } = kit(on, { root: "/plain-folder", notGit: true, now: 4_400_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const result = await $.tool.call({ tool: "Bash", command: "git checkout -- a" })
   expect(result.deny).toBeUndefined()
   expect(shCalls(calls)).toEqual([])
@@ -328,7 +328,7 @@ test("snapshot: a working folder outside git runs the command with no snapshot",
 // The failure before next is not tested here: no stub tried made the hook fail before next (a throwing or refusing ui.log stub is dropped by the engine).
 test("snapshot: a hook that fails after the command ran neither runs it again nor refuses it", async ($, on) => {
   const { order } = kit(on, { root: "/repo-ran", runThrows: true, now: 4_500_000 })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   for (const command of ["rm -f /private/tmp/fixture/a.txt", "git checkout -- a"]) {
     const outcome = await $.tool.call({ tool: "Bash", command }).then(
       (result) => ({ result }),

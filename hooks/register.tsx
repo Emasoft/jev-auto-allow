@@ -18,6 +18,16 @@ import {
   parseCommand,
   parseSettings,
   saveFailedText,
+  appliedValues,
+  hasLocalValues,
+  INHERIT,
+  invalidTexts,
+  localValues,
+  projectsSwitchedOn,
+  PROJECTS_KEY,
+  switchSetText,
+  switchWord,
+  withLocalValue,
   settingSetText,
   statusText,
   withSetting,
@@ -56,7 +66,7 @@ import {
   namesKeyFile,
   writeTarget,
 } from "./logic.js"
-import type { PathEnv, SettingKey, Settings, Shield } from "./logic.js"
+import type { PathEnv, Saved, SavedKey, Scope, SettingKey, Settings, Shield } from "./logic.js"
 import {
   blastRadius,
   gitRmCachedOnly,
@@ -98,13 +108,14 @@ import type { FasteditWrite, GitAdd, PolicyTarget, TempWrite } from "./blast-rad
 import { redactWithLibrary } from "./shield-runtime.js"
 import { clockNow, logAt, logNow } from "./log.js"
 import { redactPostToolUse, redactToolError, resetOutputRedaction, startLibraryInstall, writeGuard, writeGuardWithoutFile } from "./output-redaction.js"
+import { projectKey, resetProjectScope } from "./project-scope.js"
 import { checkAfterTurn, resetAutoReload, startAutoReload } from "./auto-reload.js"
 import { foldersNamed, isDiscardCommand, refusalAfterHookFailure, SNAPSHOT_SCRIPT, WORKTREE_SAVE_SCRIPT } from "./snapshot.js"
 import { actionOf, answerModeRequest, ASK_REASON as MODE_ASK_REASON, currentMode, FAILED_REASON as MODE_FAILED_REASON, MODE_TOOL, modeChanged, modeCheckRefusal, modeTurnComplete, modeTurnStart, registerModeTool, runModeTool, withModeNudge } from "./mode-switch.js"
 
 const PANEL_ID = 'jev-auto-allow'
 // The saved switch in $.store, persisted across sessions; off until toggled on. The key text is the user's saved data: never change it.
-const SWITCH_KEY = 'enabled'
+const SWITCH_KEY = 'enabled' as const
 
 const switchAtom = atom({ plugin: 'jev-auto-allow', key: 'enabled' } as const, false)
 // The last switch value read successfully, null while never read (lastKnownSwitch).
@@ -112,6 +123,8 @@ const lastSwitchAtom = atom({ plugin: 'jev-auto-allow', key: 'lastSwitch' } as c
 const tickAtom = atom({ plugin: 'jev-auto-allow', key: 'tick' } as const, 0)
 // The four settings as loadSettings last copied them from $.store.
 const settingsAtom = atom({ plugin: 'jev-auto-allow', key: 'settings' } as const, DEFAULT_SETTINGS)
+// What is saved for all projects and for this one, as loadSettings last read it (TRDD-VQ0GTN6U); settingsAtom and switchAtom hold what applies.
+const scopesAtom = atom({ plugin: 'jev-auto-allow', key: 'scopes' } as const, { global: {}, local: {} })
 // WHY no loaded mark: every turn reloads, so no consumer remains.
 // The text of the last failed load, or null once a load succeeded (tryLoad).
 const loadErrorAtom = atom({ plugin: 'jev-auto-allow', key: 'loadError' } as const, null)
@@ -159,10 +172,8 @@ function sky(tick: number, awake: boolean): string {
 const PANEL_WHY_ON = 'asks are judged by the chain in the README: a dangerous rm, an organization requirement, then Jev, then the fallback'
 const PANEL_WHY_OFF = 'jev-auto-allow answers nothing'
 const PANEL_HINT = 'switch it with /jev-auto-allow'
+const SWITCH_LABEL = 'the mod'
 
-// The two replies of the toggle command (tests/settings.test.ts reads both).
-const SWITCHED_ON_REPLY = 'ON: permission prompts are approved automatically, except those the README lists.'
-const SWITCHED_OFF_REPLY = 'OFF: jev-auto-allow no longer answers prompts.'
 
 // The last switch value read successfully in this session: in $.state (lastSwitchAtom), which survives a plugin reload, and in this module variable, the second fallback when $.state cannot be read or the last write to it failed. null: never read.
 // WHY (USER directive 7, 2026-12-06): an unreadable switch must not leave an ask to an absent person when the mod was last on, and must not make the mod act when it was last off.
@@ -223,9 +234,22 @@ async function readWithRetries<T>($: EngineInterface, readOnce: () => Promise<T>
   }
 }
 
-// The saved switch. The store is the source every session shares, so its value always becomes the last known one.
-async function readSavedSwitch($: EngineInterface, bounded = true): Promise<boolean> {
-  const on = ((await readStore($, SWITCH_KEY, bounded)) ?? false) === true
+// The values saved for this project alone (TRDD-VQ0GTN6U). It throws when they cannot be read or the project cannot be identified: a local off that was missed would let the mod answer where the person wanted no answers.
+async function readLocal($: EngineInterface, bounded = true): Promise<Saved> {
+  const projects = await readStore($, PROJECTS_KEY, bounded)
+  return hasLocalValues(projects) ? localValues(projects, await findProjectKey($, bounded)) : {}
+}
+async function findProjectKey($: EngineInterface, bounded = true): Promise<string> {
+  if (!bounded) return await projectKey($)
+  const run = await beforeDeadline($, STORE_READ_TIMEOUT_MS, () => projectKey($))
+  if (run.late) throw new StoreReadHung(`the project folder could not be read within ${STORE_READ_TIMEOUT_MS / 60_000} minutes`)
+  return run.value
+}
+
+// The saved switch: the one of this project when it has one, else the global one. The store is the source every session shares, so its value always becomes the last known one.
+async function readSavedSwitch($: EngineInterface, bounded = true, known?: Saved): Promise<boolean> {
+  const local = known ?? (await readLocal($, bounded))
+  const on = (local.enabled === undefined ? await readStore($, SWITCH_KEY, bounded) : local.enabled) === true
   await noteSwitch($, on)
   return on
 }
@@ -300,9 +324,9 @@ async function applyEnabled($: EngineInterface, enabled: boolean): Promise<void>
 
 // Returns null when switched, else the reply saying the write failed (trySave); the
 // switch is then left as it was, in the store and in this session.
-async function setEnabled($: EngineInterface, enabled: boolean): Promise<string | null> {
-  const failed = await trySave($, SWITCH_KEY, enabled)
-  if (failed === null) await applyEnabled($, enabled)
+async function setEnabled($: EngineInterface, enabled: boolean | null, scope: Scope): Promise<string | null> {
+  const failed = await saveIn($, scope, SWITCH_KEY, enabled)
+  if (failed === null) await applyEnabled($, appliedValues(await read($, scopesAtom)).enabled === true)
   return failed
 }
 
@@ -329,10 +353,11 @@ async function setEnabled($: EngineInterface, enabled: boolean): Promise<string 
 // fork (not yet verified live), a value still invalid is logged once more,
 // like loadError.
 async function loadSettings($: EngineInterface): Promise<void> {
-  const raw: Partial<Record<SettingKey, unknown>> = {}
-  for (const key of SETTING_KEYS) raw[key] = await readStore($, key)
-  const enabled = await readSavedSwitch($)
-  const { settings, invalid } = parseSettings(raw)
+  const global: Saved = {}
+  for (const key of [SWITCH_KEY, ...SETTING_KEYS] as const) global[key] = await readStore($, key)
+  const scopes = { global, local: await readLocal($) }
+  const enabled = appliedValues(scopes).enabled === true
+  const { settings, invalid } = parseSettings(appliedValues(scopes))
   const logged = await read($, invalidLoggedAtom)
   const nowInvalid: Partial<Record<SettingKey, string>> = {}
   for (const entry of invalid) {
@@ -340,6 +365,7 @@ async function loadSettings($: EngineInterface): Promise<void> {
     if (logged[entry.key] !== nowInvalid[entry.key]) await logNow($, invalidSettingText(entry))
   }
   await update($, invalidLoggedAtom, () => nowInvalid)
+  await update($, scopesAtom, () => scopes)
   await update($, settingsAtom, () => settings)
   lastAutoPlan = settings.planApproval !== "off"
   await applyEnabled($, enabled)
@@ -399,18 +425,43 @@ async function trySave($: EngineInterface, key: string, value: unknown): Promise
   }
 }
 
-async function saveSetting(
-  $: EngineInterface,
-  key: SettingKey,
-  value: Settings[SettingKey],
-): Promise<string | null> {
-  const failed = await trySave($, key, value)
+// Save one value for all projects or for this one; null removes the local value. The answer is as for trySave.
+async function saveIn($: EngineInterface, scope: Scope, key: SavedKey, value: unknown): Promise<string | null> {
+  const failed = scope === "global" ? await trySave($, key, value) : await tryLocalSave($, key, value ?? undefined)
   if (failed === null) {
-    await update($, settingsAtom, settings => withSetting(settings, key, value))
-    if (key === "planApproval") lastAutoPlan = value !== "off"
+    await update($, scopesAtom, scopes => {
+      const { [key]: _old, ...rest } = scopes[scope]
+      return { ...scopes, [scope]: value === null ? rest : { ...rest, [key]: value } }
+    })
+  }
+  return failed
+}
+
+// WHY a versioned write, tried again: the local values of all projects share one entry, and another session can save between the read and the write.
+const LOCAL_SAVE_TRIES = 8
+async function tryLocalSave($: EngineInterface, key: SavedKey, value: unknown): Promise<string | null> {
+  try {
+    const project = await findProjectKey($)
+    for (let tries = 0; tries < LOCAL_SAVE_TRIES; tries++) {
+      const held = await $.store.get(PROJECTS_KEY, { isVersioned: true })
+      if ((await $.store.set(PROJECTS_KEY, withLocalValue(held.value, project, key, value), { ifVersion: held.version })).isSet) return null
+    }
+    return saveFailedText("other sessions kept changing the saved settings")
+  } catch (error) {
+    return saveFailedText(String(error))
+  }
+}
+
+async function saveSetting($: EngineInterface, key: SettingKey, value: Settings[SettingKey] | null, scope: Scope): Promise<string | null> {
+  const failed = await saveIn($, scope, key, value)
+  if (failed === null) {
+    const applied = appliedValues(await read($, scopesAtom))
+    const { settings, invalid } = parseSettings({ [key]: applied[key] })
+    await update($, settingsAtom, all => withSetting(all, key, settings[key]))
+    if (key === "planApproval") lastAutoPlan = settings.planApproval !== "off"
     if (key === "jev" || key === "planApproval") await showBar($)
-    // WHY clear only this diagnostic after a successful save: its saved value is now valid.
-    await update($, invalidLoggedAtom, invalid => { const next = { ...invalid }; delete next[key]; return next })
+    // WHY clear this diagnostic only when the value that applies is valid: a global save leaves an invalid local value in place.
+    if (invalid.length === 0) await update($, invalidLoggedAtom, all => { const next = { ...all }; delete next[key]; return next })
   }
   return failed
 }
@@ -436,9 +487,10 @@ type AskContext = {
 async function readDecisionState($: EngineInterface, bounded = true): Promise<{ enabled: boolean; settings: Settings; rawJev: unknown } | null> {
   try {
     return await readWithRetries($, async () => {
-      const enabled = await readSavedSwitch($, bounded)
-      const raw: Partial<Record<SettingKey, unknown>> = {}
-      for (const key of SETTING_KEYS) raw[key] = await readStore($, key, bounded)
+      const local = await readLocal($, bounded)
+      const enabled = await readSavedSwitch($, bounded, local)
+      const raw: Saved = {}
+      for (const key of SETTING_KEYS) raw[key] = local[key] === undefined ? await readStore($, key, bounded) : local[key]
       const { settings } = parseSettings(raw)
       lastAutoPlan = settings.planApproval !== "off"
       return { enabled, settings, rawJev: raw.jev }
@@ -2151,6 +2203,7 @@ export const register: Register = on => {
   dropHeldTimer()
   resetOutputRedaction()
   resetAutoReload()
+  resetProjectScope()
   // The self-test permission mode switch (mode-switch.ts). WHY first: hooks run in the order register calls on, so these sit outside this module's own in each chain: the mode tool's ask and permission request are answered here and never reach the ask pipeline.
   // WHY the tool name written out in each matcher, not MODE_TOOL: claude plugin validate lists a literal matcher (it shows a constant as "?"), so the audit shows what these hooks hear. It must equal MODE_TOOL; tests/mode-switch.test.ts calls the tool by that name.
   // A hook ask, so the call goes to the permission request below in every mode: no classifier settles it (engine docs, ToolCheckResult.plugin).
@@ -2235,7 +2288,7 @@ export const register: Register = on => {
       case 'status': {
         // WHY the ring in the status text: the pane is the only other place it shows, and a pane does not reach the transcript or a probe capture, so status is how a person (or a test) sees the last decisions.
         const decisions = await read($, decisionsAtom)
-        const base = statusText(await read($, switchAtom), await read($, settingsAtom), await read($, loadErrorAtom), await read($, invalidLoggedAtom))
+        const base = statusText(await read($, switchAtom), await read($, settingsAtom), await read($, loadErrorAtom), await read($, invalidLoggedAtom), await read($, scopesAtom))
         const ring = decisions.length > 0 ? `\nlast ${decisions.length} of up to ${DECISION_RING_MAX} decisions (newest first):\n${ringLines(decisions).join('\n')}` : ''
         // WHY a status line: a failed snapshot is otherwise visible only as one log line, long gone from the transcript.
         const snapshots = snapshotFailed ? '\nsnapshot: the last git snapshot failed; commands run without one.' : ''
@@ -2247,18 +2300,20 @@ export const register: Register = on => {
         return { text: 'pane opened.' }
       case 'set': {
         // WHY: trySave turns a refused store write into the visible reply; the setting stays as it was.
-        const failed = await saveSetting($, command.key, command.value)
-        return { text: failed ?? settingSetText(command.key, command.value) }
+        const failed = await saveSetting($, command.key, command.value, command.scope)
+        return { text: failed ?? settingSetText(command.key, command.value, command.scope, (await read($, settingsAtom))[command.key]) }
       }
       case 'usage':
         // No store write and no toggle: an unknown argument used to flip the switch.
         return { text: USAGE }
       case 'toggle':
       case 'switch': {
-        const enabled = command.kind === 'switch' ? command.enabled : !(await read($, switchAtom))
-        const failed = await setEnabled($, enabled)
+        // WHY a toggle changes this project only: it is the shortest command, and a change of all projects must be asked for by name.
+        const { enabled, scope } = command.kind === 'switch' ? command : { enabled: !(await read($, switchAtom)), scope: 'local' as const }
+        const failed = await setEnabled($, enabled, scope)
         if (failed !== null) return { text: failed }
-        return { text: enabled ? SWITCHED_ON_REPLY : SWITCHED_OFF_REPLY }
+        const ownOn = scope === 'global' ? projectsSwitchedOn(await readStore($, PROJECTS_KEY).catch(() => undefined)) : 0
+        return { text: switchSetText(enabled, scope, await read($, switchAtom), ownOn) }
       }
     }
   })
@@ -2542,7 +2597,7 @@ export const register: Register = on => {
     } catch {
       return refused(e.agentId, CHECKPOINT_BLOCK_REASON)
     }
-    // TRDD-SI80L1C3: a failed command (non-zero exit) never reaches PostToolUse, which redacts the rest, so its error text is redacted here, while the mod is on (the check above). redactToolError never throws: the .catch below would run next(e) a second time, which resolves to a deny.
+    // TRDD-SI80L1C3: a failed command (non-zero exit) never reaches PostToolUse, which redacts the rest, so its error text is redacted here, while the mod is on (the check above). When redactToolError fails itself, the error text goes on unredacted with one log line; it must never throw, because in the .catch below next(e) replays what the call answered (engine types, Caught: nothing runs again) and that line would be missing.
     return redactToolError($, await next(e))
   }).catch(($, e, next) => {
     if (next.called) return next(e)
@@ -2751,7 +2806,7 @@ export const register: Register = on => {
     if (((await read($, stopAsksAtom)).loops[loop]?.run ?? 0) > 0) {
       await update($, stopAsksAtom, state => ({ ...state, loops: { ...state.loops, [loop]: { last: state.loops[loop]?.last ?? "", run: 0 } } }))
     }
-    // TRDD-SI80L1C3: while the mod is on, the result the model will read goes through the secrets library first (output-redaction.ts). A result the library leaves alone, or cannot redact, goes on as the very object below returned. redactPostToolUse and isOnSafe never throw, so the .catch below never runs next(e) a second time after it resolved.
+    // TRDD-SI80L1C3: while the mod is on, the result the model will read goes through the secrets library first (output-redaction.ts). A result the library leaves alone, or cannot redact, goes on as the very object below returned. The same when redactPostToolUse fails itself, with one log line; it and isOnSafe must never throw, because in the .catch below next(e) replays the result as it was, unredacted and without that line.
     const below = await next(e)
     return (await isOnSafe($)) ? redactPostToolUse($, e.tool_response, below) : below
   }).catch(($, e, next) => next(e))
@@ -2805,11 +2860,39 @@ export const register: Register = on => {
 
   on('ui.render', { component: 'Pane', requestId: PANEL_ID }, async ($, e) => {
     const { Box, Text, Select } = $.ui.resolve(e)
-    const settings = await read($, settingsAtom)
-    const invalid = await read($, invalidLoggedAtom)
+    const scopes = await read($, scopesAtom)
+    const globally = parseSettings(scopes.global).settings
+    const own = parseSettings(scopes.local).settings
     const decisions = await read($, decisionsAtom)
     const awake = await read($, switchAtom)
     const row = sky(await read($, tickAtom), awake)
+
+    // One value of one scope: its picker and the text of what holds. WHY one path for both sections and both surfaces: labels, values and redraws agree everywhere.
+    const scopeRow = (line: { scope: Scope; key: SavedKey; label: string; values: readonly string[]; saved: string | undefined; everywhere: string; text: string }) => {
+      const id = line.scope === 'global' ? line.key : `local-${line.key}`
+      return (
+        <Box key={`row-${id}`} flexDirection="column">
+          <Select
+            key={id}
+            label={line.label}
+            options={[...(line.scope === 'local' ? [{ value: INHERIT, label: `use global (${line.everywhere})` }] : []), ...line.values.map(value => ({ value }))]}
+            value={line.saved ?? INHERIT}
+            {...(line.scope === 'local' && line.key === SWITCH_KEY ? { autoFocus: true as const } : {})}
+            onSelect={async value => {
+              const picked = value === INHERIT ? null : value
+              const failed = line.key === SWITCH_KEY ? await setEnabled($, picked === null ? null : picked === 'on', line.scope) : await saveSetting($, line.key, picked as Settings[SettingKey] | null, line.scope)
+              // WHY never discard a failed pane save: there is no command reply here.
+              if (failed !== null) await logNow($, failed)
+              // WHY no bypassPermissions row: the owner chose "Remove the row" (TRDD-VBABLM1V, 2026-11-29); the mod never reads or writes ~/.claude/settings.json.
+
+              // A refused save changes no atom; redraw restores the actual saved selection.
+              $.ui.invalidate('ui.render')
+            }}
+          />
+          <Text>{`${line.label}: ${line.text}`}</Text>
+        </Box>
+      )
+    }
 
     return (
       <Box flexDirection="column">
@@ -2817,28 +2900,13 @@ export const register: Register = on => {
         <Text>{row}</Text>
         <Text dimColor>{awake ? PANEL_WHY_ON : PANEL_WHY_OFF}</Text>
         <Text dimColor>{PANEL_HINT}</Text>
-        {/* WHY one specs-driven path: labels, values and redraws agree on both surfaces. */}
-        {SETTING_KEYS.map(key => (
-          <Box key={`row-${key}`} flexDirection="column">
-            <Select
-              key={key}
-              label={SETTING_SPECS[key].label}
-              options={SETTING_SPECS[key].values.map(value => ({ value }))}
-              value={settings[key]}
-              {...(key === SETTING_KEYS[0] ? { autoFocus: true as const } : {})}
-              onSelect={async value => {
-                const failed = await saveSetting($, key, value as Settings[typeof key])
-                // WHY never discard a failed pane save: there is no command reply here.
-                if (failed !== null) await logNow($, failed)
-                // WHY no bypassPermissions row: the owner chose "Remove the row" (TRDD-VBABLM1V, 2026-11-29); the mod never reads or writes ~/.claude/settings.json.
-
-                // A refused save changes no atom; redraw restores the actual saved selection.
-                $.ui.invalidate('ui.render')
-              }}
-            />
-            <Text>{`${SETTING_SPECS[key].label}: ${settingValueText(key, settings, invalid)}`}</Text>
-          </Box>
-        ))}
+        {/* The local section first: its values win, and the focus starts there, so a stray Enter cannot change all projects. */}
+        <Text bold>Local settings (this project only; they win over the global ones)</Text>
+        {scopeRow({ scope: 'local', key: SWITCH_KEY, label: SWITCH_LABEL, values: ['on', 'off'], saved: scopes.local.enabled === undefined ? undefined : switchWord(scopes.local).toLowerCase(), everywhere: switchWord(scopes.global).toLowerCase(), text: scopes.local.enabled === undefined ? `${switchWord(scopes.global)} (global)` : switchWord(scopes.local) })}
+        {SETTING_KEYS.map(key => scopeRow({ scope: 'local', key, label: SETTING_SPECS[key].label, values: SETTING_SPECS[key].values, saved: scopes.local[key] === undefined ? undefined : own[key], everywhere: globally[key], text: scopes.local[key] === undefined ? `${globally[key]} (global)` : settingValueText(key, own, invalidTexts(scopes.local)) }))}
+        <Text bold>Global settings (all projects without a value of their own)</Text>
+        {scopeRow({ scope: 'global', key: SWITCH_KEY, label: SWITCH_LABEL, values: ['on', 'off'], saved: switchWord(scopes.global).toLowerCase(), everywhere: '', text: switchWord(scopes.global) })}
+        {SETTING_KEYS.map(key => scopeRow({ scope: 'global', key, label: SETTING_SPECS[key].label, values: SETTING_SPECS[key].values, saved: globally[key], everywhere: '', text: settingValueText(key, globally, invalidTexts(scopes.global)) }))}
         {/* WHY the ring here: the last decisions are what the person checks when
             an ask was answered without them; newest first, one row each, at most
             DECISION_RING_MAX (ringPush trims). Empty until the first decided ask. */}

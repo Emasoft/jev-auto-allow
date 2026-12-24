@@ -5,7 +5,7 @@
 
 import type { PluginState } from 'claude-code'
 import type { ShieldResult } from './shield-runtime.js'
-import { commandWordIndex, own, plainWords, SECRET_PATH, withoutMentionedCode } from './blast-radius.js'
+import { commandWordIndex, own, plainWords, SECRET_PATH, withoutMentionedCode, withoutProse } from './blast-radius.js'
 
 // One row per setting, keyed by its $.store key. `defaultValue` is the only place
 // a default is written: DEFAULT_SETTINGS, the $.state atom default, the fallback
@@ -112,20 +112,56 @@ export const MENU_CANCEL_MESSAGE =
 export const menuCatchCancels = (nextCalled: boolean, lastKnown: boolean | null): boolean => !nextCalled && lastKnown === true
 
 export const USAGE =
-  'Usage: /jev-auto-allow [on | off | status | show], or /jev-auto-allow ' +
+  'Usage: /jev-auto-allow [on | off | inherit | status | show], or /jev-auto-allow ' +
   Object.values(SETTING_SPECS)
     .map(spec => `${spec.command} ${spec.values.join('|')}`)
     .join(', ') +
-  '. With no argument it toggles the switch. plan off leaves the plan decisions to you.'
+  '. With no argument it toggles the switch. All of these change this project only; put global in front to change the value for all projects (/jev-auto-allow global off), or give inherit as the value to use the global one again (/jev-auto-allow jev inherit). plan off leaves the plan decisions to you.'
 
 export type InvalidSetting = { key: SettingKey; raw: unknown }
 
+// ===== global and local settings (TRDD-VQ0GTN6U) =====
+// Owner, 2026-12-23, verbatim: "local settings must have priority over global settings. if i change any parameter of the settings locally, it should not affect the other claude code projects."
+export type Scope = 'global' | 'local'
+export type Saved = PluginState['jev-auto-allow']['scopes']['global']
+export type SavedKey = 'enabled' | SettingKey
+export type Scopes = Readonly<Record<Scope, Saved>>
+// The choice that removes a local value, in a command and in the panel.
+export const INHERIT = 'inherit'
+// The $.store key that holds the local values of every project: { <project folder>: { <key>: <value> } }. The global values are the plain keys, as before.
+export const PROJECTS_KEY = 'projects'
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === 'object' && value !== null && !Array.isArray(value)
+
+// Whether any project has a local value. WHY asked first: without one no project needs to be identified, so a folder that cannot be read changes nothing for a person who never set one.
+export const hasLocalValues = (projects: unknown): boolean => isRecord(projects) && Object.values(projects).some(saved => isRecord(saved) && Object.keys(saved).length > 0)
+
+export const localValues = (projects: unknown, project: string): Saved => {
+  const saved = isRecord(projects) && Object.hasOwn(projects, project) ? projects[project] : undefined
+  return isRecord(saved) ? saved : {}
+}
+
+// The local values of all projects with one value changed; undefined removes it, and a project without a value leaves the list.
+export function withLocalValue(projects: unknown, project: string, key: SavedKey, value: unknown): Record<string, unknown> {
+  const { [key]: _old, ...rest } = localValues(projects, project)
+  const next: Saved = value === undefined ? rest : { ...rest, [key]: value }
+  const { [project]: _was, ...others } = isRecord(projects) ? projects : {}
+  return Object.keys(next).length === 0 ? others : { ...others, [project]: next }
+}
+
+// What applies: for each key the local value when there is one, else the global one.
+export const appliedValues = ({ global, local }: Scopes): Saved => ({ ...global, ...local })
+
+// How many projects have a switch of their own that is on.
+export const projectsSwitchedOn = (projects: unknown): number => (isRecord(projects) ? Object.keys(projects).filter(project => localValues(projects, project).enabled === true).length : 0)
+
 export type Command =
   | { kind: 'toggle' }
-  | { kind: 'switch'; enabled: boolean }
+  | { kind: 'switch'; enabled: boolean | null; scope: Scope }
   | { kind: 'status' }
   | { kind: 'show' }
-  | { kind: 'set'; key: SettingKey; value: Settings[SettingKey] }
+  // null: remove the local value
+  | { kind: 'set'; key: SettingKey; value: Settings[SettingKey] | null; scope: Scope }
   | { kind: 'usage' }
 
 function isSettingValue<K extends SettingKey>(key: K, raw: unknown): raw is Settings[K] {
@@ -178,19 +214,26 @@ export function invalidSettingText({ key, raw }: InvalidSetting): string {
 // not one of the forms below is a usage request and changes nothing (house
 // convention: never ignore e.args; before I1 an unknown argument toggled).
 export function parseCommand(args: string): Command {
-  const words = args.trim().toLowerCase().split(/\s+/).filter(word => word !== '')
+  const all = args.trim().toLowerCase().split(/\s+/).filter(word => word !== '')
+  const scope: Scope = all[0] === 'global' ? 'global' : 'local'
+  const words = scope === 'global' ? all.slice(1) : all
+  // Only a change has a scope, and only a local value can be removed.
+  if (scope === 'global' && (words.length === 0 || words[0] === 'status' || words[0] === 'show' || words.includes(INHERIT))) return { kind: 'usage' }
   const [head, value] = words
   if (head === undefined) return { kind: 'toggle' }
   if (words.length === 1) {
-    if (head === 'on') return { kind: 'switch', enabled: true }
-    if (head === 'off') return { kind: 'switch', enabled: false }
+    if (head === 'on') return { kind: 'switch', enabled: true, scope }
+    if (head === 'off') return { kind: 'switch', enabled: false, scope }
+    if (head === INHERIT) return { kind: 'switch', enabled: null, scope }
     if (head === 'status') return { kind: 'status' }
     if (head === 'show') return { kind: 'show' }
     return { kind: 'usage' }
   }
   if (words.length !== 2) return { kind: 'usage' }
   for (const key of SETTING_KEYS) {
-    if (SETTING_SPECS[key].command === head && isSettingValue(key, value)) return { kind: 'set', key, value }
+    if (SETTING_SPECS[key].command !== head) continue
+    if (value === INHERIT) return { kind: 'set', key, value: null, scope }
+    if (isSettingValue(key, value)) return { kind: 'set', key, value, scope }
   }
   return { kind: 'usage' }
 }
@@ -234,19 +277,45 @@ export function settingValueText(key: SettingKey, settings: Settings, invalid: P
   const diagnostic = raw === undefined ? undefined : raw.length > 80 ? `${raw.slice(0, 77)}...` : raw
   return `${settings[key]}${diagnostic === undefined ? "" : ` (saved value ${diagnostic} is invalid)`}`
 }
-export function statusText(enabled: boolean, settings: Settings, loadError: string | null, invalid: Partial<Record<SettingKey, string>> = {}): string {
+// The invalid values among the saved ones, in the form settingValueText shows.
+export function invalidTexts(saved: Saved): Partial<Record<SettingKey, string>> {
+  return Object.fromEntries(parseSettings(saved).invalid.map(({ key, raw }) => [key, JSON.stringify(raw)]))
+}
+// WHY the switch reads any value but true as off: a damaged value must not turn the mod on.
+export const switchWord = (saved: Saved): 'ON' | 'OFF' => (saved.enabled === true ? 'ON' : 'OFF')
+
+export function statusText(enabled: boolean, settings: Settings, loadError: string | null, invalid: Partial<Record<SettingKey, string>> = {}, scopes: Scopes = { global: {}, local: {} }): string {
+  const own = (key: SavedKey, everywhere: string) => (scopes.local[key] === undefined ? '' : `, set for this project; global: ${everywhere}`)
+  const globally = parseSettings(scopes.global).settings
   return [
     `${enabled ? 'ON' : 'OFF'}.`,
+    ...(scopes.local.enabled === undefined ? [] : [`switch: ${enabled ? 'ON' : 'OFF'}${own('enabled', switchWord(scopes.global))}`]),
     ...(loadError === null ? [] : [loadErrorText(loadError)]),
     ...SETTING_KEYS.map(key => {
       const spec = SETTING_SPECS[key]
-      return `${spec.label}: ${settingValueText(key, settings, invalid)} (/jev-auto-allow ${spec.command} ${spec.values.join("|")})`
+      return `${spec.label}: ${settingValueText(key, settings, invalid)} (/jev-auto-allow ${spec.command} ${spec.values.join("|")})${own(key, globally[key])}`
     }),
+    "These commands change this project only; /jev-auto-allow global ... changes the value for all projects.",
   ].join('\n')
 }
 
-export function settingSetText(key: SettingKey, value: Settings[SettingKey]): string {
-  return `${SETTING_SPECS[key].label} set to ${value}.`
+// The reply to a change of one setting. applies: the value that holds in this project afterwards.
+export function settingSetText(key: SettingKey, value: Settings[SettingKey] | null, scope: Scope, applies: Settings[SettingKey]): string {
+  const { label, command } = SETTING_SPECS[key]
+  if (value === null) return `${label}: this project uses the global value again (${applies}).`
+  // WHY the global form in this reply: earlier versions changed all projects with the same command.
+  if (scope === 'local') return `${label} set to ${value} for this project. For all projects: /jev-auto-allow global ${command} ${value}`
+  return `${label} set to ${value} for all projects.${value === applies ? '' : ` This project keeps its own value ${applies}.`}`
+}
+
+// The reply to a change of the switch. applies: whether the mod is on in this project afterwards; ownOn: how many projects have a switch of their own that is on.
+export function switchSetText(enabled: boolean | null, scope: Scope, applies: boolean, ownOn: number): string {
+  const now = applies ? 'ON: permission prompts are approved automatically, except those the README lists.' : 'OFF: jev-auto-allow no longer answers prompts.'
+  if (enabled === null) return `This project uses the global switch again. ${now}`
+  if (scope === 'local') return `${now} This holds for this project; /jev-auto-allow global ${enabled ? 'on' : 'off'} changes all projects.`
+  // WHY the count: a local on wins over the global off, so the person must learn that the mod goes on working there.
+  const others = !enabled && ownOn > 0 ? ` ${ownOn} project${ownOn === 1 ? ' has a switch of its own that is' : 's have a switch of their own that is'} on and stay${ownOn === 1 ? 's' : ''} on.` : ''
+  return `Switched ${enabled ? 'ON' : 'OFF'} for all projects.${others} In this project: ${now}`
 }
 
 
@@ -1656,25 +1725,48 @@ export function withoutDataHeredocs(text: string): string {
   }
   return text
 }
+// A rule for a Bash command: read as written, then without comments and heredoc texts, then each heredoc text by itself (issue 104, withoutProse). WHY all: a later read can only add a refusal, so a # or a << that is no comment and no heredoc never hides anything.
+const HEREDOC_LEVELS_MAX = 10
+function readApart<T>(command: string, rule: (text: string) => T | null): T | null {
+  const hit = rule(command)
+  if (hit !== null) return hit
+  let texts: string[] = []
+  const alone = withoutProse(command, texts)
+  if (alone === command) return null
+  const second = rule(alone)
+  if (second !== null) return second
+  // A script in a heredoc can hold heredocs of its own, one level more each time. WHY a limit: every level reads up to the whole length again; what lies deeper is only read as written.
+  for (let level = 0; level < HEREDOC_LEVELS_MAX && texts.length > 0; level++) {
+    const inner: string[] = []
+    for (const text of texts) {
+      const third = rule(withoutProse(text, inner))
+      if (third !== null) return third
+    }
+    texts = inner
+  }
+  return null
+}
+function bashFloor(command: string, env: PathEnv): string | null {
+  const raw = withoutMentionedCode(command)
+  const bare = unquoted(raw)
+  for (const [name, floorRe] of BASH_FLOORS) if (floorRe.test(bare)) return name
+  const interrupted = interruptedFloor(bare, raw)
+  if (interrupted !== null) return interrupted
+  if (dbWipe(raw)) return "db-wipe"
+  const quotedPush = quotedPushFloor(bare, raw)
+  if (quotedPush !== null) return quotedPush
+  // WHY the second pass (C13): unquoted() drops quoted spans so a quoted MENTION (grep "git push --force" f) never trips a floor, but that also hid every REAL command whose payload or operand is quoted: bash -c "git push --force", rm -rf "$HOME".
+  // WHY the flattened copy (TRDD-SICC8TLX floor gaps, A): the same floors read the text with $IFS read as a space and glued empty substitutions removed (see flattenObfuscation); quotedFloor does the word pass on it too. A floor fires if it fires on the text as written or on the copy.
+  const flat = flattenObfuscation(raw)
+  return quotedFloor(raw, 0, env) ?? (flat === raw ? null : regexFloorOf(flat))
+}
 // The name of the floor a call hits, or null. A git push without force is not a
 // floor (owner order 2026-12-16, TRDD-N4ABQBQH): the pre-push git hook gates it.
 // realTarget: the real path (symbolic links resolved) of the write target, or null/undefined when nothing could be resolved.
 export function floor(tool: string, input: unknown, env: PathEnv, realTarget?: string | null): string | null {
   const args = asRecord(input)
-  if (tool === "Bash") {
-    const raw = withoutMentionedCode(withoutDataHeredocs(String(args.command ?? "")))
-    const command = unquoted(raw)
-    for (const [name, floorRe] of BASH_FLOORS) if (floorRe.test(command)) return name
-      const interrupted = interruptedFloor(command, raw)
-    if (interrupted !== null) return interrupted
-    if (dbWipe(raw)) return "db-wipe"
-    const quotedPush = quotedPushFloor(command, raw)
-    if (quotedPush !== null) return quotedPush
-    // WHY the second pass (C13): unquoted() drops quoted spans so a quoted MENTION (grep "git push --force" f) never trips a floor, but that also hid every REAL command whose payload or operand is quoted: bash -c "git push --force", rm -rf "$HOME".
-    // WHY the flattened copy (TRDD-SICC8TLX floor gaps, A): the same floors read the text with $IFS read as a space and glued empty substitutions removed (see flattenObfuscation); quotedFloor does the word pass on it too. A floor fires if it fires on the text as written or on the copy.
-    const flat = flattenObfuscation(raw)
-    return quotedFloor(raw, 0, env) ?? (flat === raw ? null : regexFloorOf(flat))
-  }
+  // WHY the message heredocs first: every read must take a commit message or a PR body as data (withoutDataHeredocs knows it only in the call as written).
+  if (tool === "Bash") return readApart(withoutDataHeredocs(String(args.command ?? "")), (text) => bashFloor(text, env))
   const abs = writeTarget(tool, args, env)
   if (abs !== null) {
     // WHY its own floor: a link that leads nowhere is not something the caller can fix by spelling the path differently, so the reason must say what is wrong. It holds whether or not the root resolved.
@@ -2089,9 +2181,10 @@ function withoutTextBlock(command: string): string {
 export function unjudgedRisk(tool: string, input: unknown, env: PathEnv, realTarget?: string | null): UnjudgedRisk | null {
   const home = env.home === "" ? UNKNOWN_HOME : env.home
   if (tool === "Bash") {
-    const raw = withoutTextBlock(String(asRecord(input).command ?? ""))
-    const flat = flattenObfuscation(raw)
-    return bashRisk(raw, env, home, 0) ?? (flat === raw ? null : bashRisk(flat, env, home, 0))
+    return readApart(withoutTextBlock(String(asRecord(input).command ?? "")), (raw) => {
+      const flat = flattenObfuscation(raw)
+      return bashRisk(raw, env, home, 0) ?? (flat === raw ? null : bashRisk(flat, env, home, 0))
+    })
   }
   if (WRITE_TOOLS.has(tool)) {
     // WHY (review 2026-12-10): the floors deny a write outside the project, but a project that is the home folder (or holds it) puts the home zsh startup file and ~/.claude/rules inside it. A write tool is never a secret read here.
@@ -2164,8 +2257,10 @@ function gapFloorOnce(raw: string, env: PathEnv, home: string): GapFloor | null 
 // The gap floor a Bash command hits, or null. Pure. Reads the text as written and its flattened copy ($IFS, glued empty substitutions), like the floors.
 export function gapFloor(command: string, env: PathEnv): GapFloor | null {
   const home = env.home === "" ? UNKNOWN_HOME : env.home
-  const flat = flattenObfuscation(command)
-  return gapFloorOnce(command, env, home) ?? (flat === command ? null : gapFloorOnce(flat, env, home))
+  return readApart(command, (text) => {
+    const flat = flattenObfuscation(text)
+    return gapFloorOnce(text, env, home) ?? (flat === text ? null : gapFloorOnce(flat, env, home))
+  })
 }
 
 // --- which asks are strict (the 0.80 judge) ---

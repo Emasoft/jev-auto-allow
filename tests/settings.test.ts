@@ -171,17 +171,23 @@ test('a saved yesNoDefault off is invalid and answers the default yes', () => {
 test('parseCommand reads every form and turns anything else into usage', () => {
   expect(parseCommand('')).toEqual({ kind: 'toggle' })
   expect(parseCommand('  ')).toEqual({ kind: 'toggle' })
-  expect(parseCommand('on')).toEqual({ kind: 'switch', enabled: true })
-  expect(parseCommand('OFF')).toEqual({ kind: 'switch', enabled: false })
+  // Without a word for the scope a change is for this project (owner, 2026-12-23).
+  expect(parseCommand('on')).toEqual({ kind: 'switch', enabled: true, scope: 'local' })
+  expect(parseCommand('OFF')).toEqual({ kind: 'switch', enabled: false, scope: 'local' })
+  expect(parseCommand('inherit')).toEqual({ kind: 'switch', enabled: null, scope: 'local' })
+  expect(parseCommand('Global  ON')).toEqual({ kind: 'switch', enabled: true, scope: 'global' })
+  expect(parseCommand('global off')).toEqual({ kind: 'switch', enabled: false, scope: 'global' })
   expect(parseCommand('status')).toEqual({ kind: 'status' })
   expect(parseCommand('show')).toEqual({ kind: 'show' })
   for (const key of KEYS) {
     for (const value of VALUES[key]) {
-      expect(parseCommand(`${COMMANDS[key]} ${value}`)).toEqual({ kind: 'set', key, value })
+      expect(parseCommand(`${COMMANDS[key]} ${value}`)).toEqual({ kind: 'set', key, value, scope: 'local' })
+      expect(parseCommand(`global ${COMMANDS[key]} ${value}`)).toEqual({ kind: 'set', key, value, scope: 'global' })
     }
+    expect(parseCommand(`${COMMANDS[key]} inherit`)).toEqual({ kind: 'set', key, value: null, scope: 'local' })
   }
-  expect(parseCommand('Jev  OFF')).toEqual({ kind: 'set', key: 'jev', value: 'off' })
-  for (const args of ['bogus', 'onn', 'jev', 'jev maybe', 'yes-no on', 'plan first extra', 'status now', 'default deny']) {
+  expect(parseCommand('Jev  OFF')).toEqual({ kind: 'set', key: 'jev', value: 'off', scope: 'local' })
+  for (const args of ['global', 'global status', 'global show', 'global inherit', 'global jev inherit', 'global global on', 'on global', 'inherit jev', 'bogus', 'onn', 'jev', 'jev maybe', 'yes-no on', 'plan first extra', 'status now', 'default deny']) {
     expect(parseCommand(args)).toEqual({ kind: 'usage' })
   }
 })
@@ -235,10 +241,10 @@ for (const key of KEYS) {
     const expected: Array<[string, unknown]> = []
 
     for (const value of VALUES[key]) {
-      const reply = await $.command.run(slash(`${COMMANDS[key]} ${value}`))
+      const reply = await $.command.run(slash(`global ${COMMANDS[key]} ${value}`))
       expected.push([key, value])
       expect(store.writes).toEqual(expected)
-      expect(reply.text).toContain(`${LABELS[key]} set to ${value}.`)
+      expect(reply.text).toBe(`${LABELS[key]} set to ${value} for all projects.`)
       expectSettings((await $.command.run(slash('status'))).text, { ...DECIDED, [key]: value })
     }
   })
@@ -294,7 +300,7 @@ test('the first turn.start loads the settings and the switch when nothing else d
 })
 
 // WHY count exactly: every turn reads the five settings and the switch; status must read zero.
-test('each turn reloads five keys and status reads zero', async ($, on) => {
+test('each turn reloads the six global values and the local ones and status reads zero', async ($, on) => {
   const { logged } = stubSessionStart(on)
   const store = stubStore(on, { enabled: true, ...OTHER, planApproval: 'never' })
 
@@ -303,16 +309,16 @@ test('each turn reloads five keys and status reads zero', async ($, on) => {
   // The invalid planApproval answers its default, first (owner, 2026-11-30).
   expectSettings(first, { ...OTHER, planApproval: 'first' })
   // A load reads each of the five settings and the switch once.
-  expect(store.reads).toBe(6)
+  expect(store.reads).toBe(7)
 
   await $.turn.start({ text: 'hi', turnId: 't1' })
-  expect(store.reads).toBe(12)
+  expect(store.reads).toBe(14)
   expect((await $.command.run(slash('status'))).text).toBe(first)
-  expect(store.reads).toBe(12)
+  expect(store.reads).toBe(14)
   await $.turn.start({ text: 'again', turnId: 't2' })
-  expect(store.reads).toBe(18)
+  expect(store.reads).toBe(21)
   await $.classic.SessionStart({ source: 'clear' })
-  expect(store.reads).toBe(24)
+  expect(store.reads).toBe(28)
   expect(store.writes).toEqual([])
   // One line for the bad planApproval, from the session start: the clear finds the
   // same bad value and stays silent (before I2a: one line per load, 2).
@@ -334,7 +340,7 @@ test('a refused command registration still loads the settings and logs why', asy
 
 // Claude Code prints a command's reply after the plugin's name, so a reply that
 // starts with "jev-auto-allow" shows the name twice (seen in the I1 probe).
-const ARGS = ['', 'on', 'off', 'status', 'show', 'yes-no yes', 'menu cancel', 'jev off', 'plan first', 'bogus']
+const ARGS = ['', 'on', 'off', 'inherit', 'global on', 'global off', 'status', 'show', 'yes-no yes', 'global menu cancel', 'jev off', 'jev inherit', 'plan first', 'bogus']
 test('no command reply starts with the plugin name', async ($, on) => {
   stubSessionStart(on)
   const store = stubStore(on, {})
@@ -455,7 +461,7 @@ test('when the store recovers, the next turn.start loads the settings and clears
   expect(status).not.toContain('could not be loaded')
   const reads = store.reads
   await $.turn.start({ text: 'again', turnId: 't2' })
-  expect(store.reads).toBe(reads + 6)
+  expect(store.reads).toBe(reads + 7)
 
   // The error was cleared (one "loaded again" line, the second), so the same failure
   // later is a new outage and is logged again (the third).
@@ -496,15 +502,15 @@ test('/jev-auto-allow jev on changes jev and not the switch', async ($, on) => {
   const store = stubStore(on, { jev: 'off' })
   await $.session.start(start)
 
-  const reply = await $.command.run(slash('jev on'))
-  expect(reply.text).toContain('Jev classifier route set to on.')
+  const reply = await $.command.run(slash('global jev on'))
+  expect(reply.text).toContain('Jev classifier route set to on for all projects.')
   expect(store.writes).toEqual([['jev', 'on']])
   const status = (await $.command.run(slash('status'))).text
   expectSwitch(status, 'OFF')
   expectSettings(status, { ...DECIDED, jev: 'on' })
 
-  await $.command.run(slash('on'))
-  await $.command.run(slash('jev off'))
+  await $.command.run(slash('global on'))
+  await $.command.run(slash('global jev off'))
   expect(store.writes).toEqual([['jev', 'on'], ['enabled', true], ['jev', 'off']])
   const after = (await $.command.run(slash('status'))).text
   expectSwitch(after, 'ON')
@@ -512,17 +518,17 @@ test('/jev-auto-allow jev on changes jev and not the switch', async ($, on) => {
 })
 
 // The switch forms write the switch alone: the four settings stay as loaded.
-test('a toggle leaves the four settings unchanged', async ($, on) => {
+test('the switch commands leave the settings unchanged', async ($, on) => {
   stubSessionStart(on)
   const store = stubStore(on, { ...OTHER })
   await $.session.start(start)
 
   // Review of I1, item 2: the ON reply no longer claims every call is approved.
-  expect((await $.command.run(slash(''))).text).toBe(
-    'ON: permission prompts are approved automatically, except those the README lists.',
+  expect((await $.command.run(slash('global on'))).text).toBe(
+    'Switched ON for all projects. In this project: ON: permission prompts are approved automatically, except those the README lists.',
   )
-  expect((await $.command.run(slash('off'))).text).toBe('OFF: jev-auto-allow no longer answers prompts.')
-  await $.command.run(slash('on'))
+  expect((await $.command.run(slash('global off'))).text).toBe('Switched OFF for all projects. In this project: OFF: jev-auto-allow no longer answers prompts.')
+  await $.command.run(slash('global on'))
   expect(store.writes).toEqual([
     ['enabled', true],
     ['enabled', false],
@@ -543,7 +549,7 @@ test('/jev-auto-allow on during an outage stays on across failing turns whose er
   await $.session.start(start)
   expect(logged.length).toBe(1)
 
-  await $.command.run(slash('on'))
+  await $.command.run(slash('global on'))
   expectSwitch((await $.command.run(slash('status'))).text, 'ON')
   for (const n of [2, 3, 4]) {
     store.deny = `boom ${n}`
@@ -565,14 +571,14 @@ test('a refused store write answers with one line and changes nothing', async ($
 
   // WHY 'jev on': the refused value must differ from the default (Jev off since
   // 2026-11-30), or the DECIDED check below could not see it slip into state.
-  for (const args of ['on', 'jev on']) {
+  for (const args of ['global on', 'global jev on']) {
     const reply = await $.command.run(slash(args))
     expect(reply.text).toContain('could not be saved')
     expect(reply.text).toContain('read-only disk')
     expect(reply.text?.includes('\n')).toBe(false)
     expect(reply.text?.startsWith('jev-auto-allow')).toBe(false)
   }
-  // The toggle form takes the same path.
+  // A local change says so too: here the project folder cannot even be read.
   expect((await $.command.run(slash(''))).text).toContain('could not be saved')
   const status = (await $.command.run(slash('status'))).text
   expectSwitch(status, 'OFF')
@@ -703,12 +709,12 @@ test('the status line shows the mod, Jev and the plan setting, follows a change 
     await $.command.run(slash(args))
     return shown.at(-1)
   }
-  expect(await say('jev off')).toBe(undefined)
+  expect(await say('global jev off')).toBe(undefined)
   // The switch alone, before any load, has not read the plan setting.
-  expect(await say('plan first')).toBe(undefined)
-  expect(await say('on')).toBe('auto-allow ON | jev OFF | auto-plan ON')
-  expect(await say('jev on')).toBe('auto-allow ON | jev ON | auto-plan ON')
-  expect(await say('plan off')).toBe('auto-allow ON | jev ON | auto-plan OFF')
-  expect(await say('plan second')).toBe('auto-allow ON | jev ON | auto-plan ON')
-  expect(await say('off')).toBe(undefined)
+  expect(await say('global plan first')).toBe(undefined)
+  expect(await say('global on')).toBe('auto-allow ON | jev OFF | auto-plan ON')
+  expect(await say('global jev on')).toBe('auto-allow ON | jev ON | auto-plan ON')
+  expect(await say('global plan off')).toBe('auto-allow ON | jev ON | auto-plan OFF')
+  expect(await say('global plan second')).toBe('auto-allow ON | jev ON | auto-plan ON')
+  expect(await say('global off')).toBe(undefined)
 })

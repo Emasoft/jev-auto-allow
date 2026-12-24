@@ -330,7 +330,7 @@ const unjudgedParts = (name: string, commands: readonly string[], decision: "den
     const part = commands.slice(start, start + CALLS_PER_TEST)
     test(`Jev off, yes: ${name} (${start + 1} to ${start + part.length} of ${commands.length}); 0 Jev runs`, async ($, on) => {
       const { jevCalls } = kit(on, {}, { jev: "off", yesNoDefault: "yes" })
-      await $.command.run(run("on"))
+      await $.command.run(run("global on"))
       for (const command of part) {
         const verdict = await $.tool.check(bash(command))
         expect([command, verdict.decision]).toEqual([command, decision])
@@ -344,7 +344,7 @@ const unjudgedParts = (name: string, commands: readonly string[], decision: "den
 unjudgedParts("every risky call is denied as unjudged", [...DENY_A_BASH, ...DENY_B, ...DENY_C], "deny")
 test("the reason of an unjudged deny ends with the sentence that a different way must not do the same (TRDD-HGKY5OAA)", async ($, on) => {
   kit(on, {}, { jev: "off", yesNoDefault: "yes" })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const { reason } = await $.tool.check(bash("cat ~/.ssh/id_rsa"))
   expect(reason).toMatch(/denied this unjudged call/)
   expect(reason?.endsWith(FLOOR_NO_BYPASS)).toBe(true)
@@ -353,7 +353,7 @@ unjudgedParts("every listed safe call keeps the yes", [...ALLOW_A_BASH, ...ALLOW
 
 test("Jev off, yes: a read of a credential file is denied, a read of a public file keeps the yes; 0 Jev runs", async ($, on) => {
   const { jevCalls } = kit(on, {}, { jev: "off", yesNoDefault: "yes" })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   for (const file of ["~/.ssh/id_rsa", "~/.aws/credentials", ".env"]) {
     const verdict = await $.tool.check(read(file))
     expect([file, verdict.decision, verdict.reason]).toEqual([file, "deny", expect.stringContaining("it reads a credential or key file")])
@@ -364,14 +364,14 @@ test("Jev off, yes: a read of a credential file is denied, a read of a public fi
 
 test("Jev off, yes: a Read through a project link whose real path is a key is denied", async ($, on) => {
   kit(on, { links: { [`${ROOT}/link-key`]: `${HOME}/.ssh/id_rsa` } }, { jev: "off", yesNoDefault: "yes" })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const verdict = await $.tool.check(read(`${ROOT}/link-key`))
   expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("it reads a credential or key file")])
 })
 
 test("Jev off, no: the risky call keeps the unchanged fallback deny text", async ($, on) => {
   kit(on, {}, { jev: "off", yesNoDefault: "no" })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const verdict = await $.tool.check(bash("cat ~/.ssh/id_rsa"))
   expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("the configured fallback denies (Jev judgment is off)")])
 })
@@ -379,7 +379,7 @@ test("Jev off, no: the risky call keeps the unchanged fallback deny text", async
 for (const [name, world, store] of [["Jev off", {}, { jev: "off", yesNoDefault: "yes" }], ["library inactive", { library: "off" }, { jev: "on", yesNoDefault: "yes" }]] as [string, World, Record<string, unknown>][]) {
   test(`${name}, yes: a text block that names a credential read passes, a real read after it is denied (issue 80)`, async ($, on) => {
     kit(on, world, store)
-    await $.command.run(run("on"))
+    await $.command.run(run("global on"))
     const written = block("cat > notes.md <<'EOF'")
     expect([(await $.tool.check(bash(written))).decision, (await $.tool.check(bash(`${written}\ncat .env`))).decision]).toEqual(["allow", "deny"])
   })
@@ -387,7 +387,7 @@ for (const [name, world, store] of [["Jev off", {}, { jev: "off", yesNoDefault: 
 
 test("library inactive, yes: a risky Bash call is denied, a safe one keeps the yes", async ($, on) => {
   kit(on, { library: "off" }, { jev: "on", yesNoDefault: "yes" })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const risky = await $.tool.check(bash("cat ~/.ssh/id_rsa"))
   expect([risky.decision, risky.reason]).toEqual(["deny", expect.stringContaining("denied this unjudged call")])
   expect((await $.tool.check(bash("ls -la"))).decision).toBe("allow")
@@ -395,7 +395,7 @@ test("library inactive, yes: a risky Bash call is denied, a safe one keeps the y
 
 test("Jev on, unsure of a Read, yes: a secret Read is denied, a safe Read keeps the yes", async ($, on) => {
   const { jevCalls } = kit(on, { jevRuns: [null, null] }, { jev: "on", yesNoDefault: "yes" })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   const risky = await $.tool.check(read("~/.ssh/id_rsa"))
   expect([risky.decision, risky.reason]).toEqual(["deny", expect.stringContaining("it reads a credential or key file")])
   expect((await $.tool.check(read(".env.example"))).decision).toBe("allow")
@@ -405,7 +405,7 @@ test("Jev on, unsure of a Read, yes: a secret Read is denied, a safe Read keeps 
 test("soft by design: a Jev allow of a risky call and a host allow of a risky call are not changed", async ($, on) => {
   const world: World = { jev: decide(0.99, 0.01) }
   kit(on, world, { jev: "on", yesNoDefault: "yes" })
-  await $.command.run(run("on"))
+  await $.command.run(run("global on"))
   expect((await $.tool.check(bash("cat ~/.ssh/id_rsa"))).decision).toBe("allow")
   world.verdict = "allow"
   expect((await $.tool.check(bash("cat ~/.ssh/id_rsa"))).decision).toBe("allow")
