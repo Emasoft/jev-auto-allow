@@ -2949,7 +2949,7 @@ export function parseJanitorCall(rawCommand: string, home: string): string | nul
   const command = rawCommand.replace(/;[ \t]*echo[ \t]+"[A-Za-z0-9 _.:=-]{1,60}\$\?"[ \t]*$/, "")
   const words = plainWords(command)
   if (data === null || cache === null || words === null) return null
-  const i = afterUvRun(words)
+  const i = scriptIndex(words)
   if (i === null) return null
   const script = words[i]
   if (script === undefined || hasDotComponent(script) || words.slice(i + 1).some((word) => hasDotComponent(word))) return null
@@ -2959,6 +2959,12 @@ export function parseJanitorCall(rawCommand: string, home: string): string | nul
   // A script of the cache tree must sit in a semver folder: a lookalike folder is an ordinary command.
   if (script.startsWith(cache + "/") && SEMVER.test(script.slice(cache.length + 1).split("/")[0] ?? "")) return script
   return null
+}
+
+// Where the script stands in a janitor call: first, behind `uv run [--script] [--quiet]`, or behind `python3 [-I]` (issue 12). WHY one function for parseJanitorCall and parseSafeDelete: a form that only the first one knew would let a safe-delete call past the deletion policy. WHY no uv run behind python3: python3 uv runs a file named uv in the working folder.
+function scriptIndex(words: readonly string[]): number | null {
+  if (words[0] === "python3") return words[1] === "-I" ? 2 : 1
+  return afterUvRun(words)
 }
 
 // Skips an optional `uv run [--script] [--quiet]` prefix (each flag at most once). Returns the index of the first word after it, or null when the prefix is malformed.
@@ -3392,13 +3398,13 @@ function safeDeleteArguments(words: readonly string[]): { operands: string[]; mo
 }
 const SAFE_DELETE_OPERANDS_MAX = 64
 
-// F: the recognised safe-delete call, by text only: optional `uv run [--script] [--quiet]`, the script under the janitor tree of this home with a semver folder, an optional --, then one or more operands. register.tsx then checks that the script is a regular file, not a link, whose real path stays in the tree.
+// F: the recognised safe-delete call, by text only: optional `uv run [--script] [--quiet]` or `python3 [-I]`, the script under the janitor tree of this home with a semver folder, an optional --, then one or more operands. register.tsx then checks that the script is a regular file, not a link, whose real path stays in the tree.
 // anyScript: accept ANY script named safe_delete.py (version ""). WHY: a lookalike (another marketplace, a copy, a link) is not the recognised call, but its operands are still what it removes, so register.tsx checks them as ordinary removal targets (3c denies project ones).
 export function parseSafeDelete(command: string, home: string, anyScript = false): SafeDeleteCall | null {
   const tree = janitorTree(home)
   const words = plainWords(command)
   if (words === null || (tree === null && !anyScript)) return null
-  const i = afterUvRun(words)
+  const i = scriptIndex(words)
   if (i === null) return null
   const script = words[i]
   if (script === undefined) return null
@@ -3421,7 +3427,7 @@ export function parseSafeDelete(command: string, home: string, anyScript = false
 export function unreadSafeDelete(command: string, home: string, anyScript = false): boolean {
   const words = plainWords(command)
   const tree = janitorTree(home)
-  const i = words === null ? null : afterUvRun(words)
+  const i = words === null ? null : scriptIndex(words)
   if (words === null || i === null) return false
   const script = words[i] ?? ""
   if (!(script === "safe_delete.py" ? anyScript : script.endsWith("/safe_delete.py") && (anyScript || (tree !== null && script.startsWith(tree + "/"))))) return false

@@ -4,7 +4,8 @@
 Work on the code
   stage                        make a scratch copy of the mod and print its path
   test [FILE...]               run all tests, or the named test files, in an isolated copy
-  land DIR -m MSG              if the tests of scratch DIR pass: copy it back, commit, port it into the installed copy
+  validate [DIR]               run the release validator and the CI preflight on HEAD with the files of scratch DIR laid over it
+  land DIR -m MSG              if the tests of scratch DIR pass: commit it with the hooks, port it into the installed copy
   cache-sync BASE [REV]        port the hooks changes BASE..REV into the installed copy, only if no new test fails
 
 Find out why something was blocked
@@ -59,9 +60,9 @@ def exe(name):
     return found
 
 
-def git(*words, repo=None):
+def git(*words, repo=None, timeout=None):
     # WHY repo=None and not repo=REPO: a default is fixed when the function is made, so a test that points REPO at a temp repository would still run the git calls of land in this one.
-    return subprocess.run([exe("git"), "-C", str(repo or REPO), *words], capture_output=True, text=True, check=True).stdout
+    return subprocess.run([exe("git"), "-C", str(repo or REPO), *words], capture_output=True, text=True, check=True, timeout=timeout).stdout
 
 
 def check_test_names(tests, only):
@@ -190,59 +191,79 @@ def changed_files(staged, only=()):
     return changed
 
 
-def put_file(dest, data):
-    """Write through a new file beside it, so an interruption never leaves half a file."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
-    part = dest.with_name(dest.name + ".moddev-part")
-    part.write_bytes(data)
-    if dest.exists():
-        shutil.copymode(dest, part)
-    os.replace(part, dest)
-
-
 def commit_files(staged, names, message):
-    """Copy the named files into the repository and commit them with its hooks; without a commit the repository is left as it was.
+    """Commit the named files with the hooks of the repository, in a worktree of their own, then move the branch to that commit.
 
-    WHY the old bytes and not git restore (TRDD-3B9AVDVS, issue 78): land starts only when hooks/ and tests/ are clean, so
-    these bytes are what HEAD holds, and the staged copy keeps the new ones: nothing can be lost, and no git command that
-    the safety guard asks about is run. WHY nothing may stay behind: the auto-commit plugin commits what is left at the
-    end of a turn with the hooks of the repository turned off, so a refused copy would get past the commit check.
-    WHY an index of its own: the index of the repository is then untouched until the commit exists.
+    The hooks scan for secrets there; the bug scan is bug_scan above.
+
+    WHY a worktree (2026-12-24): the commit check takes minutes. While the files stood in the folder of the
+    repository that long, an automatic checkpoint committed them under a message without a reason, and a commit of someone
+    else made git refuse this one. Now the folder holds the old files until the checked commit exists.
+    WHY nothing may stay behind: two tools commit what is left at the end of a turn, the janitor (with the hooks of the
+    repository) and the autocommit plugin (without them, by its README), so a refused copy would get past the commit
+    check (TRDD-3B9AVDVS, issue 78).
     """
-    old = {name: (REPO / name).read_bytes() if (REPO / name).is_file() else None for name in names}
-    index = Path(git("rev-parse", "--absolute-git-dir").strip()) / "moddev-land.index"
+    place = REPO / "reports_dev" / "moddev" / "land-tree"
+    base = git("rev-parse", "HEAD").strip()
+    # WHY the commit the copy was staged from and not base: the tests take minutes too, and a commit made meanwhile would be reverted by this copy.
+    staged_from = (staged / ".moddev-base").read_text(encoding="utf-8").strip()
+
+    def in_place(*words):
+        return subprocess.run([exe("git"), "-C", str(place), *words], capture_output=True, text=True)
+
+    def moved_code(now):
+        """A refusal when a file that the tests of the mod load was committed since the copy was staged, else None."""
+        other = git("diff", "--name-only", staged_from, now, "--", "hooks", "tests", "types", ".claude-plugin/plugin.json").strip()
+        # WHY also for a file that this landing does not touch: the tests did not run on the two changes together.
+        return subprocess.CompletedProcess([], 1, "", "these files were committed meanwhile; stage again:\n" + other) if other else None
+
+    def drop():
+        # WHY no "worktree prune": it would also drop the records of other worktrees whose folder is gone, and those are not ours.
+        subprocess.run([exe("git"), "-C", str(REPO), "worktree", "remove", "--force", str(place)], capture_output=True)
+
     # A stop of the command (TERM) must run the clean-up below, as Ctrl-C does.
     before = signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))
-    done = None
     try:
+        drop()  # one that a killed run left behind
+        done = moved_code(base)
+        if done:
+            return done
+        # -f only for the record of this very folder, when a killed run left the record and somebody removed the folder.
+        git("worktree", "add", "-q", "-f", "--detach", str(place), base)
         for name in names:
-            put_file(REPO / name, (staged / name).read_bytes())
-            print("copied " + name)
-        env = dict(os.environ, GIT_INDEX_FILE=str(index))
-        subprocess.run([exe("git"), "-C", str(REPO), "read-tree", "HEAD"], check=True, env=env)
-        subprocess.run([exe("git"), "-C", str(REPO), "add", "--", *names], check=True, env=env)
-        done = subprocess.run([exe("git"), "-C", str(REPO), "commit", "-q", "-m", message, "--", *names], capture_output=True, text=True, env=env)
+            dest = place / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes((staged / name).read_bytes())
+        in_place("add", "--", *names)
+        print("committing {} in a worktree of its own; the check takes a while".format(", ".join(names)), flush=True)
+        done = in_place("commit", "-q", "-m", message, "--", *names)
+        if done.returncode:
+            return done
+        mine = in_place("rev-parse", "HEAD").stdout.strip()
+        # Three tries: someone else can commit again in the moment between the two commands.
+        for _ in range(3):
+            now = git("rev-parse", "HEAD").strip()
+            if now != base:
+                done = moved_code(now)
+                if done:
+                    return done
+                # The files are the ones just checked. Git runs no pre-commit hook for this step, and the tests did not run on the two commits together; moved_code has made sure that the other one holds no file that the tests load.
+                in_place("checkout", "-q", "--detach", now)
+                done = in_place("cherry-pick", mine)
+                if done.returncode:
+                    return done
+            done = subprocess.run([exe("git"), "-C", str(REPO), "merge", "-q", "--ff-only", in_place("rev-parse", "HEAD").stdout.strip()], capture_output=True, text=True)
+            if done.returncode == 0:
+                return done
+            if git("rev-parse", "HEAD").strip() == now:
+                return done
+        return done
     finally:
         signal.signal(signal.SIGTERM, before)
-        index.unlink(missing_ok=True)
-        # WHY not "HEAD moved": someone else can commit while the check of this commit runs and refuses it.
+        drop()
+        # WHY read from HEAD and not remembered: a stop can arrive after the branch has moved and before this command knows it.
         in_head = all(subprocess.run([exe("git"), "-C", str(REPO), "show", "HEAD:" + name], capture_output=True).stdout == (staged / name).read_bytes() for name in names)
-        if in_head:
-            git("add", "--", *names)
-            if done is None or done.returncode:
-                print("HEAD already holds these files, but not through this command: " + git("log", "--oneline", "-1").strip())
-        else:
-            for name, data in old.items():
-                dest = REPO / name
-                # Only a file that still is the copy made above; one that someone changed in the meantime is theirs.
-                if not dest.is_file() or dest.read_bytes() != (staged / name).read_bytes():
-                    continue
-                if data is None:
-                    dest.unlink()
-                else:
-                    put_file(dest, data)
-            print("no commit was made; the repository is as it was, and {} still holds the files".format(staged))
-    return done
+        print("HEAD holds the files: " + git("log", "--oneline", "-1").strip() if in_head else "no commit was made; the repository is as it was, and {} still holds the files".format(staged))
 
 
 def lint_staged(staged):
@@ -258,6 +279,46 @@ def lint_staged(staged):
     done = subprocess.run([lint, "-D", "no-unused-vars", "-D", "no-useless-escape", "--quiet", str(staged / "hooks"), str(staged / "tests")], capture_output=True, text=True)
     if done.returncode:
         sys.exit("unused names or useless escapes, which the release validator refuses; nothing copied:\n" + done.stdout + done.stderr)
+
+
+# The limit of the commit check for the same scan.
+BUG_SCAN_S = 900
+# The kinds of code given to the scanner, and the kinds that hold no code. Tried on 2026-12-25 with a file of each kind that holds an eval: all six were stopped. WHY every other kind stops a landing: a shell script without an ending is counted as scanned, but the same dangerous line is missed there.
+SCANNED = (".ts", ".tsx", ".js", ".mjs", ".py", ".sh")
+NO_CODE = (".md", ".json", ".txt", ".tsv")
+
+
+def bug_scan(staged, names):
+    """Stop before the commit when the bug scanner (ubs) finds something critical in the files that land.
+
+    WHY here (2026-12-25): the commit check of the repository skips this scan in a worktree, because a scan started there can
+    spoil the shared cache of the scanner; a file with seven critical findings was committed there in a trial. So the scan is
+    started from the main checkout and is given the files of the copy.
+    WHY the count: the scanner leaves out what its ignore file names, reports_dev for one, and a scan of nothing ends well.
+    """
+    unknown = [name for name in names if not name.endswith(SCANNED + NO_CODE)]
+    if unknown:
+        sys.exit("the bug scanner does not check this kind of file; nothing committed:\n" + "\n".join(unknown))
+    files = [str(staged / name) for name in names if name.endswith(SCANNED)]
+    if not files:
+        return
+    if any("," in name for name in files):
+        sys.exit("the bug scanner takes a list with commas, and a path here holds one; nothing committed:\n" + "\n".join(files))
+    # No GIT_ names of a surrounding hook, and no UBS_ settings from outside: some of them change where the scanner fetches its modules.
+    env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "UBS_"))}
+    env.update({"UBS_NO_AUTO_UPDATE": "1", "NO_COLOR": "1"})
+    print("scanning {} files for bugs; this takes a while".format(len(files)), flush=True)
+    try:
+        done = subprocess.run([exe("ubs"), "--files", ",".join(files), "--format=text"], cwd=REPO, env=env, capture_output=True, text=True, errors="replace", timeout=BUG_SCAN_S)
+    except subprocess.TimeoutExpired:
+        sys.exit("the bug scan did not end within {} s; nothing committed".format(BUG_SCAN_S))
+    said = done.stdout + done.stderr
+    seen = re.findall(r"(?m)^Files: (\d+)\s*$", said)
+    if done.returncode:
+        sys.exit("the bug scan found something critical or could not finish (exit {}); nothing committed:\n{}".format(done.returncode, "\n".join(line for line in said.splitlines() if line.startswith("[critical]")) or said))
+    if not seen or int(seen[-1]) != len(files):
+        sys.exit("the bug scanner looked at {} of {} files; nothing committed:\n{}".format(seen[-1] if seen else "an unknown number", len(files), "\n".join(files)))
+    print("bug scan passed: " + ", ".join(line for line in said.splitlines() if re.match(r"(?:Files|Critical|Warning): \d+\s*$", line)))
 
 
 def spell_check(root, names, stopped):
@@ -318,12 +379,14 @@ def cmd_land(args):
     if not changed:
         print("nothing to land")
         return 0
+    bug_scan(staged, changed)
     done = commit_files(staged, changed, args.message)
     if done.returncode:
         print(done.stdout + done.stderr)
         print("the commit was refused")
         return 1
     print(git("log", "--oneline", "-1").strip())
+    print("not checked here: the release validator; run moddev.py validate before a release")
     if args.no_cache or not any(name.startswith("hooks/") for name in changed):
         return 0
     return sync_cache("HEAD~1", "HEAD", args.cache)
@@ -500,7 +563,7 @@ def cmd_blockers(args):
 def cmd_check(args):
     args.files, args.no_judge = [], False
     tests = cmd_test(args)
-    own = max(subprocess.run([sys.executable, str(REPO / "tests" / name)]).returncode for name in ("moddev-denials.test.py", "moddev-release.test.py", "moddev-sync.test.py"))
+    own = max(subprocess.run([sys.executable, str(REPO / "tests" / name)]).returncode for name in ("moddev-denials.test.py", "moddev-release.test.py", "moddev-sync.test.py", "moddev-validate.test.py", "moddev-land.test.py"))
     return cmd_blockers(args) or tests or own
 
 
@@ -579,6 +642,10 @@ CALM_CHECKS = 10
 CHECK_EVERY_S = 30
 CALM_RUNS = 5
 CALM_HOURS = 9
+# How long one look for uncommitted files may take in the wait. WHY a limit: on 2026-12-25 calls hung for about 16 minutes, cause unknown. A call that the system cannot end still holds the wait.
+LOOK_S = 300
+# After so many failed or slow looks in a row the wait ends. WHY: a git that stays broken or slow would else be found only at the end of the wait, hours later. With the calm counted again after each, the sixth comes 25 minutes after the first, or later.
+UNSURE_LOOKS = 6
 CUT_SHORT = "the file ran to its end"
 
 
@@ -615,18 +682,18 @@ def speed_test_names(folder):
     return names
 
 
-def uncommitted(repo):
-    return git("status", "--porcelain", "--untracked-files=no", repo=repo).strip()
+def uncommitted(repo, timeout=None):
+    return git("status", "--porcelain", "--untracked-files=no", repo=repo, timeout=timeout).strip()
 
 
-def wait_for_calm(limit, end, quiet_limit=0, patience=0, load=None, sleep=time.sleep, clock=time.time, dirty=lambda: uncommitted(REPO)):
-    """True once the load was under limit (over 5 minutes: under a tenth more) for CALM_CHECKS looks in a row and nothing is uncommitted; False at the end time.
+def wait_for_calm(limit, end, quiet_limit=0, patience=0, load=None, sleep=time.sleep, clock=time.time, dirty=lambda: uncommitted(REPO, timeout=LOOK_S)):
+    """True once the load was under limit (over 5 minutes: under a tenth more) for CALM_CHECKS looks in a row and nothing is uncommitted; False at the end time. Ends the program when git fails or is slow UNSURE_LOOKS times in a row.
 
     After patience seconds a quiet moment under quiet_limit counts as well (see QUIET_LOAD_PER_CORE)."""
     # WHY looked up here: Windows has no getloadavg, and the other commands must still load there.
     load = load or os.getloadavg
-    calm = looks = 0
-    lowest, began = float("inf"), clock()
+    calm = looks = unsure = 0
+    lowest, began, told = float("inf"), clock(), ""
     while (now := clock()) < end:
         one, five = load()[:2]
         lowest = min(lowest, five)
@@ -634,10 +701,25 @@ def wait_for_calm(limit, end, quiet_limit=0, patience=0, load=None, sleep=time.s
         calm = calm + 1 if (one < limit and five < limit * 1.1) or is_quiet else 0
         if calm >= CALM_CHECKS:
             # WHY wait and not stop: an edit in progress is committed sooner or later, and the release exports the last commit.
-            if not dirty():
+            # WHY a failed look is made again: one interrupted git call ended a wait of four hours just when the machine got calm (issue 118). It never counts as clean.
+            asked = clock()
+            try:
+                why, is_unsure = "the repository has uncommitted changes" if dirty() else "", False
+            except (OSError, subprocess.SubprocessError, SystemExit) as error:  # SystemExit: exe() found no git
+                why, is_unsure = "git could not look for uncommitted changes ({})".format(error.stderr.strip() if isinstance(error, subprocess.CalledProcessError) and error.stderr else error), True
+            # WHY the calm is counted again after a failed or a long look: it was measured before the look, and processes that hang make a machine seem calm.
+            if clock() - asked > CHECK_EVERY_S:
+                why, is_unsure = why or "the look for uncommitted changes took too long, counting the calm again", True
+            unsure = unsure + 1 if is_unsure else 0
+            if unsure >= UNSURE_LOOKS:
+                sys.exit("gave up after {} failed or slow looks in a row: {}".format(unsure, why))
+            if is_unsure:
+                calm = 0
+            if not why:
                 return True
-            if (calm - CALM_CHECKS) % 40 == 0:
-                print("{} the repository has uncommitted changes, waiting".format(time.strftime("%H:%M:%S")), flush=True)
+            if is_unsure or why != told or (calm - CALM_CHECKS) % 40 == 0:
+                print("{} {}, waiting".format(time.strftime("%H:%M:%S"), why), flush=True)
+            told = why
         if looks % 40 == 0:
             print("{} waiting for a load under {:.0f}{}, now {:.0f} and {:.0f} over 5 minutes".format(time.strftime("%H:%M:%S"), limit, " or a quiet moment under {:.0f}".format(quiet_limit) if now - began >= patience and quiet_limit else "", one, five), flush=True)
         looks += 1
@@ -646,7 +728,7 @@ def wait_for_calm(limit, end, quiet_limit=0, patience=0, load=None, sleep=time.s
 
 
 def release_when_calm(args):
-    """Exit code 0: done; 1: a check before the gates stopped it (the clone is not set up or not clean, a spelling finding); 2: a failure that is not slowness, for a person or an agent to look at; 3: gave up.
+    """Exit code 0: done; 1: a check before the gates stopped it (the clone is not set up or not clean, a spelling finding, git fails or is slow again and again); 2: a failure that is not slowness, for a person or an agent to look at; 3: gave up.
 
     WHY another run may follow a failed push: publish.py deletes or moves a leftover version tag only when the remote says it was never pushed, and stops otherwise. It worked twice (2026-12-20, 2026-12-22), with a newer commit each time; for the same commit this is read from the code only."""
     limit = args.load_limit or CALM_LOAD_PER_CORE * (os.cpu_count() or 1)
@@ -726,6 +808,56 @@ def release_once(args):
     return done.returncode, log
 
 
+def validator_source():
+    """The pinned address of the release validator. WHY read from publish.py: a pin of its own here would stay behind, and then this check would not be the one that blocks a release."""
+    found = set(re.findall(r"git\+https://github\.com/Emasoft/claude-plugins-validation@v[\d.]+", (REPO / "scripts" / "publish.py").read_text(encoding="utf-8")))
+    if len(found) != 1:
+        sys.exit("publish.py names {} versions of the validator, expected one".format(len(found)))
+    return found.pop()
+
+
+def cmd_validate(args):
+    """The two checks of a release that need no tests, on a throwaway export. WHY: land does not run them, and on 2026-12-24 a landed commit held four findings that would have stopped the release."""
+    clone = Path(args.clone).resolve()
+    if not (clone / ".git").is_dir():
+        sys.exit("no release clone at {}; its workflows and changelog are part of what is checked; pass --clone DIR".format(clone))
+    source = validator_source()
+    place = Path(tempfile.mkdtemp(prefix="moddev-validate.")).resolve()
+    try:
+        # The clone first and the source over it, as a release does.
+        for repo, words in ((clone, []), (REPO, ["--", ".", *(":(exclude)" + name for name in NOT_EXPORTED)])):
+            tar = subprocess.run([exe("git"), "-C", str(repo), "archive", "--format=tar", "HEAD", *words], capture_output=True, check=True).stdout
+            subprocess.run([exe("tar"), "-x", "-C", str(place)], input=tar, check=True)
+        for name in ("hooks", "tests", "scripts", "README.md"):
+            laid = Path(args.staged) / name if args.staged else None
+            if laid and laid.is_dir():
+                shutil.copytree(laid, place / name, dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
+            elif laid and laid.is_file():
+                shutil.copy2(laid, place / name)
+        as_nobody = ("-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "core.hooksPath=" + os.devnull, "-c", "commit.gpgsign=false")
+        for words in (("init", "-q"), ("add", "."), (*as_nobody, "commit", "-q", "-m", "export")):
+            git(*words, repo=place)
+
+        def start(*words):
+            return subprocess.Popen([exe("uvx"), "--from", source, "--with", "pyyaml", "cpv-remote-validate", *words], cwd=place, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+
+        # Both at once: each takes about a minute on a busy machine.
+        runs = [("validator", start("plugin", ".", "--strict")), ("preflight", start("ci-preflight", "."))]
+        folder = REPO / "reports_dev" / "moddev"
+        folder.mkdir(parents=True, exist_ok=True)
+        bad = 0
+        for name, run in runs:
+            said = run.communicate()[0]
+            log = folder / "validate-{}.log".format(name)
+            log.write_text(said, encoding="utf-8")
+            bad |= run.returncode != 0
+            print("{}: exit {}, full output: {}".format(name, run.returncode, log))
+            print("\n".join("  " + line for line in said.splitlines() if re.match(r"\s*(?:SUMMARY|VERDICT|\[(?:CRITICAL|MAJOR|MINOR|NIT)\]|✗)", line)))
+        return int(bad)
+    finally:
+        shutil.rmtree(place, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--dir", type=Path, default=REPO, help="mod folder to work on (default: this repository)")
@@ -762,6 +894,9 @@ def main():
     p.add_argument("kind", choices=["allow", "rule-deny", "judge-deny"])
     p.add_argument("text")
     add("blockers", cmd_blockers).add_argument("--no-judge", action="store_true")
+    p = add("validate", cmd_validate)
+    p.add_argument("staged", nargs="?")
+    p.add_argument("--clone", default=str(REPO / "reports_dev" / "publish" / "jev-auto-allow"))
     p = add("release", cmd_release)
     p.add_argument("--publish", action="store_true")
     p.add_argument("--bump", choices=("patch", "minor", "major"), help="with --publish, force this version bump instead of publish.py's auto-detection")

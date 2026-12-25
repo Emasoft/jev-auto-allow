@@ -1184,6 +1184,44 @@ for (const jev of ["off", "on"] as const) test(`issue 115: every plain safe-dele
   expect(refusal.reason).toContain("at most 64 paths")
 })
 
+test("janitor rule: the forms reported on issue 12 are allowed and Jev is never asked", async ($, on) => {
+  const [reload, arm] = ["reload_trigger", "arm_prepare"].map((name) => `${TREE}/3.13.4/scripts/${name}.py`) as [string, string]
+  const world: World = { root: "/repo-janitor", git: "repo", jev: unsure, stats: { [STUB]: regular(STUB), [reload]: regular(reload), [arm]: regular(arm) } }
+  const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })
+  await $.command.run(run("global on"))
+  const ask = async (command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
+  for (const command of [`uv run ${STUB}`, `uv run --script --quiet ${STUB}`, `python3 ${STUB}`, `python3 -I ${STUB}`, `uv run --script --quiet "${reload}"`, `uv run --script --quiet "${arm}"`]) expect([command, await ask(command)]).toEqual([command, "allow"])
+  expect(jevCalls(calls)).toEqual([])
+})
+
+// WHY both settings: with Jev off and the default yes, and with a confident Jev, everything that no rule stops is allowed, so a deny here can only come from the deletion policy.
+for (const jev of ["off", "on"] as const) test(`safe-delete behind python3 gets the deletion policy like the bare call, Jev ${jev}`, async ($, on) => {
+  const root = "/repo-python"
+  kit(on, { root, git: "repo", versions: ["3.11.1"], jev: decide(0.99, 0.01) }, { jev, yesNoDefault: "yes" })
+  await $.command.run(run("global on"))
+  const wanted = { [`${root}/src/a.ts`]: "allow", [`${root}/.git/config`]: "deny", [`${HOME}/notes.txt`]: "deny" }
+  for (const prefix of ["", "python3 ", "python3 -I "]) for (const [target, want] of Object.entries(wanted)) {
+    const command = `${prefix}"${script("3.11.1")}" -- ${target}`
+    expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, want])
+  }
+  for (const args of [`--force ${root}/src/a.ts`, Array.from({ length: 65 }, (_, n) => `${root}/src/f${n}`).join(" "), `${root}/src/a.ts -- ${root}/.git/config`, `-- ${root}/src/../.git/config`]) for (const after of ["", "; ls"]) {
+    const command = `python3 "${script("3.11.1")}" ${args}${after}`
+    expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, "deny"])
+  }
+  const copy = `python3 /elsewhere/safe_delete.py -- ${root}/src/a.ts`
+  expect([copy, (await $.tool.check(bash(copy))).decision]).toEqual([copy, "deny"])
+})
+
+test("safe-delete behind python3 commits a tracked file first", async ($, on) => {
+  const root = "/repo-python-saved"
+  const { calls, ran } = kit(on, { root, git: "repo", versions: ["3.11.1"], tracked: [`${root}/src/a.ts`], committed: { "src/a.ts": { entries: entry("src/a.ts") } }, staged: true, snapshot: true }, { jev: "off", yesNoDefault: "no" })
+  await $.command.run(run("global on"))
+  const command = `python3 "${script("3.11.1")}" -- ${root}/src/a.ts`
+  await $.tool.call({ tool: "Bash", command })
+  expect(ran).toEqual([command])
+  expect(calls.filter((call) => call.argv[0] === "git" && ["add", "commit"].includes(gitSub(call)[0] ?? "")).map((call) => gitSub(call)[0])).toEqual(["add", "commit"])
+})
+
 test("janitor rule: a link, a folder, a real path outside the folder or a missing file is judged like any command", async ($, on) => {
   const world: World = { root: "/repo-janitor", git: "repo", jev: unsure }
   const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })

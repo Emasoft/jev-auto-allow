@@ -18,10 +18,6 @@
   ],
   "types": "./types/index.d.ts",
   "network": {
-    "hosts": [
-      "api.github.com",
-      "github.com",
-      "release-assets.githubusercontent.com"
-    ]
+    "hosts": ["api.github.com", "github.com", "release-assets.githubusercontent.com"]
   }
 }

@@ -23,7 +23,7 @@ function kit(on: On, change: object = {}, saved: Record<string, unknown> = { ena
     // Other entries of the install record.
     others: {} as Record<string, unknown>,
     root: `${PLUGINS}/cache/emasoft-plugins/jev-auto-allow/0.3.9`,
-    broken: false, onDisk: true, refuse: null as string | null, asked: null as string | null,
+    broken: false, noManifest: false, onDisk: true, refuse: null as string | null, asked: null as string | null,
     status: "idle" as "idle" | "busy", agents: [] as Agent[], draft: "",
     env: {} as Record<string, string>,
     ...change,
@@ -74,7 +74,7 @@ function kit(on: On, change: object = {}, saved: Record<string, unknown> = { ena
       return { value: JSON.stringify({ version: 2, plugins: { ...world.others, [ID]: own } }) }
     }
     if (e.path === `${PLUGINS}/marketplaces/emasoft-plugins/.claude-plugin/marketplace.json`) return { value: JSON.stringify({ plugins: [{ name: "another-plugin", version: "9.0.0" }, { name: "jev-auto-allow", version: world.offered }] }) }
-    if (e.path.endsWith("/.claude-plugin/plugin.json")) return { value: JSON.stringify({ name: "jev-auto-allow", version: world.running }) }
+    if (e.path.endsWith("/.claude-plugin/plugin.json") && !world.noManifest) return { value: JSON.stringify({ name: "jev-auto-allow", version: world.running }) }
     return { deny: "no such file" }
   })
   on("process.run", async (_$, e) => {
@@ -360,4 +360,40 @@ test("an update that installs nothing is tried once an hour and logged once, and
   expect(kept.runs).toEqual([UPDATE, UPDATE])
   expect(kept.reloads).toEqual([])
   expect(kept.logs).toEqual([`could not update itself from 0.3.9 to 0.4.0 (claude exited with 1); to do it by hand: claude plugin update ${ID}`])
+})
+
+const statusOf = async ($: { command: { run: (call: never) => Promise<{ text?: string }> } }) =>
+  (await $.command.run({ command: "jev-auto-allow", args: "status", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 120 } } as never)).text?.split("\n").filter((line) => line.startsWith("version:"))
+
+test("the status names the running version, and a newer installed one with the way to load it", async ($, on) => {
+  const { world } = kit(on)
+  resetAutoReload()
+  expect(await statusOf($ as never)).toEqual(["version: 0.3.9"])
+  world.installed = "0.3.10"
+  expect(await statusOf($ as never)).toEqual([expect.stringMatching(/^version: 0\.3\.9; 0\.3\.10 is installed, and \/reload-plugins --force loads it \(.*full price\)$/)])
+  // An older installed copy, or none, is no reason to reload.
+  world.installed = "0.3.8"
+  expect(await statusOf($ as never)).toEqual(["version: 0.3.9"])
+  world.installed = null
+  expect(await statusOf($ as never)).toEqual(["version: 0.3.9"])
+})
+
+test("the status of a copy loaded from another folder names its version and never a reload", async ($, on) => {
+  const { world } = kit(on, { root: "/work/jev-auto-allow", installed: "0.3.10" })
+  resetAutoReload()
+  await $.session.start(start)
+  // The files of that folder change while the session runs: the loaded code is still the old one.
+  world.running = "0.4.0"
+  expect(await statusOf($ as never)).toEqual(["version: 0.3.9"])
+})
+
+test("a version that cannot be read is unknown, and the rest of the status still comes; a damaged install record hides nothing", async ($, on) => {
+  const { world } = kit(on, { noManifest: true })
+  resetAutoReload()
+  const { text } = await $.command.run({ command: "jev-auto-allow", args: "status", origin: { kind: "composer" }, presentation: { isFullscreen: false, columns: 120 } })
+  expect(text?.split("\n")).toEqual(expect.arrayContaining([expect.stringContaining("yes/no questions default answer"), "version: unknown"]))
+  world.noManifest = false
+  world.broken = true
+  resetAutoReload()
+  expect(await statusOf($ as never)).toEqual(["version: 0.3.9"])
 })

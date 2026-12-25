@@ -28,6 +28,8 @@ const reloadedForAtom = atom({ plugin: "jev-auto-allow", key: "reloadedFor" } as
 type RunningCopy = { version: string; plugins: string }
 // Read once: the folder of a version does not change, and Claude Code removes it 14 days after an update, while this session may still run from it. null: not an installed copy; undefined: not read yet.
 let running: RunningCopy | null | undefined
+// The version read when this copy was loaded; null: it could not be read. WHY at the start: the files of a copy loaded from a folder can change while it runs.
+let loaded: Promise<string | null> | undefined
 let checking = false
 // Whether the person stopped the last main turn. WHY it matters: after a Stop the engine refuses the commands of a mod until the next input of the person, and the one attempt for a version would be lost.
 let stopped = false
@@ -39,6 +41,7 @@ let heldFor: string | null = null
 
 export function resetAutoReload(): void {
   running = undefined
+  loaded = undefined
   checking = false
   stopped = false
   afterTurn = null
@@ -48,6 +51,7 @@ export function resetAutoReload(): void {
 
 // The slow check of an idle session. WHY isOn is handed in: the switch lives in register.tsx, which imports this file.
 export function startAutoReload($: EngineInterface, isOn: () => Promise<boolean>): void {
+  loaded ??= ownVersion($).catch(() => null)
   try {
     $.clock.every(CHECK_EVERY_MS, () => void check($, isOn))
   } catch {
@@ -92,8 +96,30 @@ async function readRunningCopy($: EngineInterface): Promise<RunningCopy | null> 
   const { realPath } = await $.fs.stat($.plugin.root, { resolve: true })
   const plugins = INSTALLED_ROOT.exec(realPath ?? "")?.[1]
   if (plugins === undefined) return null
+  const version = await ownVersion($)
+  return version === null ? null : { version, plugins }
+}
+
+// The version in the plugin.json of the copy this code was loaded from.
+async function ownVersion($: EngineInterface): Promise<string | null> {
   const { version } = JSON.parse(await $.fs.read(`${$.plugin.root}/.claude-plugin/plugin.json`)) as { version?: unknown }
-  return typeof version === "string" ? { version, plugins } : null
+  return typeof version === "string" ? version : null
+}
+
+// The line of the status reply that says which version this session runs (TRDD-FHN2E3AB). WHY: on 2026-12-24 a session went on with the old version after a refused reload, and only one log line hours back said so.
+// WHY the hint only for a copy from the marketplace: a reload brings no newer version to a copy loaded from another folder. WHY it never throws: the rest of the status must come.
+export async function versionLine($: EngineInterface): Promise<string> {
+  try {
+    if (running === undefined) running = await readRunningCopy($)
+    loaded ??= ownVersion($).catch(() => null)
+    const version = running?.version ?? (await loaded)
+    if (version === null) return "version: unknown"
+    const installed = running === null ? null : await installedCopy($, running.plugins).catch(() => null)
+    if (installed === null || compareSemver(installed.version, version) <= 0) return `version: ${version}`
+    return `version: ${version}; ${installed.version} is installed, and /reload-plugins --force loads it (the next request then reads the whole conversation again at full price)`
+  } catch {
+    return "version: unknown"
+  }
 }
 
 type InstalledCopy = { version: string; path: string }

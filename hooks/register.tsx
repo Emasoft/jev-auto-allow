@@ -105,11 +105,12 @@ import {
   shellWord,
 } from "./blast-radius.js"
 import type { FasteditWrite, GitAdd, PolicyTarget, TempWrite } from "./blast-radius.js"
-import { redactWithLibrary } from "./shield-runtime.js"
+import { redactInstalled, redactWithLibrary } from "./shield-runtime.js"
+import { uploadOf } from "./uploads.js"
 import { clockNow, logAt, logNow } from "./log.js"
 import { redactPostToolUse, redactToolError, resetOutputRedaction, startLibraryInstall, writeGuard, writeGuardWithoutFile } from "./output-redaction.js"
 import { projectKey, resetProjectScope } from "./project-scope.js"
-import { checkAfterTurn, resetAutoReload, startAutoReload } from "./auto-reload.js"
+import { checkAfterTurn, resetAutoReload, startAutoReload, versionLine } from "./auto-reload.js"
 import { foldersNamed, isDiscardCommand, refusalAfterHookFailure, SNAPSHOT_SCRIPT, WORKTREE_SAVE_SCRIPT } from "./snapshot.js"
 import { actionOf, answerModeRequest, ASK_REASON as MODE_ASK_REASON, currentMode, FAILED_REASON as MODE_FAILED_REASON, MODE_TOOL, modeChanged, modeCheckRefusal, modeTurnComplete, modeTurnStart, registerModeTool, runModeTool, withModeNudge } from "./mode-switch.js"
 
@@ -1544,6 +1545,9 @@ async function decideAsk($: EngineInterface, context: AskContext): Promise<{ dec
       const gap = gapFloor(command, floor.env)
       if (gap !== null) return { decision: "deny", reason: floorDeny(gapFloorReason(gap)) }
     }
+    // WHY before every fixed allow and before Jev: a secret sent to a website is refused in both Jev modes.
+    const upload = await uploadedSecret($, command, floor.env)
+    if (upload !== null) return { decision: "deny", reason: upload }
     // Owner orders 2026-12-19: ignore everything the janitor plugin does, no exceptions, and its dispatcher is never blocked. WHY after the floors and the gap floor: they still apply, only the Jev judgment is skipped. WHY the file check: the allow names a path, so it must be a regular file, not a link, whose real path stays in the janitor folder it sits in; a lookalike is an ordinary command (parseJanitorCall).
     const janitorScript = parseJanitorCall(command, floor.env.home)
     const janitorFolder = janitorScript === null ? undefined : [janitorDataTree(floor.env.home), janitorTree(floor.env.home)].find((tree) => tree !== null && janitorScript.startsWith(tree + "/"))
@@ -1641,6 +1645,47 @@ async function evidenceGate(context: AskContext): Promise<{ decision: "deny"; re
   }
 }
 
+// The most characters of uploaded files shown to the library in one check. WHY: the check runs before the command, and the time of the library grows with the text.
+const UPLOAD_CHARS_MAX = 2_000_000
+const UPLOAD_REASON = floorDeny("a fixed jev-auto-allow rule denied this call, not Jev: it sends a secret to a website (the secrets library found it in what curl or wget would send). Instead: leave the secret out of what is sent, or ask the person to send it.")
+let isUncheckedUploadLogged = false
+
+// Whether a command sends a secret to a website with curl or wget: the reason to refuse it, or null (TRDD-E1WZ3KDU, issue 107). Owner, 2026-12-24: "only 5 must be blocked", and "use the secrets-shield-core library to determine what is a secret and what is not!! never use improvised code or custom functions!" (golden rule G2.1).
+// WHY null when the library gives no answer or a file cannot be read: the order of 2026-12-09 about an unusable library ("library, no mod. it simply deactivate itself") stands until the owner decides otherwise for uploads; one line says so.
+async function uploadedSecret($: EngineInterface, command: string, env: AskPathEnv): Promise<string | null> {
+  let unchecked: string | null = null
+  try {
+    const upload = uploadOf(command, env)
+    if (upload === null) return null
+    const shown = [...upload.texts]
+    let left = UPLOAD_CHARS_MAX
+    for (const file of upload.files) {
+      try {
+        const { kind, size } = await $.fs.stat(file, { resolve: true })
+        if (kind !== "file" || size > left) unchecked = "a file is too large or is no plain file"
+        if (kind !== "file" || left === 0) continue
+        const length = Math.min(size, left)
+        left -= length
+        if (length > 0) shown.push(await $.fs.read(file, { offset: 0, length }))
+      } catch {
+        unchecked = "a file could not be read"
+      }
+    }
+    // WHY a second try: on an overloaded machine the first start of the library can run out of time.
+    const first = await redactInstalled($, shown)
+    const read = first.ok ? first : await redactInstalled($, shown)
+    if (read.ok && read.hits > 0) return UPLOAD_REASON
+    if (!read.ok) unchecked = "the secrets library gave no answer"
+  } catch {
+    unchecked = "the check failed"
+  }
+  if (unchecked !== null && !isUncheckedUploadLogged) {
+    isUncheckedUploadLogged = true
+    await logNow($, `an upload to a website was not fully checked for secrets: ${unchecked}`)
+  }
+  return null
+}
+
 // Spec A: a host allow of a Bash command (bypass mode, an allow rule) gets the floors and the prohibitions only. WHY never an approval and never Jev: the host already allowed it; the mod may only tighten.
 async function checkHostAllow($: EngineInterface, tool: string, input: unknown, agentId?: string): Promise<{ decision: "deny"; reason: string } | null> {
   // WHY Bash only: the USER answer "Apply always" was about commands the host allows; running the file-tool floors on host-allowed writes would deny Claude's own writes outside the project (memory pages, plan files).
@@ -1657,6 +1702,8 @@ async function checkHostAllow($: EngineInterface, tool: string, input: unknown, 
   }
   // Issue 56: the removal policy does not bind a janitor subagent here either, as in decideAsk.
   if (isJanitorAgent(agentId)) return null
+  const upload = await uploadedSecret($, command, floor.env)
+  if (upload !== null) return { decision: "deny", reason: upload }
   const policy = await removalPolicy($, command, floor.env)
   return policy.kind === "deny" ? { decision: "deny", reason: policy.reason } : null
 }
@@ -2322,7 +2369,7 @@ export const register: Register = on => {
         const ring = decisions.length > 0 ? `\nlast ${decisions.length} of up to ${DECISION_RING_MAX} decisions (newest first):\n${ringLines(decisions).join('\n')}` : ''
         // WHY a status line: a failed snapshot is otherwise visible only as one log line, long gone from the transcript.
         const snapshots = snapshotFailed ? '\nsnapshot: the last git snapshot failed; commands run without one.' : ''
-        return { text: base + snapshots + ring }
+        return { text: `${base}\n${await versionLine($)}${snapshots}${ring}` }
       }
       case 'show':
         // WHY focus and autoFocus below: show must give the rows the keyboard.

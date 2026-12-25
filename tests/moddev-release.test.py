@@ -2,6 +2,9 @@
 """moddev.py release --when-calm waits for a calm machine, runs again only after a run in which tests were just slow, and stops on anything else. No release runs here. Run: python3 tests/moddev-release.test.py"""
 
 import argparse
+import contextlib
+import io
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -56,7 +59,20 @@ def wait(loads, limit=100, end=10**5, dirty=(), quiet=0, patience=0):
     def sleep(seconds):
         now[0] += seconds
 
-    return moddev.wait_for_calm(limit, end, quiet, patience, load, sleep, lambda: now[0], lambda: next(changes, "")), now[0]
+    # A look gives a text, takes a number of seconds, or fails.
+    def look():
+        found = next(changes, "")
+        if isinstance(found, BaseException):
+            raise found
+        if isinstance(found, int):
+            now[0] += found
+            return ""
+        return found
+
+    try:
+        return moddev.wait_for_calm(limit, end, quiet, patience, load, sleep, lambda: now[0], look), now[0]
+    except SystemExit as stop:
+        return str(stop), now[0]
 
 
 check("a calm machine is seen after ten looks", wait([50]), (True, 270))
@@ -65,6 +81,23 @@ check("a machine at the limit is not calm", wait([100], end=3000), (False, 3000)
 check("the 5 minute load counts too", wait([(50, 111, 50)], end=3000), (False, 3000))
 check("a tenth more over 5 minutes is still calm", wait([(50, 109, 50)], end=3000), (True, 270))
 check("uncommitted changes are waited for, not the end of it", wait([50], dirty=[" M a", " M a"]), (True, 330))
+
+# Ten looks take 270 s, and after a failed or a long look ten more are needed, 300 s later.
+BROKEN = subprocess.CalledProcessError(128, ["git", "status"], stderr="fatal: Unable to read current working directory: Interrupted system call\n")
+check("a failed look for changes is made again, after a new count of the calm", wait([50], dirty=[BROKEN]), (True, 270 + 300))
+check("also when git does not start, takes too long or is not found", wait([50], dirty=[OSError("Interrupted system call"), subprocess.TimeoutExpired(["git", "status"], 300), SystemExit("git is not on PATH")]), (True, 270 + 3 * 300))
+check("five failed looks in a row do not end the wait", wait([50], dirty=[BROKEN] * 5), (True, 270 + 5 * 300))
+check("a good look between failed ones starts their count again", wait([50], dirty=[BROKEN] * 5 + [" M a"] + [BROKEN] * 5), (True, 270 + 5 * 300 + 30 + 5 * 300))
+answer, at = wait([50], dirty=[BROKEN] * 9)
+check("the sixth ends it and says why", (str(answer).startswith("gave up after 6 failed or slow looks") and "Interrupted system call" in str(answer), at), (True, 270 + 5 * 300))
+check("after a look that hung the calm is counted again", wait([50], dirty=[900]), (True, 270 + 900 + 300))
+said = io.StringIO()
+with contextlib.redirect_stdout(said):
+    late = wait([50], dirty=[900, 900, 900])
+check("every look that hung is told, also with the same reason", (late, said.getvalue().count("took too long")), ((True, 270 + 3 * (900 + 300)), 3))
+answer, at = wait([50], dirty=[900] * 9)
+check("six hung looks end the wait too", (str(answer).startswith("gave up after 6 failed or slow looks"), at), (True, 270 + 5 * (900 + 300) + 900))
+check("a look of some seconds is no reason for that", wait([50], dirty=[20]), (True, 290))
 
 check("a quiet moment does not count before the patience is over", wait([150], end=3000, quiet=160, patience=3600), (False, 3000))
 check("after it, ten looks at the lowest load are enough", wait([150], quiet=160, patience=3600), (True, 3600 + 270))
