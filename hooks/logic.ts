@@ -420,140 +420,31 @@ export async function buildEvidence(
 
 // --- redaction (Q8, clause 6): after F1, before the Jev call ---
 //
-// HYBRID (USER decision 2026-11-29, TRDD-VBABLM1V: "Hybrid (Recommended)"),
-// two layers over the tool INPUT object, both deny-biased: a fired redaction
-// downgrades a Jev allow to the fallback, never the reverse.
-// 1. The secrets-shield-core release, run as a child process by hooks/shield-runtime.ts
-//    and handed in as a Shield (TRDD-1H5E0GI7): it hides prefixed token formats,
-//    Bearer values, URL passwords and name-aware assignments (`export NAME=value`)
-//    in every string of the input. It runs on the object, not on the evidence text,
-//    because on the `input: {...}` line its assignment rules do not reach. It is
-//    optional: when it is missing or fails, the net below is the only layer.
-// 2. A small mod-owned net for what the library knowingly misses: long
-//    UNLABELED tokens (inline env values, --token flags, bare base64). It
-//    skips tokens that start with / . ~ or - (paths and flags), so file
-//    arguments never fire; the cwd line is not scanned at all. Accepted gap:
-//    a base64 secret that itself starts with / is skipped too, because an
-//    absolute path with a non-word segment (ExampleVolume4TB) would otherwise
-//    downgrade every command that names it.
-// Narrowed by the USER's answer of 2026-12-19 (issue 20): a 40- or 64-hex commit id is no hit as an operand of a read-only git command (gitCommitIds below). The earlier comment here said the USER had accepted that every 40-hex hash fires; the USER says they never decided that, and the only record is the choice of the hybrid redaction (commit 45c0449). Anywhere else a hex token still fires (deny bias), and a
-// short password (`--password '[JANITOR-REDACTED:assignment]'`) is covered by neither layer.
-// Also splits at shell operators and brackets so a secret glued to one (cmd;TOKEN, a|TOKEN) is tested as its own token.
-const NET_SPLIT = /([\s"'=:,;|&()<>`{}[\]]+)/
-const NET_PATH_START = /^[/.~-]/
-const NET_HEX = /^[0-9a-fA-F]{32,}$/
-// A base64 token fires only if it has upper case, lower case and a digit AND
-// at least one `/`-separated segment is NOT a plain path word. A plain path word
-// is lower case or Capitalized words (camelCase and PascalCase included) with at
-// most 2 trailing digits: the shape of a directory, file or identifier name,
-// never of random base64. So packages/ui2/SettingsPanelView and a long
-// identifier such as getUserSettingsPanelContainerView2 do not fire, while a
-// 40-char AWS secret key (wJalrXUtnFEMI has an upper-case run, so it is not a
-// word) and a key whose slash leaves a short tail such as .../q do fire: every
-// segment must be word-shaped to clear a token, never just one (a 'some' test
-// let a secret with one short lowercase segment through). A name with a dot
-// extension never reaches this test: NET_B64 has no `.`, so such a token is not
-// a base64 candidate at all.
-const NET_B64 = /^[A-Za-z0-9+/]{24,}$/
-const NET_PATH_WORD = /^(?!.*[A-Z](?![a-z]))[a-zA-Z]*[0-9]{0,2}$/
-const NET_LOWER_DIGITS = /^[a-z0-9]{32,}$/
-
-function netIsMixedB64(token: string): boolean {
-  if (!NET_B64.test(token) || !/[A-Z]/.test(token) || !/[a-z]/.test(token) || !/[0-9]/.test(token)) return false
-  return !token.split('/').every(segment => NET_PATH_WORD.test(segment))
-}
-
-function netToken(token: string): string {
-  if (NET_PATH_START.test(token)) return token
-  if (NET_HEX.test(token)) return `[REDACTED-${token.length}hex]`
-  if (netIsMixedB64(token)) return `[REDACTED-${token.length}b64]`
-  // All-lowercase token with a digit (a base36-style secret): inside the
-  // base64 alphabet, so it carries the b64 label. The digit requirement keeps a
-  // 32-letter word from firing.
-  if (NET_LOWER_DIGITS.test(token) && /[0-9]/.test(token)) return `[REDACTED-${token.length}b64]`
-  return token
-}
-
-// netRedact below: the capture group in NET_SPLIT keeps the separators at the odd indexes, so the string is rebuilt exactly around the tokens it replaces.
-// WHY a gate on the whole text (issue 20, owner answer 2026-12-19): a 40- or 64-hex commit id is no secret when it is an operand of a read-only git command, and only then. The command must be one plain simple command (plainWords: no pipe, chain, redirect or substitution), start with git, take at most --no-pager and -C <dir> before a subcommand that only reads, and the id must be a whole word (so --author=<id> and a 41-hex token still fire). The text is not changed: only the net skips these exact words, so the redacted flag stays right. The placeholders redactForJev writes before this step are plain words here.
-const GIT_READ_ONLY = new Set(['show', 'log', 'diff', 'cat-file', 'rev-parse', 'rev-list', 'for-each-ref', 'merge-base', 'describe'])
-const GIT_COMMIT_ID = /^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$/
-const PLACEHOLDER = /<(?:project|worktree|tmp|home|volume|private)>/g
-const NO_COMMIT_IDS: ReadonlySet<string> = new Set()
-function gitCommitIds(text: string): ReadonlySet<string> {
-  const words = plainWords(text.replace(PLACEHOLDER, 'PLACEHOLDER').replace(/(^|\s)~(?=\/|\s|$)/g, '$1HOME'))
-  if (words === null || words[0] !== 'git') return NO_COMMIT_IDS
-  let i = 1
-  if (words[i] === '--no-pager') i++
-  if (words[i] === '-C') i += 2
-  const sub = words[i]
-  if (sub === undefined || !GIT_READ_ONLY.has(sub)) return NO_COMMIT_IDS
-  return new Set(words.slice(i + 1).filter((word) => GIT_COMMIT_ID.test(word)))
-}
-
-// The id a plain `gh api` read of a repository file names as its version (issue 63): `gh api repos/<owner>/<repo>/contents/<path>?ref=<id>`. WHY only there: GitHub takes nothing but a branch, a tag or a commit id in that place. WHY a closing redirect is cut off first: plainWords reads no redirect, the reported command had one, and where the answer is saved does not change what the id is.
-const GITHUB_FILE_VERSION = /^\/?repos\/[\w.-]+\/[\w.-]+\/contents\/[^?]*\?ref=([0-9a-fA-F]{40})$/
-const GITHUB_READ_OPTIONS = new Set(["-H", "-q", "--jq", "-t", "--template"])
-function githubCommitIds(text: string): ReadonlySet<string> {
-  const words = plainWords(text.replace(PLACEHOLDER, "PLACEHOLDER").replace(/\s>\s*[\w./~-]+\s*$/, ""))
-  if (words === null || words[0] !== "gh" || words[1] !== "api") return NO_COMMIT_IDS
-  const id = GITHUB_FILE_VERSION.exec(words[2] ?? "")?.[1]
-  // WHY only headers and options that format the answer may follow: a method, a field or another host would make it more than a read of a file on GitHub.
-  const onlyReads = words.slice(3).every((word, at) => at % 2 === 1 || GITHUB_READ_OPTIONS.has(word))
-  return id !== undefined && onlyReads ? new Set([id]) : NO_COMMIT_IDS
-}
-
-function netRedact(text: string): string {
-  const commitIds = new Set([...gitCommitIds(text), ...githubCommitIds(text)])
-  return text.split(NET_SPLIT).map((part, index) => (index % 2 === 1 || commitIds.has(part) ? part : netToken(part))).join("")
-}
-
-function mapLeaves(value: unknown, change: (text: string) => string): unknown {
-  if (typeof value === 'string') return change(value)
-  if (Array.isArray(value)) return value.map(item => mapLeaves(item, change))
-  if (value !== null && typeof value === 'object') {
-    return Object.fromEntries(Object.entries(value).map(([key, item]) => [key, mapLeaves(item, change)]))
-  }
-  return value
-}
-
+// Golden rule G2.1 (owner, 2026-12-24, verbatim: "use the secrets-shield-core library to determine what is a secret and what is not!! never use improvised code or custom functions!"): the secrets-shield-core release alone decides what a secret is. hooks/shield-runtime.ts runs it as a child process and hands it in as a Shield (TRDD-1H5E0GI7); it reads the tool input object, so its name-aware rules see every string of it. A hit only ever cancels a Jev allow, never the reverse.
+// WHY no patterns of the mod beside it any more: until 0.3.13 long unnamed words (hex, base64) counted as secrets here, which refused commit ids, checksums and repository names (issues 20, 53, 63, 64; counts on TRDD-GGCH8Q39). COST: a secret with no name in front that the library leaves visible on purpose (its KNOWN-MISSES.md: a bare AWS secret key, an old 40-digit GitHub token) can reach Jev.
 // The library redaction of the secrets-shield-core release (hooks/shield-runtime.ts), handed in by
 // register.tsx as a closure over `$`: logic.ts calls no `$` (house convention), and a test hands in a fake.
 export type Shield = (input: unknown) => Promise<ShieldResult>
 // isUnread: the library works but did not read all of this text (ShieldResult.unread).
 export type LibraryFailure = (reason: string, isUnread?: boolean) => void
 
-// WHY a kind check: the library reply is parsed JSON from a child process; a reply whose value is not the kind of what was sent (a null or undefined for an object, an object for a string) is unusable, and Jev must not judge it. It counts as unavailable and the net redacts the original.
+// WHY a kind check: the library reply is parsed JSON from a child process; a reply whose value is not the kind of what was sent (a null or undefined for an object, an object for a string) is unusable, and Jev must not judge it. It counts as unavailable.
 const kindOf = (value: unknown): string => (value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value)
 const sameKind = (a: unknown, b: unknown): boolean => kindOf(a) === kindOf(b) // ubs:ignore — false positive: no secret value is compared or stored here
 
-// WHY the library is optional for the redaction itself and never throws (TRDD-1H5E0GI7): a missing library, a missing node and bun or any failure of the run leaves the net as the only redactor of THIS text, and the failure is reported to `onLibraryFailure` (reason, once per call) instead of being swallowed. The caller decides what an unusable library means: judgeCommand (register.tsx) does not send the evidence to Jev at all then (owner 2026-12-09: "library, no mod. it simply deactivate itself"), so the net-only text is never what Jev judges there. A path that builds evidence without a shield (the size gate, buildEvidence) is unaffected. It is never an allow by itself (the hits of a working library only ever set `redacted`, which downgrades an allow), and a shield that rejects counts as unavailable. When the library works, its hits count as a fired redaction and the net still runs on every string leaf of what the library returned.
+// WHY it never throws and gives the input back unchanged when the library is missing, refuses or fails: the failure is reported to `onLibraryFailure` (reason, once per call), and the caller decides what that means. judgeCommand (register.tsx) then sends NOTHING to Jev (owner 2026-12-09: "library, no mod. it simply deactivate itself"), so an unredacted text never leaves the machine that way. A path that builds evidence without a shield (the size gate, buildEvidence) sends nothing either.
 export async function redactInput(input: unknown, shield?: Shield, onLibraryFailure?: LibraryFailure): Promise<{ value: unknown; redacted: boolean }> {
-  let base = input
-  let libraryFired = false
-  if (shield !== undefined) {
-    try {
-      const result = await shield(input)
-      if (!result.ok) {
-        onLibraryFailure?.(result.reason, result.unread === true)
-      } else if (sameKind(result.value, input)) {
-        base = result.value
-        libraryFired = result.hits > 0
-      } else {
-        onLibraryFailure?.('the library reply was unusable', true)
-      }
-    } catch {
-      // unavailable: the net alone redacts this text; the reason is fixed text, never the error (it may carry request data)
-      onLibraryFailure?.('the library run threw', true)
-    }
+  if (shield === undefined) return { value: input, redacted: false }
+  try {
+    const result = await shield(input)
+    if (!result.ok) onLibraryFailure?.(result.reason, result.unread === true)
+    else if (sameKind(result.value, input)) return { value: result.value, redacted: result.hits > 0 }
+    else onLibraryFailure?.('the library reply was unusable', true)
+  } catch {
+    // The reason is fixed text, never the error: it may carry request data.
+    onLibraryFailure?.('the library run threw', true)
   }
-  let netFired = false
-  const value = mapLeaves(base, text => {
-    const out = netRedact(text)
-    if (out !== text) netFired = true
-    return out
-  })
-  return { value, redacted: libraryFired || netFired }
+  return { value: input, redacted: false }
 }
 
 // --- the Jev request and its parse (clause 3) ---
@@ -693,9 +584,7 @@ export function markPlace(before: string, after: string): MarkPlace {
   }
   const first = fresh[0]
   if (first === undefined) return { line: null, what: "the secrets library marked no place" }
-  const kind = first[1]!
-  const net = /^(\d+)(hex|b64)$/.exec(kind)
-  const what = net === null ? `the secrets library calls it ${kind}` : `a run of ${net[1]} ${net[2] === "hex" ? "hex digits" : "letters and digits"}`
+  const what = `the secrets library calls it ${first[1]!}`
   return { line: after.slice(0, first.index).split("\n").length, what: fresh.length > 1 ? `${what}, and ${fresh.length - 1} more` : what }
 }
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")
@@ -2350,7 +2239,7 @@ function mapStrings(value: unknown, key: string, change: (key: string, text: str
 // Redaction runs over the whole input before the cut, so every part is covered
 // and one flag speaks for all parts (any part redacted means the allow is downgraded).
 // shield: the library redaction (shield-runtime), injected so logic.ts stays free of `$`.
-// Left out, the net alone redacts (the oversize gate passes none: it must never start a process).
+// Left out, nothing is redacted (the oversize gate passes none: it must never start a process, and it sends nothing).
 export async function buildEvidenceParts(
   tool: string,
   input: unknown,

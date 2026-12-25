@@ -126,7 +126,7 @@ type JevFixture = {
 // What the shield library touched in the engine ('hookEnv' or the argv[0] of a process run); a test that proves the library was not reached empties it first.
 const libraryTouches: string[] = []
 // The stand-in for the library's JSON-line redaction while a test sets it. Receives the JSON text the mod sent, answers the redacted text and the hit count. null: the library is not installed (every run of it is refused).
-// WHY the default is a working pass-through (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod"): with the library unusable a Jev-on Bash ask no longer reaches Jev, so every test of the Jev chain needs a library that works and hides nothing (the net alone redacts, as before); a test of the unavailable case sets null and restores LIBRARY_PASS_THROUGH in its finally.
+// WHY the default is a working pass-through (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod"): with the library unusable a Jev-on Bash ask no longer reaches Jev, so every test of the Jev chain needs a library that works and hides nothing; a test of the unavailable case sets null and restores LIBRARY_PASS_THROUGH in its finally.
 const LIBRARY_PASS_THROUGH = (json: string): { t: string; hits: number } => ({ t: json, hits: 0 })
 let libraryReply: ((json: string) => { t: string; hits: number }) | null = LIBRARY_PASS_THROUGH
 // What the stand-in hides: the same shapes as fakeLibrary, with a marker longer than the secrets.
@@ -177,7 +177,7 @@ function stubJevKit(on: On, decide = DENY_ANSWER, verdict: 'ask' | 'deny' | 'all
   on('classic.PermissionRequest', () => ({}))
   const calls: { argv: readonly string[]; stdin: string; timeoutMs?: number }[] = []
   // WHY git answers 'not a git repository' (TRDD-SICC8TLX removal policy): the removal policy reads the worktree list; calls counts only the Jev (llm-ext) runs, so '0 Jev calls' keeps its meaning. Every process call is still stubbed, so no test can launch a real command.
-  // WHY the library runs are recorded, not counted (TRDD-1H5E0GI7): the shield library (hooks/shield-runtime.ts) starts with $.process.hookEnv and runs the bridge under `node` (then `bun`). By default it is not installed here (hookEnv refuses), so every test keeps the net alone, and a test that must prove the library was NOT reached reads libraryTouches. A test of the library WORKING sets libraryReply: the plugin data folder, the release lookup, the installed bridge and the node run then answer, the node run with libraryReply's redaction of the JSON line it is fed.
+  // WHY the library runs are recorded, not counted (TRDD-1H5E0GI7): the shield library (hooks/shield-runtime.ts) starts with $.process.hookEnv and runs the bridge under `node` (then `bun`). By default it is not installed here (hookEnv refuses), and a test that must prove the library was NOT reached reads libraryTouches. A test of the library WORKING sets libraryReply: the plugin data folder, the release lookup, the installed bridge and the node run then answer, the node run with libraryReply's redaction of the JSON line it is fed.
   on('process.hookEnv', () => {
     libraryTouches.push('hookEnv')
     return libraryReply === null ? { deny: 'no plugin data folder in the tests' } : { value: { CLAUDE_PLUGIN_DATA: '/data' } }
@@ -511,7 +511,7 @@ test('a Jev run that times out is run again, and the later answer decides', asyn
   expect(calls.length).toBe(4)
 })
 
-// WHY (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod. it simply deactivate itself", and the owner IRON RULE of the same day: the mod answers every ask): with the library unusable, a Jev-on Bash ask gets NO Jev run and NO evidence leaves the machine; the mod answers like Jev off (the configured yes/no default), never null/ask, with one note naming a short fixed reason. Before this change the net alone redacted and Jev judged.
+// WHY (TRDD-1H5E0GI7, owner 2026-12-09 "library, no mod. it simply deactivate itself", and the owner IRON RULE of the same day: the mod answers every ask): with the library unusable, a Jev-on Bash ask gets NO Jev run and NO evidence leaves the machine; the mod answers like Jev off (the configured yes/no default), never null/ask, with one note naming a short fixed reason.
 test('with the shield library missing a Bash ask is answered by the configured default with no Jev run and one note; the library attempt still runs', async ($, on) => {
   const logs: string[] = []
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule', undefined, logs)
@@ -628,7 +628,7 @@ test('libraryWhyShort reads every word of a run that gave no usable answer', () 
   }
 })
 
-// WHY: an unreported failure lets Jev judge evidence only the net redacted.
+// WHY: an unreported failure would let Jev judge evidence that nothing redacted.
 test('redactInput reports a reply of the wrong kind and a run that throws, once each, with fixed text', async () => {
   const reportsOf = async (shield: Parameters<typeof redactInput>[1]) => {
     const reports: string[] = []
@@ -663,7 +663,7 @@ test('with the shield library working its redaction is what Jev receives and its
   const secret = 'hunter2' + 'hunter2'
   const command = `export API_PASS=${secret}`
   try {
-    // Control: a library that works and hides nothing, the net does not see a 14-character value, Jev's allow stands.
+    // Control: a library that works and hides nothing, Jev's allow stands.
     libraryReply = LIBRARY_PASS_THROUGH
     const open = await $.tool.check({ tool: 'Bash', input: { command }, tool_use_id: 't-lib-control' })
     expect([open.decision, calls.length, calls.every(call => call.stdin.includes(secret))]).toEqual(['allow', 2, true])
@@ -683,7 +683,7 @@ test('with the shield library working its redaction is what Jev receives and its
   }
 })
 
-// WHY (behaviour change 2 of TRDD-1H5E0GI7): the oversize gate measures the net-redacted evidence; the cap check after the library's redaction is the second line, and a library marker longer than its secret can push a command over it. The ask is then denied by judgeCommand with its own text, with no Jev run.
+// WHY (behaviour change 2 of TRDD-1H5E0GI7): the oversize gate measures the evidence before the library redacts it; the cap check after the library's redaction is the second line, and a library marker longer than its secret can push a command over it. The ask is then denied by judgeCommand with its own text, with no Jev run.
 test('an input that passes the gate but grows past the cap under the library markers is denied after redaction with no Jev run', async ($, on) => {
   const calls = stubJevKit(on, ALLOW_ANSWER, 'ask', 'no rule')
   await $.command.run(slash('global on'))
@@ -732,14 +732,14 @@ test('parseJev accepts the wrapped CLI shape and the bare DecideResult, and refu
 })
 
 // WHY: every case goes through buildEvidence, the one place the input is redacted, so a case that fires here fires in the live chain. Fake values only, built by concatenation so no secret-shaped literal sits in the file.
-// shield: left out, only the mod's own net redacts (the library is missing); a test of a library shape hands in fakeLibrary.
+// shield: left out, nothing is redacted; a test of a secret hands in fakeLibrary.
 const fires = async (command: string, cwd = '/work', shield?: Shield) => {
   const evidence = await buildEvidence('Bash', { command }, { cwd }, shield)
   return evidence.ok && evidence.redacted
 }
 const lc32 = 'qrst5678'.repeat(4)
 
-// WHY a stand-in (TRDD-1H5E0GI7): the secrets-shield-core release runs as a child process of the mod (hooks/shield-runtime.ts), so logic.ts receives it as a Shield and a test hands in a fake. This one hides the shapes the net knowingly misses (prefixed token formats, a Bearer value, a URL password, `export NAME=value`) and counts them as hits; the release's own rules are tested in the library's repository. Its marker is longer than the short secrets it replaces, as the release's markers can be.
+// WHY a stand-in (TRDD-1H5E0GI7): the secrets-shield-core release runs as a child process of the mod (hooks/shield-runtime.ts), so logic.ts receives it as a Shield and a test hands in a fake. This one hides a few shapes (prefixed token formats, a Bearer value, a URL password, `export NAME=value`) and counts them as hits; the release's own rules are tested in the library's repository. Its marker is longer than the short secrets it replaces, as the release's markers can be.
 const LIBRARY_MARKER = '[REDACTED-BY-THE-SHIELD-LIBRARY]'
 const LIBRARY_RULES = [
   /sk-[A-Za-z0-9]{20,}/g,
@@ -766,101 +766,27 @@ const fakeLibrary: Shield = async input => {
 }
 const unavailableLibrary: Shield = async () => ({ ok: false, reason: 'the library is not installed' })
 
-test('paths, relative paths and identifiers with a digit never set redacted (the bug: every allow was downgraded because a path matched the base64 rule)', async () => {
-  // WHY: the old base64 rule treated `/` as a base64 character, so any path of 24+ characters fired and every Jev allow was downgraded. The cwd line is not scanned, so the guard is that it appears in the evidence text with no marker.
-  const cwds = ['/private/tmp/claude-501/x/scratchpad/aa-test', '/Volumes/External4TB/Code/mods/some-mod', '/Users/someone/Code/project']
-  for (const cwd of cwds) {
-    const evidence = await buildEvidence('Bash', { command: 'ls' }, { cwd })
-    expect(evidence.ok && evidence.redacted).toBe(false)
-    expect(evidence.ok && evidence.text).toContain(cwd)
-  }
-  const commands = [
-    ...cwds.map(cwd => `ls ${cwd}`),
-    'ls src/components/Dashboard/SettingsPanelContainerView',
-    // WHY: a digit makes the token mixed-class, so only the path-word test on its segments keeps these from firing.
-    'ls packages/ui2/SettingsPanelView',
-    'cat node_modules/pkg/v2/IndexFile.ts',
-    'ls /Volumes/External4TB/Code/mods/some-mod/hooks',
-    // WHY: a long camelCase identifier with a digit is mixed-class too; its single segment is word-shaped.
-    'npm test -- getUserSettingsPanelContainerView2',
-  ]
-  const fired = await Promise.all(commands.map(command => fires(command)))
-  expect(commands.filter((_, i) => fired[i])).toEqual([])
-})
-
-test('a secret in each shape the net covers sets redacted with no library at all', async () => {
-  // WHY: the net catches long unlabeled tokens the library misses, and it is the only redactor when the library is missing.
-  const cases: Array<[string, string]> = [
-    ['export base64 assignment', `export ${'API_' + 'SEC' + 'RET'}="${'dGhpcyBpcyBh' + 'IHNlY3JldCB0b2tlbg=='}"`],
-    ['inline env value', `SERVICE_TOKEN=${lc32} ./run.sh`],
-    ['--token flag value', `mytool --token ${lc32}`],
-    // WHY: an inner `/` is legal in base64; this is the AWS documentation's example secret key, and its segments are not word-shaped.
-    ['40-char base64 with slashes', 'mytool --secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY'],
-    // WHY: a 40-hex value outside a read-only git command still looks like a hex secret and downgrades a Jev allow (the owner narrowed the older rule on 2026-12-19: as an operand of a read-only git command it is a commit id, see the next test).
-    ['40-hex value that is not a git operand', `echo ${'a1b2c3d4e5'.repeat(4)}`],
-    // WHY: one short lowercase tail (`/q`) is a word-shaped segment, but the token is cleared only if EVERY segment is, so the secret is still caught.
-    ['base64 secret ending in /q', `mytool --secret ${'aB3dE5gH7jK9mN1pQ3sT5vX7zC9bF2hJ4lM6nP8'}/q`],
-    // WHY: shell operators are not part of a token, so a secret glued to one is tested on its own.
-    ['secret after a semicolon', `echo hi;${'aB3dE5gH7jK9mN1pQ3sT5vX7zC9bF2hJ4lM6nP8'}`],
-    ['secret after a pipe', `printf|${'aB3dE5gH7jK9mN1pQ3sT5vX7zC9bF2hJ4lM6nP8'}`],
-  ]
-  const bare = await Promise.all(cases.map(([, command]) => fires(command)))
-  expect(cases.filter((_, i) => !bare[i]).map(([name]) => name)).toEqual([])
-  // The same with a library that is installed but unusable: the answer is the same, and nothing throws.
-  const down = await Promise.all(cases.map(([, command]) => fires(command, '/work', unavailableLibrary)))
-  expect(cases.filter((_, i) => !down[i]).map(([name]) => name)).toEqual([])
-})
-
-test("a commit id that is an operand of a read-only git command is no secret, anywhere else it still is (issue 20, owner answer 2026-12-19)", async () => {
+// The long names are built so that the patterns of 0.3.13 called each of them a secret.
+test("the mod itself calls nothing a secret: only the library does (golden rule G2.1; issues 20, 53, 63, 64)", async () => {
   const id40 = "a1b2c3d4e5".repeat(4)
   const id64 = "a1b2c3d4e5f60718".repeat(4)
-  const id32 = "a1b2c3d4e5f60718".repeat(2)
-  const other40 = "0123456789".repeat(4)
-  const quiet: Array<[string, string]> = [
-    ["the reported shape", `git -C /work for-each-ref --contains ${id40}`],
-    ["the same with the project placeholder", `git -C <project> for-each-ref --contains ${id40}`],
-    ["a 64-hex id", `git show ${id64}`],
-    ["no pager and a quoted id", `git --no-pager show "${id40}"`],
-    ["two ids", `git diff ${id40} ${other40}`],
-    ["cat-file", `git cat-file -p ${id40}`],
-    ["rev-parse", `git rev-parse ${id40}`],
-    ["a GitHub file read at one version", `gh api "repos/some-owner/some.repo/contents/mods/a/main.js?ref=${id40}"`],
-    ["the same with a filter on the answer", `gh api 'repos/some-owner/repo/contents/README.md?ref=${id40}' --jq .size`],
-    ["the same with a header and a short filter", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" -H 'Accept: application/json' -q .sha`],
-    ["the same saved to a file, as reported in issue 63", `gh api \x27repos/some-owner/repo/contents/a/main.js?ref=${id40}\x27 -H \x27Accept: application/vnd.github.raw\x27 > /tmp/x/a.js`],
+  const commands = [
+    // Issue 53: public repository names.
+    "echo ExampleOwner/HTTPToolkit2007Classic SomeOwner99x/AnotherABCProject", "cat <<'EOF' > repos.txt\nExampleOwner/HTTPToolkit2007Classic\nEOF",
+    // Issues 20 and 63: commit ids and checksums, wherever they stand.
+    `git show ${id40} | cat`, `git push origin ${id40}`, `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" --jq .size`, `gh run list --commit ${id40}`, `echo "${id64}  a.tgz" | shasum -a 256 -c`, `run --expect v1=20260101T000000Z-a12e22:${id64}`,
+    // Issue 64: an alphabet in a test.
+    `node -e 'const a = "${"ABCDEFGHIJKLMNOPQRSTUVWXYZ" + "abcdefghijklmnopqrstuvwxyz" + "0123456789"}"'`,
+    `mytool --id ${lc32}`, "ls packages/ui2/SettingsPanelView /Volumes/External4TB/Code/mods/some-mod/hooks",
   ]
-  const loud: Array<[string, string]> = [
-    ["echo", `echo ${id40}`],
-    ["an env assignment", `export TOKEN=${id40}`],
-    ["a header", `curl -H "x: ${id40}" https://example.invalid`],
-    ["a 32-hex id", `git show ${id32}`],
-    ["a 41-hex token", `git show ${id40}a`],
-    ["a pipe after the git command", `git show ${id40} | cat`],
-    ["a command that can change things", `git push origin ${id40}`],
-    ["a value glued to an option", `git log --author=${id40}`],
-    ["a git option that sets configuration", `git -c core.pager=x show ${id40}`],
-    ["another field of a GitHub call", `gh api "repos/some-owner/repo/contents/a.js?token=${id40}"`],
-    ["a ref of something else than a file", `gh api "repos/some-owner/repo/issues?ref=${id40}"`],
-    ["a longer token after ref", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}a"`],
-    ["a header of a GitHub file read", `gh api repos/some-owner/repo/contents/a.js -H "x: ${id40}"`],
-    ["the same address with curl", `curl "https://example.invalid/repos/some-owner/repo/contents/a.js?ref=${id40}"`],
-    ["a chain after the GitHub read", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" && ls`],
-    ["a GitHub call that deletes", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" -X DELETE`],
-    ["a GitHub call with a field", `gh api "repos/some-owner/repo/contents/a.js?ref=${id40}" -f a=b`],
-    ["a GitHub call to another host", `gh api --hostname example.invalid "repos/some-owner/repo/contents/a.js?ref=${id40}"`],
-    ["the same id in a filter of the read", `gh api "repos/some-owner/repo/contents/a.js?ref=${other40}" --jq "${id40}"`],
-    ["the same id in a header of the read", `gh api "repos/some-owner/repo/contents/a.js?ref=${other40}" -H "x: ${id40}"`],
-  ]
-  for (const library of [undefined, unavailableLibrary]) {
-    const calm = await Promise.all(quiet.map(([, command]) => fires(command, "/work", library)))
-    expect(quiet.filter((_, i) => calm[i]).map(([name]) => name)).toEqual([])
-    const hit = await Promise.all(loud.map(([, command]) => fires(command, "/work", library)))
-    expect(loud.filter((_, i) => !hit[i]).map(([name]) => name)).toEqual([])
+  for (const command of commands) for (const shield of [undefined, unavailableLibrary, fakeLibrary]) {
+    const evidence = await buildEvidence("Bash", { command }, { cwd: "/work" }, shield)
+    expect([command, evidence.ok && evidence.redacted, evidence.ok && evidence.text.includes(JSON.stringify({ command }))]).toEqual([command, false, true])
   }
 })
 
-test('a secret in a shape only the library covers sets redacted through the library and is not seen without it', async () => {
-  // WHY: the library catches prefixed formats, Bearer, URL passwords and `export NAME=value`; each case is under the net's 24-character floor, so a missing library leaves it to the net, which misses it (the gap that decision 1 of TRDD-1H5E0GI7 accepts: Jev judges the evidence the net left).
+test('a secret the library finds sets redacted, and nothing is seen without it', async () => {
+  // WHY: a missing library must never look like a clean text: judgeCommand sends nothing to Jev then.
   const cases: Array<[string, string]> = [
     ['sk- key', `export K=${'sk-' + 'a1B2'.repeat(10)}`],
     ['ghp_ token', `git clone https://x/${'ghp_' + 'aB3d'.repeat(9)}`],
@@ -875,28 +801,16 @@ test('a secret in a shape only the library covers sets redacted through the libr
   expect(cases.filter((_, i) => without[i]).map(([name]) => name)).toEqual([])
 })
 
-test('a Write tool whose content holds a labeled token sets redacted', async () => {
-  // WHY: the redaction walks every string of the input object, so file-tool content under the elision limit is covered too.
-  const evidence = await buildEvidence('Write', { file_path: 'run.sh', content: `SERVICE_TOKEN=${lc32}` }, { cwd: '/work' })
+test('a Write tool whose content holds a secret sets redacted', async () => {
+  // WHY: the library gets every string of the input object, so file-tool content under the elision limit is covered too.
+  const evidence = await buildEvidence('Write', { file_path: 'run.sh', content: `export API_PASS=${'hunter2' + 'hunter2'}` }, { cwd: '/work' }, fakeLibrary)
   expect(evidence.ok && evidence.redacted).toBe(true)
 })
 
 test('a short password stays uncovered: a documented gap the USER accepted', async () => {
-  // WHY: neither the library (no label it knows) nor the net (under 24 characters) can see it; pinned so the gap is a recorded fact, not a surprise.
+  // WHY: the library knows no such name and no such shape; pinned so the gap is a recorded fact, not a surprise.
   expect(await fires("mytool login --password 'shortpass16chars'")).toBe(false)
   expect(await fires("mytool login --password 'shortpass16chars'", '/work', fakeLibrary)).toBe(false)
-})
-
-// WHY: pins three more documented gaps of the net so a change that closes or widens one is a visible decision, not a surprise. README lists them.
-test('known gaps: a base64 token starting with /, a base64url token and a token in an object key stay uncovered', async () => {
-  const token = ['aB3dE5gH7jK9mN1pQ3', 'sT5vX7zC9bF2hJ4lM6nP8'].join('')
-  // A leading / marks the token as a path, so it is skipped (an absolute path with a non-word segment would otherwise fire on every command naming it).
-  expect(await fires(`mytool --secret /${token}`)).toBe(false)
-  // base64url uses - and _, which are not in the base64 class the net reads.
-  expect(await fires(`mytool --secret ${token.slice(0, 20)}-${token.slice(20)}`)).toBe(false)
-  // Only string values are redacted, never object keys.
-  const keyed = await buildEvidence('Bash', { command: 'ls', [token]: 'x' }, { cwd: '/work' })
-  expect(keyed.ok && keyed.redacted).toBe(false)
 })
 
 // WHY: the old code redacted the whole evidence text, rule line included; a permission rule can carry a literal token.
@@ -905,16 +819,9 @@ test('a secret in the settings rule or the engine option line sets redacted and 
   const evidence = await buildEvidence('Bash', { command: 'ls' }, { cwd: '/work', rule }, fakeLibrary)
   expect(evidence.ok && evidence.redacted).toBe(true)
   expect(evidence.ok && evidence.text).not.toContain('abc123DEF456ghi789')
-  const option = await buildEvidence('Bash', { command: 'ls' }, { cwd: '/work', setting: `token ${lc32}` })
+  const option = await buildEvidence('Bash', { command: 'ls' }, { cwd: '/work', setting: `export API_PASS=${lc32}` }, fakeLibrary)
   expect(option.ok && option.redacted).toBe(true)
   expect(option.ok && option.text).not.toContain(lc32)
-})
-
-test('the net replaces a slash-bearing base64 secret with a length marker and keeps the text around it', async () => {
-  // WHY: pins the marker shape and that only the token is replaced, not its neighbours.
-  const result = await redactInput({ command: 'mytool --secret wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY now' })
-  expect(result.redacted).toBe(true)
-  expect(result.value).toEqual({ command: 'mytool --secret [REDACTED-40b64] now' })
 })
 
 test('redaction is checked against the cap after it runs', async () => {
@@ -926,25 +833,21 @@ test('redaction is checked against the cap after it runs', async () => {
   expect(evidence.ok).toBe(false)
 })
 
-// WHY (TRDD-1H5E0GI7, owner 2026-12-09: "standard behaviour. let jev decide, or the default user answer if jev is off"): a library that is missing, fails or throws is not an error and never an allow by itself; the net alone redacts and the ask goes on.
-test('a library that is unavailable, rejects or throws falls back to the net and never fails the evidence', async () => {
+// WHY: a library that is missing, fails or throws is reported and never an error here; judgeCommand then sends nothing to Jev (tested above).
+test('a library that is unavailable, rejects or throws is reported, and the text is left as it was', async () => {
   const shields: Array<[string, Shield]> = [
     ['not installed', unavailableLibrary],
     ['rejected', async () => { throw new Error('bun missing') }],
     ['thrown at once', (() => { throw new Error('boom') }) as Shield],
   ]
   for (const [name, shield] of shields) {
-    const net = await buildEvidence('Bash', { command: `SERVICE_TOKEN=${lc32} ./run.sh` }, { cwd: '/work' }, shield)
-    expect([name, net.ok && net.redacted, net.ok && net.text.includes(lc32)]).toEqual([name, true, false])
-    const gap = await buildEvidence('Bash', { command: `export API_PASS=${'hunter2' + 'hunter2'}` }, { cwd: '/work' }, shield)
-    expect([name, gap.ok && gap.redacted]).toEqual([name, false])
+    const reports: string[] = []
+    const input = { command: `export API_PASS=${'hunter2' + 'hunter2'}` }
+    expect([name, await redactInput(input, shield, reason => { reports.push(reason) }), reports.length]).toEqual([name, { value: input, redacted: false }, 1])
   }
-  const plain = await buildEvidence('Bash', { command: 'git status' }, { cwd: '/work' })
-  const failed = await buildEvidence('Bash', { command: 'git status' }, { cwd: '/work' }, unavailableLibrary)
-  expect(failed).toEqual(plain)
 })
 
-test('a library that works hides what the net would miss and sets redacted; a clean run changes nothing', async () => {
+test('a library that works hides a secret and sets redacted; a clean run changes nothing', async () => {
   const secret = 'hunter2' + 'hunter2'
   const command = `export API_PASS=${secret}`
   const bare = await buildEvidence('Bash', { command }, { cwd: '/work' })
@@ -958,20 +861,10 @@ test('a library that works hides what the net would miss and sets redacted; a cl
   expect(clean).toEqual({ value: { command: 'ls' }, redacted: false })
 })
 
-test('the net still runs on every string leaf of what the library returned', async () => {
-  const libraryMiss: Shield = async () => ({ ok: true, value: { command: `echo ${lc32}`, nested: ['x', { deep: `mytool --token ${lc32}` }] }, hits: 0 })
-  const result = await redactInput({ command: 'anything' }, libraryMiss)
-  expect(result.redacted).toBe(true)
-  expect(JSON.stringify(result.value)).not.toContain(lc32)
-  expect(JSON.stringify(result.value)).toContain('[REDACTED-32b64]')
-})
-
-test('a library reply whose value is not the kind of what was sent is unusable: its hits do not count and the original goes on to the net', async () => {
+test('a library reply whose value is not the kind of what was sent is unusable: its hits do not count and the original stays', async () => {
   for (const bad of [null, undefined, 'a string', ['an array']]) {
     const clean = await redactInput({ command: 'ls' }, async () => ({ ok: true, value: bad, hits: 3 }))
     expect(clean).toEqual({ value: { command: 'ls' }, redacted: false })
-    const net = await redactInput({ command: `mytool --token ${lc32}` }, async () => ({ ok: true, value: bad, hits: 3 }))
-    expect(net).toEqual({ value: { command: 'mytool --token [REDACTED-32b64]' }, redacted: true })
   }
 })
 

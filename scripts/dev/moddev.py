@@ -281,8 +281,8 @@ def lint_staged(staged):
         sys.exit("unused names or useless escapes, which the release validator refuses; nothing copied:\n" + done.stdout + done.stderr)
 
 
-# The limit of the commit check for the same scan.
-BUG_SCAN_S = 900
+# A hung scan ends here, and nothing is committed. WHY so long, and why the scanner is told: by itself it gives up on a language after 300 s, and on 2026-12-25 hooks/blast-radius.ts alone took 575 s at a load of 112. More time weakens nothing: a scan that did not finish still stops the landing.
+BUG_SCAN_S = 1800
 # The kinds of code given to the scanner, and the kinds that hold no code. Tried on 2026-12-25 with a file of each kind that holds an eval: all six were stopped. WHY every other kind stops a landing: a shell script without an ending is counted as scanned, but the same dangerous line is missed there.
 SCANNED = (".ts", ".tsx", ".js", ".mjs", ".py", ".sh")
 NO_CODE = (".md", ".json", ".txt", ".tsv")
@@ -306,7 +306,7 @@ def bug_scan(staged, names):
         sys.exit("the bug scanner takes a list with commas, and a path here holds one; nothing committed:\n" + "\n".join(files))
     # No GIT_ names of a surrounding hook, and no UBS_ settings from outside: some of them change where the scanner fetches its modules.
     env = {key: value for key, value in os.environ.items() if not key.startswith(("GIT_", "UBS_"))}
-    env.update({"UBS_NO_AUTO_UPDATE": "1", "NO_COLOR": "1"})
+    env.update({"UBS_NO_AUTO_UPDATE": "1", "NO_COLOR": "1", "UBS_MODULE_TIMEOUT": str(BUG_SCAN_S)})
     print("scanning {} files for bugs; this takes a while".format(len(files)), flush=True)
     try:
         done = subprocess.run([exe("ubs"), "--files", ",".join(files), "--format=text"], cwd=REPO, env=env, capture_output=True, text=True, errors="replace", timeout=BUG_SCAN_S)

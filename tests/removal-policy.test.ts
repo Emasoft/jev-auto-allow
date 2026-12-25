@@ -66,6 +66,8 @@ type World = {
   // "off": the secrets library is not installed and cannot run (default: installed, a pass-through).
   // "unfinished": the reading of JSON pieces fails; "refuses": it answers every text with an error; "hangs": only the harmless text x gets an answer; "broken": no text does.
   library?: "off" | "unfinished" | "refuses" | "hangs" | "broken"
+  // The text that the library calls a secret (none by default).
+  hides?: string
   // A forced answer of fs.stat for one path ("missing": it does not exist).
   stats?: Record<string, "missing" | { kind: "file" | "dir"; size: number; mtimeMs: number; isLink: boolean; realPath: string }>
   // Paths that exist although fs.stat refuses them.
@@ -152,7 +154,8 @@ function kit(on: On, world: World, store: Record<string, unknown> = { jev: "on",
       const line = JSON.parse((e.init?.stdin ?? "").split("\n")[0] ?? "") as { t: string }
       if (world.library === "broken" || (world.library === "hangs" && line.t !== '"x"')) return { deny: "the child timed out" }
       const isBroken = world.library === "unfinished" && line.t.startsWith("[[")
-      return { value: { exitCode: isBroken ? 1 : 0, stdout: isBroken ? "" : JSON.stringify(world.library === "refuses" ? { error: "redaction threw Error" } : { t: line.t, h: { rule: 0 } }) + "\n", stderr: "", isStdoutTruncated: false, isStderrTruncated: false } }
+      const found = world.hides === undefined ? 0 : line.t.split(world.hides).length - 1
+      return { value: { exitCode: isBroken ? 1 : 0, stdout: isBroken ? "" : JSON.stringify(world.library === "refuses" ? { error: "redaction threw Error" } : { t: found === 0 ? line.t : line.t.replaceAll(world.hides!, "[JANITOR-REDACTED:made-up]"), h: { "made-up": found } }) + "\n", stderr: "", isStdoutTruncated: false, isStderrTruncated: false } }
     }
     calls.push({ argv, stdin: e.init?.stdin ?? "", timeoutMs: e.init?.timeoutMs })
     const answer = (stdout = "", exitCode = 0, stderr = "") => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
@@ -542,40 +545,40 @@ test("redaction: a private-literals file that is not owner-only sends nothing to
 })
 
 // TRDD-GGCH8Q39, TRDD-HBV1GB9Q (issues 53, 64): a refusal for a secret says where and what kind, never the value. The values are made up and built here, so no secret-shaped literal sits in this file.
-const HEX40 = "ab12".repeat(10)
-const MIXED = "aB3x".repeat(8)
+const VALUE = "ab12".repeat(10)
+const MARK = "[JANITOR-REDACTED:made-up]"
 test("markPlace: line and kind of the first new mark, and how many more", () => {
   const library = "[JANITOR-REDACTED:assignment]"
   const cases: [string, string, string, number | null, string][] = [
-    ["hex on the first line", `tool ${HEX40}\nls`, "tool [REDACTED-40hex]\nls", 1, "a run of 40 hex digits"],
-    ["letters and digits on a later line", `a\nb\nc ${MIXED}`, "a\nb\nc [REDACTED-32b64]", 3, "a run of 32 letters and digits"],
-    ["a library kind", "a\nPASS=x", `a\nPASS=${library}`, 2, "the secrets library calls it assignment"],
-    ["two hits", `a ${HEX40}\nb ${MIXED}`, "a [REDACTED-40hex]\nb [REDACTED-32b64]", 1, "a run of 40 hex digits, and 1 more"],
-    ["a quoted mark before the hit", `echo ${library}\ntool ${HEX40}`, `echo ${library}\ntool [REDACTED-40hex]`, 2, "a run of 40 hex digits"],
-    ["the same mark quoted after the hit", `tool ${HEX40}\necho [REDACTED-40hex]`, "tool [REDACTED-40hex]\necho [REDACTED-40hex]", 1, "a run of 40 hex digits"],
-    ["a home path rewritten on an earlier line", `cd -Users-me-app\ntool ${HEX40}`, "cd -Users-USER-app\ntool [REDACTED-40hex]", 2, "a run of 40 hex digits"],
+    ["on the first line", `tool ${VALUE}\nls`, `tool ${MARK}\nls`, 1, "the secrets library calls it made-up"],
+    ["on a later line", `a\nb\nc ${VALUE}`, `a\nb\nc ${MARK}`, 3, "the secrets library calls it made-up"],
+    ["another kind", "a\nPASS=x", `a\nPASS=${library}`, 2, "the secrets library calls it assignment"],
+    ["two hits", `a ${VALUE}\nPASS=x`, `a ${MARK}\nPASS=${library}`, 1, "the secrets library calls it made-up, and 1 more"],
+    ["a quoted mark before the hit", `echo ${library}\ntool ${VALUE}`, `echo ${library}\ntool ${MARK}`, 2, "the secrets library calls it made-up"],
+    ["the same mark quoted after the hit", `tool ${VALUE}\necho ${MARK}`, `tool ${MARK}\necho ${MARK}`, 1, "the secrets library calls it made-up"],
+    ["a home path rewritten on an earlier line", `cd -Users-me-app\ntool ${VALUE}`, `cd -Users-USER-app\ntool ${MARK}`, 2, "the secrets library calls it made-up"],
     ["a hit without a mark", "ls", "ls", null, "the secrets library marked no place"],
   ]
   for (const [name, before, after, line, what] of cases) expect([name, markPlace(before, after)]).toEqual([name, { line, what }])
 })
 
 test("a refusal for a secret names the line and the kind in the command, never the value", async ($, on) => {
-  kit(on, { root: "/work", git: "repo", jev: decide(0.95, 0.05) })
+  kit(on, { root: "/work", git: "repo", hides: VALUE, jev: decide(0.95, 0.05) })
   await $.command.run(run("global on"))
-  const verdict = await $.tool.check(bash(`make one\nmake two\nmytool ${HEX40}`))
-  expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("a Jev allow does not count: line 3, a run of 40 hex digits)")])
-  expect(verdict.reason).not.toContain(HEX40)
+  const verdict = await $.tool.check(bash(`make one\nmake two\nmytool ${VALUE}`))
+  expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("a Jev allow does not count: line 3, the secrets library calls it made-up)")])
+  expect(verdict.reason).not.toContain(VALUE)
   // The control: the same command without the value is allowed by the same Jev answer.
   expect((await $.tool.check(bash("make one\nmake two\nmytool x"))).decision).toBe("allow")
 })
 
 test("a refusal for a secret seen only in the list of deleted files says so and names no line", async ($, on) => {
   const temp = "/private/var/folders/aa/bb/T/fixture-dir"
-  kit(on, { root: "/work", git: "repo", dirs: ["/private/var/folders/aa/bb/T", temp], listings: { [temp]: [HEX40] }, jev: decide(0.95, 0.05) })
+  kit(on, { root: "/work", git: "repo", dirs: ["/private/var/folders/aa/bb/T", temp], listings: { [temp]: [VALUE] }, hides: VALUE, jev: decide(0.95, 0.05) })
   await $.command.run(run("global on"))
   const verdict = await $.tool.check(bash(`rm -rf ${temp} && make all`))
-  expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("a Jev allow does not count: in the list of what it would delete, a run of 40 hex digits")])
-  expect(verdict.reason).not.toContain(HEX40)
+  expect([verdict.decision, verdict.reason]).toEqual(["deny", expect.stringContaining("a Jev allow does not count: in the list of what it would delete, the secrets library calls it made-up")])
+  expect(verdict.reason).not.toContain(VALUE)
 })
 test("redactForJev: longest literal first, case aliases, then the generic patterns and the secret shield", async () => {
   const context = { roots: ["/Users/fixture-user/code/proj"], worktrees: [], home: "/Users/fixture-user", literals: ["fixture-client"] }
@@ -584,7 +587,7 @@ test("redactForJev: longest literal first, case aliases, then the generic patter
   expect(out.secret).toBe(false)
   // WHY the key is built from two parts: a full key-shaped literal in the source trips the pre-commit secret scanner.
   const key = "AKIA" + "IOSFODNN7EXAMPLE"
-  // WHY a stand-in shield (TRDD-1H5E0GI7): the library release runs as a child process and reaches redactForJev as a function; this one hides the key and reports one hit. Without a shield (library missing) the net alone runs and a 20-character key is below its floor, so Jev gets the evidence as it stands.
+  // WHY a stand-in shield (TRDD-1H5E0GI7): the library release runs as a child process and reaches redactForJev as a function; this one hides the key and reports one hit. Without a shield nothing is redacted here, and judgeCommand sends nothing.
   const shield = async (input: unknown) => ({ ok: true as const, value: String(input).replace(key, "[REDACTED-KEY]"), hits: String(input).includes(key) ? 1 : 0 })
   const shielded = await redactForJev(`echo ${key}`, context, shield)
   expect([shielded.secret, shielded.text]).toEqual([true, "echo [REDACTED-KEY]"])
@@ -1313,9 +1316,11 @@ test("presence: a secret in the command, or a Jev run that fails, is also refuse
   await $.prompt.submit({ text: "go on", wait: false, origin: { kind: "composer" } })
   world.now = 1_000_000 + 60_000
   const dialog = async (command: string) => (await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: { command } })).decision?.behavior
-  // A long unlabeled token is a secret for the mod's own net: a Jev allow does not count, so the answer is an abstain.
-  const token = ["aB3dE5gH7jK9", "mN1pQ3sT5vX7", "zC9bF2hJ4lM6"].join("")
-  expect(await dialog(`mytool --token ${token}`)).toBe("deny")
+  // A Jev allow does not count for a command that holds a secret, so the answer is an abstain.
+  world.hides = "made-up-value"
+  expect(await dialog("mytool --token made-up-value")).toBe("deny")
+  world.hides = undefined
+  expect(await dialog("mytool --token made-up-value")).toBe("allow")
   world.jevRuns = [null, null]
   expect(await dialog("make hello")).toBe("deny")
 })

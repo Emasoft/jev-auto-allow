@@ -1634,7 +1634,7 @@ async function inactiveAnswer($: EngineInterface, command: string, removal: bool
 
 // The local input-size gate of the old evidence builder: an input too large for the decide schema is denied with a split-it reason, 0 Jev runs. Its text never crosses the process boundary.
 async function evidenceGate(context: AskContext): Promise<{ decision: "deny"; reason: string } | null> {
-  // WHY no shield argument: this gate only measures the size of evidence that is never sent, and an oversize input must deny without the library starting a process (TRDD-1H5E0GI7); the net alone redacts here.
+  // WHY no shield argument: this gate only measures the size of evidence that is never sent, and an oversize input must deny without the library starting a process (TRDD-1H5E0GI7).
   const evidence = await buildEvidenceParts(context.tool, context.input, { cwd: "", rule: context.rule }, FULL_CONTENT_DEFAULT)
   if (evidence.ok) return null
   return {
