@@ -1117,6 +1117,73 @@ test("janitor rule: a script that is a regular file inside the data folder is al
   expect(jevCalls(calls)).toEqual([])
 })
 
+// WHY both settings: with Jev off and the default yes, and with a confident Jev, everything that no rule stops is allowed, so a deny here can only come from the deletion policy.
+for (const jev of ["off", "on"] as const) test(`issue 116: the safe-delete steps of a chain get the path check of a plain call, Jev ${jev}`, async ($, on) => {
+  const root = "/repo-chain"
+  kit(on, { root, git: "repo", versions: ["3.11.1"], dirs: [`${root}/src`, "/opt/other"], failedLookups: ["/odd"], jev: decide(0.99, 0.01) }, { jev, yesNoDefault: "yes" })
+  await $.command.run(run("global on"))
+  const trash = `"${script("3.11.1")}" --`
+  const wanted: [string, string][] = [
+    [`${trash} ${root}/src/a.ts; echo done`, "allow"], [`git status --short\nuv run --script ${trash} ${root}/src/a.ts && ls`, "allow"], [`cd ${root}/src && ${trash} a.ts`, "allow"], [`F=${root}/src/a.ts; ${trash} "$F" | tail -3`, "allow"],
+    [`${trash} ${root}/.git/config; echo done`, "deny"], [`ls; ${trash} ${root}/src/a.ts ${HOME}/notes.txt`, "deny"], [`${trash} ${root}/src/a.ts; ${trash} ${root}/.git/config`, "deny"], [`cd /opt/other && ${trash} a.ts`, "deny"], [`cd ${root}/src && ${trash} ../.git/config; ${trash} ${root}/.git/config`, "deny"],
+    // A script of the same name elsewhere: its paths count like those of an rm.
+    [`ls; "/elsewhere/safe_delete.py" -- ${root}/src/a.ts`, "deny"], [`ls; "/elsewhere/safe_delete.py" -- ${root}/.git/config`, "deny"],
+    // The folder does not exist, so the cd fails and the path counts from the project.
+    [`cd /no/such && ${trash} src/a.ts`, "allow"],
+    // The folder cannot be looked up: the path may lie there, outside the project.
+    [`cd /odd && ${trash} src/a.ts`, "deny"],
+    // Only named, not run.
+    [`echo "${script("3.11.1")} -- ${root}/.git/config"; ls`, "allow"], [`grep -n main ${script("3.11.1")}; ls ${root}`, "allow"],
+  ]
+  for (const [command, want] of wanted) expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, want])
+  // The path in a variable, and the reason: the deletion policy said no, not another rule.
+  const refused: [string, string][] = [
+    [`F=${root}/.git/config; ${trash} "$F" | tail -3`, "reaches a protected path"], [`F=${HOME}/notes.txt; ${trash} "$F" | tail -3`, "one of its paths is outside them"],
+    [`D=${root}; ls && ${trash} "$D/src/a.ts" "$D/.git/config"`, "reaches a protected path"], [`${trash} ${root}/.git/config; echo done`, "reaches a protected path"], [`cd /opt/other && ${trash} a.ts`, "one of its paths is outside them"],
+  ]
+  for (const [command, why] of refused) {
+    const answer = (await $.tool.check(bash(command))) as { decision?: string; reason?: string }
+    expect([command, answer.decision, answer.reason]).toEqual([command, "deny", expect.stringContaining(why)])
+  }
+})
+
+test("issue 116: a tracked file that a chain gives to safe-delete is committed before the chain runs, and a failed commit refuses it", async ($, on) => {
+  const root = "/repo-chain-ckpt"
+  const world: World = { root, git: "repo", versions: ["3.11.1"], dirs: [`${root}/src`], tracked: [`${root}/src/a.ts`], committed: { "src/a.ts": { entries: entry("src/a.ts") } }, staged: true, snapshot: true, verdict: "allow" }
+  const { calls, ran } = kit(on, world, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("global on"))
+  const steps = () => calls.filter((call) => call.argv[0] === "git" && ["add", "commit"].includes(gitSub(call)[0] ?? "")).map((call) => gitSub(call)[0])
+  const command = `cd ${root}/src && "${script("3.11.1")}" -- a.ts; echo done`
+  await $.tool.call({ tool: "Bash", command })
+  expect([ran, steps()]).toEqual([[command], ["add", "commit"]])
+  // A chain that only names the script makes no commit.
+  await $.tool.call({ tool: "Bash", command: `echo "${script("3.11.1")} -- src/a.ts"; ls` })
+  expect(steps()).toEqual(["add", "commit"])
+  const before = ran.length
+  world.failGit = "commit"
+  const failed = (await $.tool.call({ tool: "Bash", command })) as { isError?: boolean; text?: string }
+  expect([failed.isError, failed.text ?? "", ran.length]).toEqual([true, expect.stringContaining("could not commit a checkpoint"), before])
+})
+
+// WHY both settings: with Jev off and the default yes, and with a confident Jev, everything that no rule stops is allowed, so a deny here can only come from the deletion policy.
+for (const jev of ["off", "on"] as const) test(`issue 115: every plain safe-delete call goes through the deletion policy, Jev ${jev}`, async ($, on) => {
+  const root = "/repo-sd"
+  kit(on, { root, git: "repo", versions: ["3.11.1"], jev: decide(0.99, 0.01) }, { jev, yesNoDefault: "yes" })
+  await $.command.run(run("global on"))
+  const many = Array.from({ length: 65 }, (_, n) => `${root}/src/f${n}`).join(" ")
+  const wanted: [string, string][] = [
+    [`${root}/src/a.ts -- ${root}/src/b.ts`, "allow"], [`${root}/src/a.ts -- ${root}/.git/config`, "deny"], [`${root}/.git/config -- ${root}/src/a.ts`, "deny"], [`${HOME}/notes.txt -- ${root}/src/a.ts`, "deny"],
+    [many, "deny"], [`-- ${many}`, "deny"], [`-- ${root}/src/../.git/config`, "deny"], [`--force ${root}/src/a.ts`, "deny"],
+    // Nothing is moved.
+    [`-n ${root}/.git/config`, "allow"], ["--help", "allow"],
+    // The same forms as a step of a chain.
+    [`${root}/src/a.ts -- ${root}/src/b.ts; ls`, "allow"], [`${root}/src/a.ts -- ${root}/.git/config; ls`, "deny"], [`${many}; ls`, "deny"], [`-- ${root}/src/../.git/config && ls`, "deny"], [`--force ${root}/src/a.ts | tail -3`, "deny"], [`-n ${root}/.git/config; ls`, "allow"],
+  ]
+  for (const [args, want] of wanted) expect([args.slice(0, 60), (await $.tool.check(bash(`"${script("3.11.1")}" ${args}`))).decision]).toEqual([args.slice(0, 60), want])
+  const refusal = (await $.tool.check(bash(`"${script("3.11.1")}" ${many}`))) as { reason?: string }
+  expect(refusal.reason).toContain("at most 64 paths")
+})
+
 test("janitor rule: a link, a folder, a real path outside the folder or a missing file is judged like any command", async ($, on) => {
   const world: World = { root: "/repo-janitor", git: "repo", jev: unsure }
   const { calls } = kit(on, world, { jev: "on", yesNoDefault: "no" })

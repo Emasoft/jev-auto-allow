@@ -44,23 +44,26 @@ export function timedTest(name: string, options: { timeoutMs: number }, body: ()
   })
 }
 
-export function fastestMs(run: () => unknown, runs = 3): number {
+// The fastest of at most three runs, in milliseconds, for the one question whether it is under limit.
+// WHY it stops at the first run under the limit: later runs cannot change that answer. Plain loops are far slower in the test runner than in bun (one took 146 s against 15 s, at different loads), so three runs of every long input took minutes on a busy host, beside tests that have 5 s.
+export function fastestMs(run: () => unknown, limit: number, now = nowMs): number {
   let best = Infinity
-  for (let i = 0; i < runs; i++) {
-    const started = nowMs()
+  for (let i = 0; i < 3 && best >= limit; i++) {
+    const started = now()
     run()
-    best = Math.min(best, nowMs() - started)
+    best = Math.min(best, now() - started)
   }
   return best
 }
 
-export async function fastestMsAsync(run: () => Promise<unknown>, runs = 3): Promise<number> {
+export async function fastestMsAsync(run: () => Promise<unknown>, limit: number, now = nowMs): Promise<number> {
   let best = Infinity
-  for (let i = 0; i < runs; i++) {
-    const started = nowMs()
+  for (let i = 0; i < 3 && best >= limit; i++) {
+    const started = now()
     await run()
-    best = Math.min(best, nowMs() - started)
+    best = Math.min(best, now() - started)
   }
   return best
 }
+
 export const _sink = (): number => sink

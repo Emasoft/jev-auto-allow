@@ -42,6 +42,16 @@ test("anything that is not one simple janitor command is an ordinary command", (
   for (const command of other) expect(parseJanitorCall(command, HOME)).toBeNull()
 })
 
+test("the janitor rule answers for safe-delete only when nothing is moved (issue 115)", () => {
+  const trash = `${CACHE}/3.11.1/scripts/safe_delete.py`
+  for (const args of ["-n a.txt", "a.txt --dry-run", "--help", "-h a.txt", ""]) expect([args, parseJanitorCall(`${trash} ${args}`.trim(), HOME)]).toEqual([args, trash])
+  const many = Array.from({ length: 65 }, (_, n) => `f${n}`).join(" ")
+  for (const args of ["a.txt", "-- a.txt", "a.txt -- b.txt", "-- -n", "a.txt -- -n", "--force a.txt", "-nx a.txt", many]) for (const prefix of ["", "uv run --script "]) {
+    const command = `${prefix}${trash} ${args}`
+    expect([command, parseJanitorCall(command, HOME)]).toEqual([command, null])
+  }
+})
+
 test("the safe-delete call keeps its removal policy", () => {
   expect(parseJanitorCall(`uv run ${CACHE}/3.11.1/scripts/safe_delete.py a.txt`, HOME)).toBeNull()
   expect(parseJanitorCall(`${CACHE}/3.11.1/scripts/safe_delete.py -- a.txt`, HOME)).toBeNull()

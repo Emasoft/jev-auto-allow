@@ -2953,8 +2953,8 @@ export function parseJanitorCall(rawCommand: string, home: string): string | nul
   if (i === null) return null
   const script = words[i]
   if (script === undefined || hasDotComponent(script) || words.slice(i + 1).some((word) => hasDotComponent(word))) return null
-  // The recognised safe-delete call keeps its removal policy: its operands are what it deletes (3c), so it is never allowed here.
-  if (parseSafeDelete(command, home) !== null) return null
+  // Safe-delete keeps its removal policy: its operands are what it deletes (3c), so this rule answers only for a call that moves nothing. WHY by its name and not by parseSafeDelete: a call that parseSafeDelete could not read was allowed here with no path checked (issue 115).
+  if (script.endsWith("/safe_delete.py") && safeDeleteArguments(words.slice(i + 1))?.moves !== false) return null
   if (script.startsWith(data + "/")) return script
   // A script of the cache tree must sit in a semver folder: a lookalike folder is an ordinary command.
   if (script.startsWith(cache + "/") && SEMVER.test(script.slice(cache.length + 1).split("/")[0] ?? "")) return script
@@ -3379,6 +3379,17 @@ export function shellWord(word: string): string {
 }
 
 export type SafeDeleteCall = { version: string; script: string; operands: string[] }
+// What stands behind the safe-delete script, read as the script reads it: before a -- the words with a dash are options, and paths stand before and after it. null: an option it does not have. moves false: it only prints (-n, --help) or has no path.
+// WHY here and not by hand in each reader (issue 115): a call that one reader took and the other did not was allowed with no path checked.
+const PRINTING_OPTIONS = new Set(["-n", "--dry-run", "-h", "--help"])
+function safeDeleteArguments(words: readonly string[]): { operands: string[]; moves: boolean } | null {
+  const end = words.indexOf("--")
+  const before = end < 0 ? words : words.slice(0, end)
+  const options = before.filter((word) => word.startsWith("-"))
+  if (options.some((word) => !PRINTING_OPTIONS.has(word))) return null
+  const operands = [...before.filter((word) => !word.startsWith("-")), ...(end < 0 ? [] : words.slice(end + 1))]
+  return { operands, moves: options.length === 0 && operands.length > 0 }
+}
 const SAFE_DELETE_OPERANDS_MAX = 64
 
 // F: the recognised safe-delete call, by text only: optional `uv run [--script] [--quiet]`, the script under the janitor tree of this home with a semver folder, an optional --, then one or more operands. register.tsx then checks that the script is a regular file, not a link, whose real path stays in the tree.
@@ -3387,17 +3398,8 @@ export function parseSafeDelete(command: string, home: string, anyScript = false
   const tree = janitorTree(home)
   const words = plainWords(command)
   if (words === null || (tree === null && !anyScript)) return null
-  let i = 0
-  if (words[0] === "uv") {
-    if (words[1] !== "run") return null
-    i = 2
-    const seen = new Set<string>()
-    for (let w = words[i]; w === "--script" || w === "--quiet"; w = words[i]) {
-      if (seen.has(w)) return null
-      seen.add(w)
-      i++
-    }
-  }
+  const i = afterUvRun(words)
+  if (i === null) return null
   const script = words[i]
   if (script === undefined) return null
   let version = ""
@@ -3409,12 +3411,42 @@ export function parseSafeDelete(command: string, home: string, anyScript = false
     version = rest[0] ?? ""
     if (rest.length !== 3 || !SEMVER.test(version) || rest[1] !== "scripts" || rest[2] !== "safe_delete.py") return null
   }
-  i++
-  let operands = words.slice(i)
-  if (operands[0] === "--") operands = operands.slice(1)
-  else if (operands.some((word) => word.startsWith("-"))) return null
-  if (operands.length === 0 || operands.length > SAFE_DELETE_OPERANDS_MAX || operands.some((word) => hasDotComponent(word))) return null
-  return { version, script, operands }
+  const given = safeDeleteArguments(words.slice(i + 1))
+  if (given === null || !given.moves || given.operands.length > SAFE_DELETE_OPERANDS_MAX || given.operands.some((word) => hasDotComponent(word))) return null
+  return { version, script, operands: given.operands }
+}
+
+// A plain call of the janitor safe-delete script that moves something the policy cannot read: too many paths, a . or .. in one, an option the script does not have. Such a call is refused, because nothing else would look at its paths (issue 115). A step of a readable chain is asked the same way (safeDeleteInChain).
+// anyScript: any script of that name. WHY only for the checks that ran into a failure: a script of the same name elsewhere can have options of its own, so refusing it always would be wrong; after a failure one refusal too many is better than an unseen deletion.
+export function unreadSafeDelete(command: string, home: string, anyScript = false): boolean {
+  const words = plainWords(command)
+  const tree = janitorTree(home)
+  const i = words === null ? null : afterUvRun(words)
+  if (words === null || i === null) return false
+  const script = words[i] ?? ""
+  if (!(script === "safe_delete.py" ? anyScript : script.endsWith("/safe_delete.py") && (anyScript || (tree !== null && script.startsWith(tree + "/"))))) return false
+  return safeDeleteArguments(words.slice(i + 1))?.moves !== false && parseSafeDelete(command, home, anyScript) === null
+}
+
+// The safe-delete calls in a chain that shellSteps can read, with the folder of a leading cd (null: none). null: no such call, a plain call (parseSafeDelete reads it), or a chain that cannot be read; those stay as they were.
+// WHY (issue 116): of 77 different real calls of five days 31 stood in a chain, and there no path was checked and no saving commit was made, although staged files are to be committed before a safe delete of tracked files (owner, 2026-12-06). WHY it never allows anything: the other steps need their own judge (owner, same day).
+export type SafeDeleteChain = { folder: string | null; calls: SafeDeleteCall[]; hasUnread: boolean }
+export function safeDeleteInChain(command: string, home: string): SafeDeleteChain | null {
+  // WHY the name first: almost no command holds it, and the reader of chains is not free.
+  if (!command.includes("safe_delete.py") || plainWords(command) !== null) return null
+  const steps = shellSteps(command, home)
+  if (steps === null) return null
+  // A script of the same name elsewhere (version "") counts too: its paths are what it removes, like those of an rm.
+  const texts = steps.map((step) => step.map(literalWord).join(" "))
+  const calls = texts.flatMap((step) => parseSafeDelete(step, home) ?? parseSafeDelete(step, home, true) ?? [])
+  // WHY kept and not dropped: the paths of such a step would go unchecked while those of its neighbours are.
+  // Without a home folder only the checks after a failure ask, see unreadSafeDelete.
+  const hasUnread = texts.some((step) => unreadSafeDelete(step, home, janitorTree(home) === null))
+  if (calls.length === 0 && !hasUnread) return null
+  const cd = steps[0]?.[0] === "cd" ? steps[0] : null
+  if (cd === null) return { folder: null, calls, hasUnread }
+  // cd alone goes home and cd - goes back: the folder is not in the text.
+  return cd.length === 2 && !(cd[1] as string).startsWith("-") ? { folder: cd[1] as string, calls, hasUnread } : null
 }
 
 // The exact remedy printed in a 3c deny. script null: the janitor is not installed, so only the person can remove the paths.

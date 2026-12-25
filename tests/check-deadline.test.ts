@@ -432,6 +432,10 @@ test("a host allow whose check fails is denied for a deletion and stands for any
   const dialog = ((await $.classic.PermissionRequest({ tool_name: "Bash", tool_input: DELETION })).decision as { behavior?: string; message?: string } | undefined) ?? {}
   expect([dialog.behavior, HOST_CHECK_FAILED.test(dialog.message ?? "")]).toEqual(["deny", true])
   expect((await $.tool.check({ tool: "Bash", input: { command: "ls /work" }, tool_use_id: "failed-listing" })).decision).toBe("allow")
+  // A safe-delete step of a chain is a deletion here too (issue 116); a chain that only names the script is not.
+  expect((await $.tool.check({ tool: "Bash", input: { command: "/x/scripts/safe_delete.py -- /work/a.ts; ls" }, tool_use_id: "failed-chain" })).decision).toBe("deny")
+  expect((await $.tool.check({ tool: "Bash", input: { command: 'echo "/x/scripts/safe_delete.py -- a.ts"; ls' }, tool_use_id: "failed-naming" })).decision).toBe("allow")
+  for (const [n, command] of ["/x/scripts/safe_delete.py --force /work/a.ts", "ls; /x/scripts/safe_delete.py ../a.ts"].entries()) expect([command, (await $.tool.check({ tool: "Bash", input: { command }, tool_use_id: `failed-unread-${n}` })).decision]).toEqual([command, "deny"])
 })
 
 test("at the deadline the host verdict stands when the mod was last read off", async ($, on) => {

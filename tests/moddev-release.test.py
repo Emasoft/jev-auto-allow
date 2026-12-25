@@ -26,6 +26,8 @@ CUT = "E     (fail) the file ran to its end [1.00ms]\nE       Error: a call was 
 NAMES = {"long input, in linear time"}
 for name, log, want in (
     ("a test over the limit is slow", SLOW, (1, [], 0)),
+    ("a test over a longer limit of its own is slow", SLOW.replace("5000 ms", "120000 ms"), (1, [], 0)),
+    ("a wrong answer that quotes a time-out is not", WRONG + "E       Received: \"Error: timed out after 5000 ms\"\n", (0, ["a wrong answer"], 0)),
     ("a speed test by its exact name is slow", SPEED, (1, [], 0)),
     ("a wrong answer is not", WRONG, (0, ["a wrong answer"], 0)),
     ("a wrong answer right before a slow test is not", WRONG + SLOW, (1, ["a wrong answer"], 0)),

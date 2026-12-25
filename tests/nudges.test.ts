@@ -278,16 +278,32 @@ test('nothing is sent or counted while a dialog is open; it is looked at again e
   expect(state.sent.length).toBe(2)
 })
 
+// WHY the 8 days are not walked through: that is 2304 looks, minutes of work on a busy host. The first looks and the start of the hold are the mod's own; then the saved start is moved back, until the mod saves again. LIMIT: a fault that shows only after hundreds of looks is not seen.
 test('a dialog open for 8 days ends the wait with one log line', { timeoutMs: 120_000 }, async ($, on) => {
   const state = kit(on)
+  let movedBack = 0
+  on('state.get', async (_$, e, next) => {
+    const answer = await next(e)
+    const series = answer.value?.value as { sent: number; wait: { dialogSince?: number } | null } | undefined
+    if (movedBack === 0 || e.key !== 'retry' || answer.value === undefined || series?.wait?.dialogSince === undefined) return answer
+    return { value: { ...answer.value, value: { ...series, wait: { ...series.wait, dialogSince: series.wait.dialogSince - movedBack } } } }
+  })
+  on('state.set', async (_$, e, next) => {
+    if (e.key === 'retry') movedBack = 0
+    return next(e)
+  })
   await $.command.run(slash('global on'))
   await $.turn.start({ text: 'fix the bug', turnId: 't' })
   const gaveUp = () => state.logs.filter(line => line.includes('for 8 days a dialog has been open or the person has been typing')).length
   await $.session.state({ status: 'waiting', waitingFor: 'dialog open' })
   await $.classic.StopFailure({ error: 'overloaded' })
   await $.turn.complete(done('error'))
-  await state.clock.advance(MINUTE + 8 * DAY - 1)
-  expect(gaveUp()).toBe(0)
+  // Looks at 1, 6 and 11 minutes; the hold began at the first.
+  await state.clock.advance(11 * MINUTE)
+  movedBack = 8 * DAY - 20 * MINUTE
+  // The look at 16 minutes is 5 minutes short of 8 days, the one at 21 minutes is exactly 8 days after the start.
+  await state.clock.advance(10 * MINUTE - 1)
+  expect([gaveUp(), movedBack]).toEqual([0, 0])
   await state.clock.advance(1)
   expect(gaveUp()).toBe(1)
   await $.session.state({ status: 'idle' })

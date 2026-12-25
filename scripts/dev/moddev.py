@@ -594,7 +594,8 @@ def failed_tests(log, speed_tests):
             file = heading[1]
         elif found is None:
             continue
-        elif "timed out after 5000 ms" in text or "exceeded 40000ms budget" in text or found[1] in speed_tests:
+        # WHY any limit: a test with a longer limit of its own runs out of it on a busy machine too (120 s, two release runs of 2026-12-23 and 2026-12-24). A test that truly hangs is tried again as well, up to CALM_RUNS times; it still fails every run, so nothing is published.
+        elif re.search(r"(?m)^E?\s*Error: timed out after \d+ ms$", text) or "exceeded 40000ms budget" in text or found[1] in speed_tests:
             slow += 1
             slow_files.add(file)
         elif found[1] == CUT_SHORT:

@@ -74,7 +74,7 @@ import {
   janitorDataTree,
   janitorTree,
   lexicalPath,
-  literalRemoval,
+  safeDeleteInChain, type SafeDeleteChain, unreadSafeDelete, literalRemoval,
   nearUnder,
   newestSemver,
   parseRemoval,
@@ -992,6 +992,22 @@ async function worktreeOutcome($: EngineInterface, call: WorktreeRemoval, comman
 }
 
 // Spec B steps 2-4 for one Bash command: the blast radius parse, the prohibitions (3a-3e, most restrictive wins), then the fixed allows. Never calls Jev.
+// Where the paths of the safe-delete steps of a chain lie. WHY the folder of the cd only when it exists: otherwise the cd fails, and the steps run where the session is or not at all. WHY both places when the lookup fails: then nobody knows which one holds.
+async function chainTargets($: EngineInterface, chain: SafeDeleteChain, cwd: string): Promise<PolicyTarget[]> {
+  let bases = [cwd]
+  if (chain.folder !== null) {
+    const folder = lexicalPath(chain.folder.startsWith("/") ? chain.folder : `${cwd}/${chain.folder}`)
+    try {
+      if ((await $.fs.stat(folder)).kind === "dir") bases = [folder]
+    } catch {
+      if (await $.fs.exists(folder).catch(() => true)) bases = [folder, cwd]
+    }
+  }
+  const at = (operand: string) => (operand.startsWith("/") ? [operand] : bases.map((base) => `${base}/${operand}`))
+  return chain.calls.flatMap((call) => call.operands.flatMap(at)).map((path) => ({ abs: lexicalPath(path), glob: false, dir: "" }))
+}
+
+const UNREAD_SAFE_DELETE_REASON = "the paths of this safe-delete call cannot be read, so nobody can check what it removes: at most 64 paths in one call, no . or .. in a path, no option but -n. Run instead: "
 async function removalPolicy($: EngineInterface, command: string, env: AskPathEnv): Promise<PolicyOutcome> {
   // 3e: `git rm --cached` deletes no file, so it is never prohibited; written alone it is a fixed allow (step 4).
   if (gitRmCachedOnly(command)) return { kind: "allow" }
@@ -1001,10 +1017,12 @@ async function removalPolicy($: EngineInterface, command: string, env: AskPathEn
     if (outcome !== null) return outcome
   }
   const parsed = parseRemoval(command)
+  if (unreadSafeDelete(command, env.home) || safeDeleteInChain(command, env.home)?.hasUnread === true) return { kind: "deny", reason: UNREAD_SAFE_DELETE_REASON + safeDeleteRemedy(await newestSafeDelete($, env.home), ["<each path>"]) }
   const call = parseSafeDelete(command, env.home)
   const shape = call ?? parseSafeDelete(command, env.home, true)
+  const chain = shape === null ? safeDeleteInChain(command, env.home) : null
   const unknownBoundaries: Boundaries = { known: false }
-  if (!parsed.isRemoval && !parsed.unread && shape === null) return { kind: "none", removal: false, known: false, boundaries: unknownBoundaries }
+  if (!parsed.isRemoval && !parsed.unread && shape === null && chain === null) return { kind: "none", removal: false, known: false, boundaries: unknownBoundaries }
   const tree = janitorTree(env.home)
   const recognised = call !== null && tree !== null && (await scriptVerified($, tree, call.script)) ? call : null
   // The project root is the real session root; a root the engine did not supply cannot place anything inside it.
@@ -1022,6 +1040,12 @@ async function removalPolicy($: EngineInterface, command: string, env: AskPathEn
   for (const target of removalTargets) classified.push(await classifyTarget($, target, scope))
   const safeDeleteClassified: Classified[] = []
   if (recognised !== null) for (const target of operandTargets) safeDeleteClassified.push(await classifyTarget($, target, scope))
+  // The paths of the safe-delete steps of a chain (issue 116): refused where a plain call would be, and never a reason to allow the chain.
+  if (chain !== null) for (const step of chain.calls) {
+    // As for a plain call: only the verified script of the janitor moves its files to the trashcan; for any other the paths are ordinary removal targets.
+    const isJanitor = step.version !== "" && tree !== null && (await scriptVerified($, tree, step.script))
+    for (const target of await chainTargets($, { ...chain, calls: [step] }, env.cwd)) (isJanitor ? safeDeleteClassified : classified).push(await classifyTarget($, target, scope))
+  }
 
   // Orchestrator corrections 2026-12-06 and USER directive 7 point 3: a move removes its source (blast-radius.ts, Operand.moveDest) only when the source would be prohibited or checkpointed if removed AND the destination is a temp folder, a cache or outside the project and its worktrees. So a move that lands inside the project or a worktree is dropped here (mv ~/Downloads/data.csv ./data/ is not a removal), and so is a moved temp or cache source (its removal would be fixed-allowed anyway). WHY a protected source is never dropped: moving .git or the project root inside the project still destroys it. A remote or computed destination (null) counts as outside.
   const movedAway: Classified[] = []
@@ -1064,6 +1088,8 @@ async function removalPolicy($: EngineInterface, command: string, env: AskPathEn
     }
   }
 
+  // WHY removal only for another script's paths: with the janitor's own script the chain holds no deletion that needs a judge, so the rest is judged like any command.
+  if (chain !== null && !parsed.isRemoval && !parsed.unread) return { kind: "none", removal: classified.length > 0, known: boundaries.known, boundaries }
   // 4: the fixed allows, only when the boundaries are known (spec G: a git error allows nothing that depends on them).
   if (boundaries.known && !hidden) {
     const literal = literalRemoval(command)
@@ -1271,12 +1297,16 @@ async function checkpointPlan($: EngineInterface, command: string): Promise<Chec
   const parsed = parseRemoval(command)
   // WHY the parse before any lookup: a command with no removal part needs no session, file or git call, so a plain `ls` is never blocked by a lookup that fails.
   const shape = parseSafeDelete(command, "", true)
-  if (!parsed.isRemoval && !parsed.unread && shape === null) return null
+  const mayBeChain = shape === null && command.includes("safe_delete.py")
+  if (!parsed.isRemoval && !parsed.unread && shape === null && !mayBeChain) return null
   const env = await pathEnv($)
+  const chain = mayBeChain ? safeDeleteInChain(command, env.home) : null
+  if (!parsed.isRemoval && !parsed.unread && shape === null && chain === null) return null
   const boundaries = await boundariesOf($, env.realRoot)
   const containers = [...new Set([env.realRoot, ...(boundaries.known ? boundaries.roots : [])])].sort((a, b) => b.length - a.length)
   const { targets, hidden } = policyTargets(parsed, env.cwd, env.home)
   for (const operand of shape?.operands ?? []) targets.push({ abs: lexicalPath(operand.startsWith("/") ? operand : `${env.cwd}/${operand}`), glob: false, dir: "" })
+  if (chain !== null) targets.push(...(await chainTargets($, chain, env.cwd)))
   const byHolder = new Map<string, Omit<Checkpoint, "holder">>()
   for (const target of targets) {
     const real = await targetRealPath($, target)
@@ -1636,7 +1666,7 @@ function removalShaped(tool: string, input: unknown): boolean {
   const command = tool === "Bash" ? (input as { command?: unknown } | null)?.command : undefined
   if (typeof command !== "string") return false
   const parsed = parseRemoval(command)
-  return parsed.isRemoval || parsed.unread || parseSafeDelete(command, "", true) !== null
+  return parsed.isRemoval || parsed.unread || parseSafeDelete(command, "", true) !== null || safeDeleteInChain(command, "") !== null || unreadSafeDelete(command, "", true)
 }
 
 // WHY "Retry" and not "ask the person": USER 2026-12-06, the mod never waits for the person; withNudge adds the directive-6 nudge at the hook exit.

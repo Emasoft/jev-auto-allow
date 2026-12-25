@@ -122,7 +122,7 @@ timedTest("TRDD-TQM4PELK: long inputs are judged fast", { timeoutMs: 120_000 }, 
     "x=\x22 ".repeat(20000) + "git push $x",
   ]
   for (const command of long) {
-    const ms = fastestMs(() => codeFloor("Bash", { command }, env))
+    const ms = fastestMs(() => codeFloor("Bash", { command }, env), 3000)
     expect([command.slice(0, 20), ms < 3000]).toEqual([command.slice(0, 20), true])
   }
 })
@@ -204,7 +204,7 @@ timedTest("TRDD-3Q6FZ6FI, TRDD-C26MQYB6: long inputs are judged fast", { timeout
     "git push " + "-o a ".repeat(10000) + "origin",
   ]
   for (const command of long) {
-    const ms = fastestMs(() => codeFloor("Bash", { command }, env))
+    const ms = fastestMs(() => codeFloor("Bash", { command }, env), 3000)
     expect([command.slice(0, 20), ms < 3000]).toEqual([command.slice(0, 20), true])
   }
 })
@@ -223,7 +223,7 @@ timedTest("TRDD-CU6RLUDP: a command of many repeated push or reset words is judg
   ]
   for (const [command, name] of cases) {
     const got = codeFloor("Bash", { command }, env)
-    const ms = fastestMs(() => codeFloor("Bash", { command }, env))
+    const ms = fastestMs(() => codeFloor("Bash", { command }, env), 1000)
     expect([command.slice(-24), got, ms < 1000]).toEqual([command.slice(-24), name, true])
   }
 })

@@ -247,6 +247,14 @@ test("refusalAfterHookFailure: a removal or a discard command is refused, every 
     ["rm -f /private/tmp/fixture/a.txt", "removal"],
     ["rm -rf \"$X\"", "removal"],
     ["git rm src/a.ts", "removal"],
+    // A safe-delete step of a chain (issue 116); a chain that only names the script runs.
+    ["/x/scripts/safe_delete.py -- /repo/src/a.ts; ls", "removal"],
+    ["cd /repo && uv run --script /x/scripts/safe_delete.py src/a.ts", "removal"],
+    ['echo "/x/scripts/safe_delete.py -- a.ts"; ls', null],
+    // Paths that cannot be read count as well, alone and in a chain (issue 115); with -n nothing is moved.
+    ["/x/scripts/safe_delete.py --force src/a.ts", "removal"],
+    ["ls; /x/scripts/safe_delete.py ../a.ts", "removal"],
+    ["/x/scripts/safe_delete.py -n src/a.ts", null],
     ["git checkout -- a", "discard"],
     ["git stash drop", "discard"],
     ["ls", null],

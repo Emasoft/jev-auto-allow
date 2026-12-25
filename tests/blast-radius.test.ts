@@ -1234,7 +1234,7 @@ timedTest("C1: the mention scan is linear on long text", { timeoutMs: 60_000 }, 
   const long = [" ".repeat(50000) + "remove", "git " + "remove ".repeat(20000), "worktree ".repeat(10000) + "remove", "echo clean ".repeat(10000) + "git"]
   // WHY 1250 ms (batch 3b, raised 5x from 250 ms on 2026-12-11 for a host at load 60 to 100): measured on the orchestrator machine, the quadratic form of this regex took 8980 ms on the first input and the linear form 8.8 ms; 1250 ms is far from both, so load does not flake it and a quadratic regression still fails.
   for (const command of long) {
-    const ms = fastestMs(() => parseRemoval(command))
+    const ms = fastestMs(() => parseRemoval(command), 1250)
     expect([command.length, ms < 1250]).toEqual([command.length, true])
   }
 })
@@ -1347,7 +1347,7 @@ timedTest("audit 4: case-changing expansions are obfuscation forms, and the comm
   }
   // WHY 160000 and 2500 ms (review): the old bracket regexp is quadratic, 80000 of them already cost 2.7 s standalone (and about 0.9 s under the plugin runner, so about 3.6 s at 160000), so 160000 separates it from the linear form (a few ms on an idle machine) even on a fast machine. Raised 2.5x from 1000 ms on 2026-12-11, not 5x, so it stays under the 3.6 s of the quadratic form. Measured 2026-12-11 under the plugin runner at load 56 to 68: the linear form took 1.5 to 10.5 s per word at 160000 (about 2x the 80000 times), so at that load this row still fails; no bound can both pass there and catch the quadratic form.
   for (const word of ["[".repeat(160000) + "x", "${".repeat(160000) + "x", "$(".repeat(160000) + "x", "$x".repeat(160000)]) {
-    const ms = await fastestMsAsync(() => blastRadius($, word + " -rf dist", opts))
+    const ms = await fastestMsAsync(() => blastRadius($, word + " -rf dist", opts), 2500)
     expect([word.slice(0, 4), ms < 2500]).toEqual([word.slice(0, 4), true])
   }
 })

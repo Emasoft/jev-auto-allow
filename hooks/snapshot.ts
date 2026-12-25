@@ -1,4 +1,4 @@
-import { lexicalPath, parseRemoval, parseSafeDelete } from "./blast-radius.js"
+import { lexicalPath, parseRemoval, safeDeleteInChain, unreadSafeDelete, parseSafeDelete } from "./blast-radius.js"
 
 // The snapshot script run before a Bash command while the mod is on (TRDD-SICC8TLX, TRDD-EFD0GANV).
 // WHY an array of quoted lines and not a template string: the script holds `${...}` expansions, which a template or String.raw literal would read as its own placeholders. The runtime text is the lines joined with a newline, byte-identical to the tested script.
@@ -128,7 +128,7 @@ export function isDiscardCommand(command: string): boolean {
 export function refusalAfterHookFailure(command: string): "removal" | "discard" | null {
   try {
     const parsed = parseRemoval(command)
-    if (parsed.isRemoval || parsed.unread || parseSafeDelete(command, "", true) !== null) return "removal"
+    if (parsed.isRemoval || parsed.unread || parseSafeDelete(command, "", true) !== null || safeDeleteInChain(command, "") !== null || unreadSafeDelete(command, "", true)) return "removal"
     return isDiscardCommand(command) ? "discard" : null
   } catch {
     return "removal"

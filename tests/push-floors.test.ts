@@ -38,7 +38,7 @@ test("escaped quotes, escaped spaces and an exec path do not hide a push", () =>
 
 timedTest("a long run of git words is judged fast", { timeoutMs: 120_000 }, () => {
   for (const command of ["git ".repeat(20000) + "push", "git -c a=b ".repeat(5000) + "status"]) {
-    const ms = fastestMs(() => floorOf(command))
+    const ms = fastestMs(() => floorOf(command), 3000)
     expect(ms).toBeLessThan(3000)
   }
 })
