@@ -138,6 +138,12 @@ Prohibitions, most restrictive first (deny with a fixed reason, no Jev):
 4. A recognised safe-delete call with a path outside the project and its worktrees, or a protected one: denied. This holds for a safe-delete step inside a chain too, whatever its other steps are, when the parser can read the whole chain: steps joined by `;`, `&&`, `||`, `|` or a new line, with plain words, quotes and variables that the command itself set to plain text, and at most one `cd`, in front, which is followed. Such a step never makes the chain allowed: the other steps are judged as they would be without it. A safe-delete call or step whose paths cannot be read is denied, and the reason names the form to use: more than 64 paths, a `.` or `..` in a path, or an option other than `-n` and `--help`. With one of these two options nothing is moved, so the call falls under the janitor rule (issue 115). A script named `safe_delete.py` elsewhere is not refused for unreadable paths, because it can have options of its own; paths that can be read are judged like those of an `rm`. Not seen as safe-delete at all, alone or in a chain, so an ordinary command with no path checked and no checkpoint: a safe-delete step of a chain that the parser cannot read, which is the usual case, the script behind `python3` with another option than `-I`, the script behind `uv run` with another option than `--script` and `--quiet`, and a call with a wildcard, a substitution or a variable that the command did not set to plain text itself. When a check of this mod itself fails, an unreadable call written with `~/` is not seen either. When one of its files is tracked, the checkpoint described below runs before the whole chain. So a file that a `git add` in the same chain stages is not in that commit, and a `git commit` in the same chain after the safe-delete fails when the checkpoint has already taken everything that was staged, and the steps joined to it with `&&` do not run (issue 116).
 5. `git rm --cached` deletes no file and is never prohibited.
 
+What is read as a removal, and what is not:
+
+- A zsh array of file names on one line, `F=(a.md docs/*.md b.ts)`, is data (issue 112). Every word must end in a common text or source extension and stand without quotes. An array over several lines is still refused when a line starts with a name that holds a wildcard. LIMIT: a list such as `*.py` that is run as a command later is not noticed.
+- `GIT_GUARD_OTP=<code>` in front of a plain `git worktree remove` is left out, so that a second guard that asks for such a code does not make the command unreadable (issue 124). Any other variable in front ends the exception.
+- An interpreter that reads its script from standard input, also as `/dev/stdin`, counts as an unreadable removal, because nobody can see the script. LIMIT: rarer ways to give an interpreter its input are not all noticed (issue 127). That includes `node --check < file`; write `node --check file` instead.
+
 Fixed allows (no Jev), only when the whole command is exactly one of: one literal `rm` (no pipe, chain, substitution or redirect) whose targets are all temporary, cache or untracked regenerable items; the recognised safe-delete call on project paths; a `git worktree remove`, forced or not, under the conditions in "Before a worktree is removed" below; `git rm --cached <paths>`. A fixed allow needs the project boundaries: when `git worktree list` fails with anything but "not a git repository", no removal is allowed and the removal is denied (Jev on included). A root that is not a git repository has no worktrees and keeps every fixed allow. The worktree list is read once per session root and kept for the session, so a worktree added or removed later in the same session is not seen until the next session (`git worktree remove` reads it again).
 
 The one literal `rm` may also name project files that are committed and unchanged, because git restores them exactly (owner 2026-12-20). When a command deletes only such things (temporary, cache, untracked build output, committed and unchanged) and also does something else, Jev judges it and is told that the deletion loses nothing. The checkpoint described below still runs before such an `rm` of committed files: it commits whatever else is staged, and the `rm` is refused if that git step fails.
@@ -254,7 +260,7 @@ Also not covered:
 - Interpreter one-liners that build the path (`python -c "open(...)"` with a computed path), an alias, a process substitution (`bash <(...)`), a variable inside a word (`cat .en$F`) and a variable set by `read`, a file or a program.
 - `cd` then a relative path: a step into the home folder, then an append to a startup file named without its folder, is not caught (the name resolves in the working folder). `cd ~ && cat .ssh/id_rsa` IS denied, because a secret is matched by name: `.ssh/id_rsa` under any folder counts.
 - Symbolic links named in a Bash command (only file tools resolve the real path).
-- File-tool writes outside the project: the floors deny them on an ask already. A file-tool write inside the project IS checked, which matters only when the project is the home folder or holds it.
+- File-tool writes outside the project: the floors deny them on an ask already. The one exception is a Markdown file directly in the plans folder of Claude Code in the home folder (issue 70): no link, no subfolder, and not `CLAUDE.md`, `CLAUDE.local.md`, `AGENTS.md` or `GEMINI.md`. A file-tool write inside the project IS checked, which matters only when the project is the home folder or holds it.
 - Other writers and readers not in the lists: `tar -x ... -C ~/.claude/rules`, `sort -o ~/.zshrc`, `xargs` fed a path on stdin, `ssh host cat ...` (a remote read).
 - No false-denial count exists: no sample of real commands was measured.
 
@@ -326,7 +332,7 @@ Do not run `scripts/publish.py --install-hook` in a checkout that uses this scan
 
 Scanner test commands: `python3 -I tests/check-outgoing.test.py -v` and `python3 -I tests/pre-push-chain.test.py -v`.
 
-The development tool `scripts/dev/moddev.py` prints its commands with `--help`; `moddev.py validate [DIR]` runs the release validator and the CI preflight without publishing anything. Its tests are `python3 tests/moddev-<land|validate|release|sync|denials>.test.py`; no gate starts them (issue 119).
+The development tool `scripts/dev/moddev.py` prints its commands with `--help`; `moddev.py validate [DIR]` runs the release validator and the CI preflight without publishing anything. Its tests are `python3 tests/moddev-<land|validate|release|export|sync|denials>.test.py`; no gate starts them (issue 119).
 
 ## Installation
 
@@ -373,10 +379,13 @@ To remove it, run `claude plugin marketplace remove jev-auto-allow`; this also u
 - `tests/jev-auto-allow.test.ts` — tests of the switch and the permission hooks
 - `tests/settings.test.ts` — tests of the settings and the command forms
 - `tests/jev-check.test.ts` — tests of the judge chain
+- `tests/jev-check-speed.test.ts`, `tests/jev-check-speed-long.test.ts` — the speed tests of the fixed rules
 - `tests/shield-runtime.test.ts` — tests of the library download, the checksum, the runners and the failure paths
 - `tests/output-redaction.test.ts` — tests of the output redaction: the installed-copy path, the bounds, the binary strings, the PostToolUse and Bash rewrites, the switch, the write guard and the un-awaited install
 - `tests/removal-policy.test.ts` — tests of the removal policy: the closed lists, the prohibitions, the fixed allows, the redaction and the checkpoint commit
 - `tests/uploads.test.ts` — tests of the refusal of a secret sent to a website
+- `tests/plan-file.test.ts`, `tests/removal-reading.test.ts` — tests of the plan-file exception and of what is read as a removal
+- `tests/blast-radius-speed.test.ts` — the two heaviest speed tests of the removal reader
 - `tests/snapshot.test.ts` — tests of the snapshot hook: when it runs, the refusal after a failure, the 60 s skip, the log and status lines
 - `tests/nudges.test.ts` — tests of the note after a turn with trouble and of the continue prompt after an API error: the limits, the delays, the error kinds and what drops a waiting prompt
 - `tests/snapshot-real.sh` — runs the shipped snapshot script on real repositories (`sh tests/snapshot-real.sh`; the release runs it too, with 1000 files instead of 20000)

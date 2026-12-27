@@ -1,4 +1,5 @@
 import { test } from "claude-code/testing"
+import { forgetKeptResults } from "../hooks/blast-radius.js"
 
 // WHY (owner order 2026-12-17: the plugin and its tests must work under extreme host overload): at load 40 to 70 a run that costs milliseconds takes 1 to 20 s of wall time, and the plugin test runner has no CPU clock (process is undefined there; only performance and setTimeout exist, probed 2026-12-17), so a plain wall-clock limit fails with no slow code in sight. Two measures, limits unchanged:
 // 1. nowMs() is the wall clock divided by LOAD, the slowdown of this host measured by a fixed workload just before each attempt (median of 3 runs now over the fastest run seen in this process). Elapsed times read through nowMs() are in idle-host milliseconds.
@@ -31,6 +32,7 @@ export function timedTest(name: string, options: { timeoutMs: number }, body: ()
     let last: unknown
     for (let attempt = 0; attempt < TRIES; attempt++) {
       load = measureLoad()
+      forgetKeptResults()
       try {
         await body()
         return
@@ -49,6 +51,7 @@ export function timedTest(name: string, options: { timeoutMs: number }, body: ()
 export function fastestMs(run: () => unknown, limit: number, now = nowMs): number {
   let best = Infinity
   for (let i = 0; i < 3 && best >= limit; i++) {
+    forgetKeptResults()
     const started = now()
     run()
     best = Math.min(best, now() - started)
@@ -59,6 +62,7 @@ export function fastestMs(run: () => unknown, limit: number, now = nowMs): numbe
 export async function fastestMsAsync(run: () => Promise<unknown>, limit: number, now = nowMs): Promise<number> {
   let best = Infinity
   for (let i = 0; i < 3 && best >= limit; i++) {
+    forgetKeptResults()
     const started = now()
     await run()
     best = Math.min(best, now() - started)

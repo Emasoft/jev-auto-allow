@@ -342,7 +342,20 @@ function doubleQuoteEnd(chars: string[], from: number, depth: number): number {
 // Splits at UNQUOTED separators only, so a quoted `rm -rf x` (inside a grep
 // pattern, say) stays one token and is never read as a removal.
 // WHY these rules (TRDD-VBABLM1V): "&" after > or < or before > belongs to a redirect (2>&1, &>f), not a separator; $( ... ) and `...` stay whole so a substitution is never cut into commands; "(" ")" delimit a subshell; an unquoted backslash-newline is a line join; an unquoted "#" at a word start comments out the rest of the line.
-function splitSegments(command: string, docs?: HeredocBody[]): Segment[] {
+// WHY the last few results are kept: blastRadius and the readers above ask for the same command again; see tokenize for the cost.
+const keptSegments = new Map<string, { segments: readonly Segment[]; docs: readonly HeredocBody[] }>()
+function splitSegments(command: string, docs?: HeredocBody[]): readonly Segment[] {
+  let kept = keptSegments.get(command)
+  if (kept === undefined) {
+    const found: HeredocBody[] = []
+    kept = { segments: readSegments(command, found), docs: found }
+    if (keptSegments.size >= 4) keptSegments.clear()
+    keptSegments.set(command, kept)
+  }
+  if (docs !== undefined) for (const doc of kept.docs) docs.push(doc)
+  return kept.segments
+}
+function readSegments(command: string, docs?: HeredocBody[]): Segment[] {
   // The last index of a substitution whose end is known (substitutionEnd): up to there every character belongs to the current step.
   let within = -1
   const out: Segment[] = []
@@ -509,16 +522,23 @@ function splitSegments(command: string, docs?: HeredocBody[]): Segment[] {
   return out
 }
 
-function tokenize(text: string): Token[] {
+// WHY the last result is kept, here and in bareIndexes: one judgment reads the same segment up to three times. WHY it matters: on a busy machine a long command took so long that its speed tests failed (releases of 2026-12-25). WHY read-only: the callers share it.
+let lastRead: { of: string; words: readonly Token[] } | null = null
+function tokenize(text: string): readonly Token[] {
+  if (lastRead?.of !== text) lastRead = { of: text, words: readTokens(text) }
+  return lastRead.words
+}
+function readTokens(text: string): Token[] {
   const out: Token[] = []
   const chars = [...text]
   // WHY starts (C1): the UTF-16 offset of every code point, so a token span is in the unit of a RegExp index over the segment text (the net compares them).
-  const starts: number[] = []
+  const starts: number[] | null = chars.length === text.length ? null : []
   let unit = 0
-  for (const point of chars) {
+  if (starts !== null) for (const point of chars) {
     starts.push(unit)
     unit += point.length
   }
+  const startOf = (at: number): number => (starts === null ? Math.min(at, text.length) : (starts[at] ?? text.length))
   let tokStart = 0
   let cur = ''
   let quoted = false
@@ -541,7 +561,7 @@ function tokenize(text: string): Token[] {
     const ch = chars[i]
     if (ch === undefined) break
     // WHY (C1): the first character of a token that is not a blank is where its source span starts; every branch below sets started on it.
-    if (!started && ch !== " " && ch !== "\t") tokStart = starts[i] ?? 0
+    if (!started && ch !== " " && ch !== "\t") tokStart = startOf(i)
     if (escaped) {
       if (ansiEscape) cur += ch === 'n' ? '\n' : ch === 't' ? '\t' : "'\"\\".includes(ch) ? ch : '\\' + ch
       else {
@@ -637,7 +657,7 @@ function tokenize(text: string): Token[] {
     }
     if (ch === ' ' || ch === '\t') {
       if (started) {
-        out.push({ text: cur, quoted, globLive, bare: bareEnd < 0 ? cur.length : bareEnd, start: tokStart, end: starts[i] ?? text.length })
+        out.push({ text: cur, quoted, globLive, bare: bareEnd < 0 ? cur.length : bareEnd, start: tokStart, end: startOf(i) })
         cur = ''
         quoted = false
         started = false
@@ -656,7 +676,7 @@ function tokenize(text: string): Token[] {
 
 // WHY redirects are dropped: `rm foo 2>&1` has one operand; the redirect operator and its target are not paths to remove. WHY the leading character (H1 of the tier-1 review): a token is a redirect only when its FIRST character is bare, so a quoted or backslash-escaped `>out` is a file name, while `>"out"` is a redirect; testing `quoted` alone dropped the operand after an escaped `\>`.
 const REDIRECT = /^[0-9]*(?:&>>?|>>?&?|<<<|<<?&?)/
-function stripRedirects(tokens: Token[]): Token[] {
+function stripRedirects(tokens: readonly Token[]): Token[] {
   const out: Token[] = []
   for (let i = 0; i < tokens.length; i++) {
     const token = tokens[i]
@@ -864,6 +884,7 @@ function mentionOffsets(text: string): number[] {
 // WHY (C1 substitution bodies): the bodies of $( ) (parentheses counted) and of `...` in a text, with the offset of the opener. shellQuotes: a single-quoted or $-quoted span holds no substitution and a double-quoted one does (a command line); a heredoc body has no quotes (an apostrophe in it must not hide a later $( )). An unterminated opener takes the rest of the text. The net is the backstop for anything this misses: every mention in the text is counted whether or not its body was extracted.
 function substitutionBodies(text: string, shellQuotes: boolean): Array<{ start: number; body: string }> {
   const out: Array<{ start: number; body: string }> = []
+  if (!text.includes("(") && !text.includes("\x60")) return out
   let double = false
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
@@ -1016,6 +1037,7 @@ function feedsCodeRunner(text: string): boolean {
 
 // WHY (T3-4): true when the text holds an unquoted, unescaped stdin redirect that feeds a script: < file, <<< word, <&n. A heredoc << and a process substitution <( are not (the body is scanned as a heredoc, the substitution is a file argument). stripRedirects removes these operators from the tokens, so the raw text is read.
 function stdinRedirect(text: string): boolean {
+  if (!text.includes("<")) return false
   let skipTo = 0
   for (const i of bareIndexes(text)) {
     if (i < skipTo || text[i] !== "<") continue
@@ -1065,6 +1087,8 @@ function readsScriptFromStdin(word: string, rest: Token[], stdinFed: boolean): b
       if (!shell) return stdinFed
       continue
     }
+    // The input by its file name, as the script or as the file of an option (node -r /dev/stdin).
+    if (/^\/dev\/(?:stdin|fd\/0)$/.test(text)) return stdinFed || forced
     if (!text.startsWith("-") && !text.startsWith("+")) return forced
     if (shell) {
       // -o and -O (also at the end of a cluster, -euo) take the next token as their value
@@ -1081,7 +1105,18 @@ function readsScriptFromStdin(word: string, rest: Token[], stdinFed: boolean): b
 }
 
 // WHY (batch 4): the indexes of the characters of a segment text that are neither inside a quote nor escaped, so a scan for > or ( ignores a quoted one (echo "a > b") and sees a bare one wherever the tokenizer glued it.
-function bareIndexes(text: string): number[] {
+let lastBare: { text: string; indexes: readonly number[] } | null = null
+function bareIndexes(text: string): readonly number[] {
+  if (lastBare?.text !== text) lastBare = { text, indexes: readBareIndexes(text) }
+  return lastBare.indexes
+}
+// For the speed tests: without it a second timed run of the same text would be answered from memory and could not fail.
+export function forgetKeptResults(): void {
+  lastRead = null
+  lastBare = null
+  keptSegments.clear()
+}
+function readBareIndexes(text: string): number[] {
   const out: number[] = []
   let quote: string | null = null
   for (let i = 0; i < text.length; i++) {
@@ -1112,6 +1147,7 @@ function bareIndexes(text: string): number[] {
 
 // WHY (batch 4): true when the text holds an unquoted, unescaped output redirect whose target is not /dev/null or a descriptor (&1, &2): the command then stores its output in a file that may run later (for example a command that appends a line to a shell start-up file). A character scan of the segment text, not a test on tokens: a quoted word that touches a redirect operator (a quoted string glued to an append redirect) is ONE token whose bare prefix is empty, so a token test would miss it. A target that is quoted, computed or missing counts as a file (fail closed).
 function writesFile(text: string): boolean {
+  if (!text.includes(">")) return false
   let skipTo = 0
   for (const i of bareIndexes(text)) {
     if (i < skipTo) continue
@@ -1132,9 +1168,14 @@ function writesFile(text: string): boolean {
 // WHY (batch 4): one simple command is TEXT-ONLY when it is a data head (DATA_HEADS, or git with a GIT_DATA_SUBS subcommand and none of the options that run text) reached directly: no keyword, assignment, wrapper or run head before it (commandIndex 0), no file redirect, and printf without -v (which stores into a variable that a later command may run).
 // textArgs (TRDD-P4FQU9TR): also accept the text-argument tools (TEXT_ARG_TOOLS, TEXT_ARG_SUBS, gh, quicksilver); quotedHeredocCat passes false, so the $( ) body rule of batch 5 keeps its data heads only.
 function textOnlySegment(text: string, textArgs = true): boolean {
-  if (writesFile(text)) return false
+  // WHY the program first: the two scans after it read every character, and most programs are not on the lists.
+  if (!takesOnlyText(text, textArgs) || writesFile(text)) return false
   // WHY (addendum 1): zsh runs code from an unquoted ( inside an argument (a glob qualifier such as *(e:'cmd':)), so a data head with one is not text-only.
-  if (bareIndexes(text).some((at) => text[at] === "(")) return false
+  return !text.includes("(") || !bareIndexes(text).some((at) => text[at] === "(")
+}
+// A printf format that takes text or prints a percent sign. Any percent sign left without them belongs to another format. WHY not one pattern for the whole word: it was read again from every digit of a long %000...
+const TEXT_FORMAT = /%[-+ #0-9.]*[b-cqs%]/g
+function takesOnlyText(text: string, textArgs: boolean): boolean {
   const tokens = stripRedirects(tokenize(text))
   const at = commandIndex(tokens)
   if (at !== 0) return false
@@ -1153,11 +1194,18 @@ function textOnlySegment(text: string, textArgs = true): boolean {
     // WHY (addendum 2): --output=<file> makes git log, show and diff write their text to a file (a hook), so it is not text-only.
     const risky = ["-c", "--config-env", "-O", "--open-files-in-pager", "--ext-diff", "--exec-path", "--output"]
     const riskyPrefix = ["-c", "--config-env=", "-O", "--open-files-in-pager=", "--exec-path=", "--output="]
-    return !tokens.some((token) => risky.includes(token.text) || riskyPrefix.some((prefix) => token.text.startsWith(prefix)))
+    // WHY the pattern, and only for git grep: it runs the program that -O names, also as -nO or shortened to --open. WHY not after e, f, m, A, B or C: the rest of the word is their value (-e'TODO ...'). Tried on git 2.98: --output and --ext-diff cannot be shortened.
+    const grepPager = (word: string): boolean => sub.text === "grep" && /^(?:-[^-efmA-CO]*O|--o(?:p|=|$))/.test(word)
+    return !tokens.some((token) => risky.includes(token.text) || riskyPrefix.some((prefix) => token.text.startsWith(prefix)) || grepPager(token.text))
   }
   if (textArgs && textArgTool(word, tokens, text)) return true
   if (!DATA_HEADS.has(word)) return false
   if (word === "printf" && tokens.some((token) => token.text.startsWith("-v"))) return false
+  // WHY: zsh works out a number argument of printf, and an index in it can hold a substitution, also inside single quotes: printf '%d' 'a[$(cmd)]' runs cmd. So a printf is plain text only when its formats take text (%s, %b, %c, %q), have no * and are not spelled with a $'...'. WHY \u: zsh turns \u0025 into % before it reads the format (tried on 5.9: \x25 and \045 stay text).
+  // WHY only the format when it is a fixed text: "80% done" as an argument is no format. A format with an expansion in it can vanish, and then the next word is the format.
+  const formats = word === "printf" ? tokens.slice(tokens[1]?.text === "--" ? 2 : 1) : []
+  const checked = /[$\x60*?[]/.test(formats[0]?.text ?? "") ? formats : formats.slice(0, 1)
+  if (word === "printf" && (text.includes("$'") || checked.some((token) => /\\[uU]0*25/.test(token.text) || token.text.replace(TEXT_FORMAT, "").includes("%")))) return false
   return true
 }
 
@@ -1187,7 +1235,7 @@ const TEXT_RUNNERS = new Set(["sh", "bash", "zsh", "dash", "ksh", "mksh", "fish"
 const namesTextRunner = (text: string): boolean => text.split(/[\s;&|()/\x60"\x27]+/).some((word) => TEXT_RUNNERS.has(word))
 // The steps of a call that could run a file they name, or pass it on, as one text. WHY by what is known to be harmless: the programs that run a file cannot be listed in full, and a file can be run by its own name. WHY a step with a live substitution always counts: what runs inside it is not the first word of the step.
 const ONLY_HANDLES_FILES = /^[ \t]*(?:rm|chmod|ls|wc)[ \t]/
-const stepsThatUseFiles = (segments: Segment[]): string => segments.filter(({ text }) => substitutionBodies(text, true).length > 0 || (!ONLY_HANDLES_FILES.test(text) && plainFile(text) === null && !textOnlySegment(text))).map(({ text }) => text).join("\n")
+const stepsThatUseFiles = (segments: readonly Segment[]): string => segments.filter(({ text }) => substitutionBodies(text, true).length > 0 || (!ONLY_HANDLES_FILES.test(text) && plainFile(text) === null && !textOnlySegment(text))).map(({ text }) => text).join("\n")
 
 // Issue 104: the commands of a call without its comments and without the text of its heredocs, for a second read by the fixed rules. An apostrophe in such prose paired with a later one, and the commands between the two were read as one quoted text.
 // WHY the bodies of $( ) and backticks are added as lines of their own: comments and heredocs inside them are left out the same way. A script given to a shell in a heredoc stays, as splitSegments keeps it. WHY texts: every other heredoc text is collected there and read by itself, because it can reach a shell in many ways (a pipe, ssh, a file that is then run) and an apostrophe in a comment inside it hides a command from the read as written. WHY not a quoted text that only goes into a plain file while nothing else in the call names a shell or uses the file: notes and source texts name commands, and two of 4973 saved calls were refused for that alone. WHY a depth limit: each level is a call of its own; what lies deeper is read as before.
@@ -1211,7 +1259,7 @@ export function withoutProse(command: string, texts: string[] = [], depth = 0): 
 }
 // A cd, or one assignment that no program is known to run. WHY not with escaped code in it: a variable such as EDITOR can be run by a later command.
 function onlySetsUp(text: string): boolean {
-  if (ESCAPED_CODE.test(text) || writesFile(text) || bareIndexes(text).some((at) => text[at] === "(")) return false
+  if (ESCAPED_CODE.test(text) || writesFile(text) || (text.includes("(") && bareIndexes(text).some((at) => text[at] === "("))) return false
   const words = tokenize(text).map((token) => token.text)
   return words[0] === "cd" ? words.length <= 2 : words.length === 1 && /^(?!PATH=)[A-Za-z_]\w*=/.test(words[0]!)
 }
@@ -1324,6 +1372,7 @@ function quotedHeredocCat(text: string, sub: { start: number; body: string }): b
 
 // WHY (ship blocker 2026-12-04): true when the text holds a $( or a backtick outside single quotes (also outside $'...'), so some substitution runs; double quotes do not stop it. A backslash outside single quotes escapes the next character; inside $'...' too.
 function runsSubstitution(text: string): boolean {
+  if (!text.includes("$(") && !text.includes("\x60")) return false
   let quote: string | null = null
   for (let i = 0; i < text.length; i++) {
     const ch = text[i]
@@ -1640,6 +1689,24 @@ function parseNested(result: RmParse, word: string, body: string, depth: number,
   }
 }
 
+// The index after NAME=( ... ), or null when token i does not start an array of file names. WHY (issue 112): only the first and the last word of an array were skipped, so a file pattern between them was read as the name of a program, and one with a wildcard was refused as a possible deletion.
+// WHY every word must end in one of these extensions: the array can be run later, so no word may be or match a program that the rules know (rm, git, find, mkfs.ext4). LIMIT: *.py or *.js can match a script that is run from the array; the rules do not look into script files elsewhere either. The words come without quotes and backslashes: a quoted one ends the exemption, and r\m can never look like a file name of this list.
+const FILE_WORD = /^[A-Za-z0-9_./@%+,:=*?[\]-]*\.(?:md|txt|json|ya?ml|toml|csv|log|html|css|svg|png|jpe?g|pdf|tsx?|jsx?|mjs|cjs|py|rs|go|java|kt|swift|c|h|cc|cpp|hpp|sql|xml|lock|diff|patch)$/
+function fileArrayEnd(tokens: Token[], i: number): number | null {
+  const start = /^[A-Za-z_][A-Za-z0-9_]*\+?=\(/.exec(tokens[i]?.text ?? "")
+  if (start === null) return null
+  for (let j = i; j < tokens.length; j++) {
+    const token = tokens[j] as Token
+    const word = j === i ? token.text.slice(start[0].length) : token.text
+    const isLast = word.endsWith(")")
+    const name = isLast ? word.slice(0, -1) : word
+    // An empty first or last word: F=( a.md b.md )
+    if (token.quoted || !(FILE_WORD.test(name) || (name === "" && (j === i || isLast)))) return null
+    if (isLast) return j + 1
+  }
+  return null
+}
+
 // WHY split from parseSegment (H7h of the tier-1 review): a remote head (docker exec, ssh) parses the tail of its own tokens into a scratch result to learn whether the remote part is a removal, without touching the real result.
 function parseTokens(result: RmParse, tokens: Token[], text: string, depth: number, startCd: CdState, stdinFed = false): boolean {
   let cd = startCd
@@ -1657,6 +1724,11 @@ function parseTokens(result: RmParse, tokens: Token[], text: string, depth: numb
     }
     if (!token.quoted && KEYWORDS.has(token.text)) {
       i++
+      continue
+    }
+    const array = fileArrayEnd(tokens, i)
+    if (array !== null) {
+      i = array
       continue
     }
     if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(token.text)) {
@@ -3480,8 +3552,12 @@ export function gitRmCachedOnly(command: string): boolean {
 
 // 4: a `git worktree remove` written alone, with at most a -C before it and one --force (issue 96); null for anything else. path is relative to the working folder only without -C. WHY one -f only: a second one also removes a locked worktree.
 export type WorktreeRemoval = { path: string; isForced: boolean }
+// WHY the prefix (issue 124): a second guard on some machines runs this command only with its one-time code in front, and refused the form this rule asks for. WHY this one name: git knows no such variable, while others (GIT_DIR, GIT_WORK_TREE) change what is removed. WHY a function of its own: worktreeOutcome in register.tsx must read the same text, or its check of the repository is skipped; and the bug scanner took the pattern inside worktreeRemoval for a comparison of a secret.
+export function withoutGuardPrefix(command: string): string {
+  return command.replace(/^\s*GIT_GUARD_OTP=\w+[ \t]+/, "")
+}
 export function worktreeRemoval(command: string): WorktreeRemoval | null {
-  const words = plainWords(command)
+  const words = plainWords(withoutGuardPrefix(command))
   if (words === null || words[0] !== "git") return null
   const at = words[1] === "-C" ? 3 : 1
   if (at === 3 && !(words[2] ?? "").startsWith("/")) return null

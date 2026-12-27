@@ -782,6 +782,21 @@ test("forced worktree removal: never the main checkout, an unknown folder or the
   expect((await $.tool.check(bash(`git worktree remove --force ${WT}`))).decision).toBe("deny")
 })
 
+// WHY each command twice: the one-time code of a second guard in front (issue 124) must not skip the check of the repository that git would use.
+test("forced worktree removal: refused when git would use another repository, also behind a guard code", async ($, on) => {
+  const world = worktreeWorld()
+  kit(on, world, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("global on"))
+  const decide = async (command: string) => (await $.tool.check(bash(command))).decision
+  for (const code of ["", "GIT_GUARD_OTP=123456 "]) {
+    world.cwd = "/repo-wt"
+    // The control: in the repository of the project both forms are allowed.
+    for (const command of [`${code}git worktree remove --force ${WT}`, `${code}git -C /repo-wt worktree remove --force ${WT}`]) expect([command, await decide(command)]).toEqual([command, "allow"])
+    const outside = `${code}git -C /elsewhere worktree remove --force ${WT}`
+    expect([outside, await decide(outside)]).toEqual([outside, "deny"])
+  }
+})
+
 test("forced worktree removal: not run when its files could not be saved", async ($, on) => {
   const { ran } = kit(on, worktreeWorld({ saveFails: true }), { jev: "off", yesNoDefault: "yes" })
   await $.command.run(run("global on"))
@@ -2166,6 +2181,32 @@ test("janitor agent: a failed checkpoint does not refuse its removal, nor does t
 
 const OBJECT = "a".repeat(40)
 const entry = (path: string, tag = "H", mode = "100644") => `${tag} ${mode} ${OBJECT} 0\t${path}\0`
+
+test("issue 112: file names in an array are data, asked with Jev off", async ($, on) => {
+  const world: World = { root: "/repo-arr", git: "repo", verdict: "ask" }
+  const { calls } = kit(on, world, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("global on"))
+  const commands = [
+    "cd /repo-arr && F=(design/*A*.md design/*B*.md design/*C*.md) && git add -- $F && git commit -q -F x/c.txt -- $F; git log --oneline -1; git status --short",
+    "F=(src/*.ts tests/*.ts README.md) && ls", "F=( *.md a.md b.ts )", "F+=(b*.md)",
+  ]
+  for (const command of commands) expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, "allow"])
+  expect(jevCalls(calls)).toEqual([])
+})
+
+test("issue 112: a deletion in, behind or after an array is still denied", async ($, on) => {
+  kit(on, { root: "/repo-arr", git: "repo", verdict: "ask" }, { jev: "off", yesNoDefault: "yes" })
+  await $.command.run(run("global on"))
+  const commands = [
+    "F=(a.md *.md c.md) rm -rf x", "F=(a.md *.md c.md); rm -rf src", "F=(a.md *.md c.md) $(rm -rf src)", "F=(a.md *.md c.md) r? -rf src",
+    // A word that can be or become a program, a word that was quoted, a deletion word written with backslashes, no end.
+    "F=(a.md rm c.md)", "F=(a.md r? c.md)", "F=(a.md *.sh c.md)", 'F=("a.md" *.md c.md)', "F=(\\rm *.md c.md)", "F=(a.md *.md c.md",
+    // A deletion really run after the array, by another shell, eval, xargs or a script file.
+    "F=(a.md *.md c.md) && sh -c 'rm -rf src'", "F=(a.md *.md c.md); sh <<EOF\nrm -rf src\nEOF", "F=(a.md *.md c.md); echo 'rm -rf src' | sh",
+    "F=(a.md *.md c.md); eval 'rm -rf src'", "F=(a.md *.md c.md); echo src | xargs sh -c 'rm -rf \"$0\"'", "F=(a.md *.md c.md); echo 'rm -rf src' > /tmp/s.sh; sh /tmp/s.sh",
+  ]
+  for (const command of commands) expect([command, (await $.tool.check(bash(command))).decision]).toEqual([command, "deny"])
+})
 
 test("committed files: a plain rm of committed and unchanged project files is allowed without Jev", async ($, on) => {
   const world: World = { root: "/repo-c", git: "repo", jev: refusing, versions: ["3.11.1"], committed: { "src/a.ts": { entries: entry("src/a.ts") }, "docs": { entries: entry("docs/x y.md") + entry("docs/l", "H", "120000") } } }

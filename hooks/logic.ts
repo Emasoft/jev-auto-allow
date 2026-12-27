@@ -421,7 +421,7 @@ export async function buildEvidence(
 // --- redaction (Q8, clause 6): after F1, before the Jev call ---
 //
 // Golden rule G2.1 (owner, 2026-12-24, verbatim: "use the secrets-shield-core library to determine what is a secret and what is not!! never use improvised code or custom functions!"): the secrets-shield-core release alone decides what a secret is. hooks/shield-runtime.ts runs it as a child process and hands it in as a Shield (TRDD-1H5E0GI7); it reads the tool input object, so its name-aware rules see every string of it. A hit only ever cancels a Jev allow, never the reverse.
-// WHY no patterns of the mod beside it any more: until 0.3.13 long unnamed words (hex, base64) counted as secrets here, which refused commit ids, checksums and repository names (issues 20, 53, 63, 64; counts on TRDD-GGCH8Q39). COST: a secret with no name in front that the library leaves visible on purpose (its KNOWN-MISSES.md: a bare AWS secret key, an old 40-digit GitHub token) can reach Jev.
+// WHY no patterns of the mod beside it any more: until 0.3.14 long unnamed words (hex, base64) counted as secrets here, which refused commit ids, checksums and repository names (issues 20, 53, 63, 64; counts on TRDD-GGCH8Q39). COST: a secret with no name in front that the library leaves visible on purpose (its KNOWN-MISSES.md: a bare AWS secret key, an old 40-digit GitHub token) can reach Jev.
 // The library redaction of the secrets-shield-core release (hooks/shield-runtime.ts), handed in by
 // register.tsx as a closure over `$`: logic.ts calls no `$` (house convention), and a test hands in a fake.
 export type Shield = (input: unknown) => Promise<ShieldResult>
@@ -968,6 +968,15 @@ export function writeTarget(tool: string, input: unknown, env: PathEnv): string 
   return resolvePath(env.cwd, named.replace(/^~(?=\/|$)/, () => env.home))
 }
 
+// WHY (TRDD-6HBA9BSZ, issue 70): outside plan mode a plan is written by a file tool into the plans folder of Claude Code in the home folder, and the outside-project floor denied it. Only a Markdown file directly in that folder passes: no subfolder, no other ending, no .. in the path as given, and the real path must be that same path, so a link (or a path nothing resolved) stays denied.
+function planFile(args: Record<string, unknown>, abs: string, realTarget: string | null | undefined, home: string): boolean {
+  if (home === "" || realTarget !== abs || (fileTarget(args) ?? "").split("/").includes("..")) return false
+  const folder = home.replace(/\/+$/, "") + "/.claude/plans/"
+  const name = abs.slice(folder.length)
+  // WHY not these names: Claude Code reads them as instructions in many folders; whether it does in this one was not found out. WHY the u flag: a macOS disk takes the long s (U+017F) for an s, and only with it does the pattern too.
+  return abs.startsWith(folder) && name.endsWith(".md") && !name.includes("/") && !/^(?:claude|claude\.local|agents|gemini)\.md$/iu.test(name)
+}
+
 // --- floors over quoted text (C13) ---
 // tilde: the word starts with a bare ~ (a quoted "~" names a folder called ~, it is not home); dollar: the word starts with a $ the shell expands (not inside single quotes, not escaped), so "$HOME" is home and the single-quoted form is not.
 export type QWord = { text: string; tilde: boolean; dollar: boolean; sub: boolean; subWhole: boolean; redir: number }
@@ -1093,7 +1102,8 @@ function withoutInterruptions(text: string): string {
     if (next === out) break
     out = next
   }
-  return out.replace(/\d*>&\s*[^\s;&|<>()]+|&>>?\s*[^\s;&|<>()]+|\d*>>?\|?\s*[^\s;&|<>()]+|\d*<&[\d-]+|\d*<(?![<(])\s*[^\s;&|<>()]+/g, " ")
+  // WHY (?<!\d) before the digits: without it a long run of digits was read again from each of its digits (issue 113). The match that starts at the first digit is always tried first. pushReads runs this for every command that no earlier rule refused. WHY the first look (?=[\d<>&]), the only signs a redirect starts with: without it the look behind ran at every character, 14 to 30 times slower on ordinary text.
+  return out.replace(/(?=[\d<>&])(?:(?:(?<!\d)\d+)?>&\s*[^\s;&|<>()]+|&>>?\s*[^\s;&|<>()]+|(?:(?<!\d)\d+)?>>?\|?\s*[^\s;&|<>()]+|(?:(?<!\d)\d+)?<&[\d-]+|(?:(?<!\d)\d+)?<(?![<(])\s*[^\s;&|<>()]+)/g, " ")
 }
 function interruptedFloor(command: string, text: string): string | null {
   if (!/\b(?:git|curl|wget)\b/.test(command) || !/[<>$`\\"']|\|&/.test(text)) return null
@@ -1670,7 +1680,7 @@ export function floor(tool: string, input: unknown, env: PathEnv, realTarget?: s
     const useReal = typeof realTarget === "string" && env.rootResolved
     const checked = useReal ? realTarget : abs
     const inside = useReal ? under(realTarget, env.realRoot) : under(abs, env.root) || under(abs, env.realRoot)
-    if (!inside && !checked.startsWith("/tmp/") && !checked.startsWith("/private/tmp/")) return "file-outside-project"
+    if (!inside && !checked.startsWith("/tmp/") && !checked.startsWith("/private/tmp/") && !planFile(args, abs, realTarget, env.home)) return "file-outside-project"
     // WHY both paths: a .claude folder that is a link has a real path without .claude/ in it, and a link to a settings file has a spelled name that differs from its real one; either match is a floor (deny bias).
     if (SETTINGS_FILE.test(abs) || (typeof realTarget === "string" && SETTINGS_FILE.test(realTarget))) return "permission-settings"
   }

@@ -100,6 +100,7 @@ import {
   safeDeleteScriptPath,
   under,
   type WorktreeRemoval,
+  withoutGuardPrefix,
   worktreeRemoval,
   parseWorktreeLocks,
   shellWord,
@@ -961,7 +962,7 @@ function landsInNormalProjectFolder(realDest: string, containers: readonly strin
 // Whether the removal of a worktree loses nothing that cannot be brought back (issue 96; owner rules: a finished worktree is deleted). WHY without --force too: git then refuses changed and new files itself, but it deletes ignored ones without a word. null: not a worktree this rule may remove, so the ordinary removal rules decide. WHY the list is read fresh: agents make worktrees during a session, and the kept list would not know them. LIMIT: another session that works in the folder is only seen when the worktree is locked, as Claude Code does for the worktree of a running agent.
 const worktreePath = (call: WorktreeRemoval, cwd: string) => (call.path.startsWith("/") ? call.path : lexicalPath(`${cwd}/${call.path}`))
 async function worktreeOutcome($: EngineInterface, call: WorktreeRemoval, command: string, env: AskPathEnv): Promise<PolicyOutcome | null> {
-  if (!env.rootKnown || !env.rootResolved || !(await gitUsesProjectRepository($, command, env))) return null
+  if (!env.rootKnown || !env.rootResolved || !(await gitUsesProjectRepository($, withoutGuardPrefix(command), env))) return null
   const git = async (folder: string, args: readonly string[]): Promise<string | null> => {
     const result = await $.process.run(gitArgv(folder, args), { timeoutMs: GIT_QUERY_TIMEOUT_MS })
     return result.exitCode !== 0 || result.isStdoutTruncated ? null : result.stdout

@@ -755,6 +755,49 @@ def cmd_release(args):
     return release_when_calm(args) if args.when_calm else release_once(args)[0]
 
 
+# How long the bug scan of the export commit may take: the longest the commit hook accepts, and a little less for the scanner inside it, so that the scanner can still say what it did not finish. WHY: with the 900 s of both, a run that had waited an hour for a calm machine was refused on 2026-12-26, when the load rose to 190. More time weakens nothing: a scan that did not finish still refuses the commit.
+EXPORT_SCAN_S = 3600
+# Holds the tree of an export until its commit exists; it lies in the .git folder of the release clone.
+EXPORT_TREE = "moddev-export-tree"
+
+
+def is_refused_export(clone):
+    """True when all that is uncommitted in the release clone is the export whose commit was refused before (issue 126).
+
+    WHY by the recorded tree: only then is it certain that the files are a copy of this repository, which the next export may replace."""
+    record = clone / ".git" / EXPORT_TREE
+    if not record.is_file() or git("diff", "--name-only", repo=clone).strip():
+        return False
+    return git("write-tree", repo=clone).strip() == record.read_text(encoding="utf-8").strip()
+
+
+def export_source(clone):
+    """Put the files of HEAD into the release clone and commit them there, through its commit hook."""
+    paths = [".", *(":(exclude)" + name for name in NOT_EXPORTED)]
+    names = [n for n in git("ls-files", "-z", "--", *paths).split("\0") if n]
+    spell_check(REPO, names, "nothing exported")
+    tar = subprocess.run([exe("git"), "-C", str(REPO), "archive", "--format=tar", "HEAD", "--", *paths], capture_output=True, check=True).stdout
+    # -f only over a refused export: git keeps staged files without it, and those are known to be a copy.
+    force = ["-f"] if is_refused_export(clone) else []
+    git("rm", "-r", "-q", *force, "--ignore-unmatch", "--", ".", repo=clone)
+    subprocess.run([exe("tar"), "-x", "-C", str(clone)], input=tar, check=True)
+    for start in range(0, len(names), 200):
+        git("add", "--", *names[start:start + 200], repo=clone)
+    fresh_history_for_empty_remote(clone)
+    short = git("rev-parse", "--short", "HEAD").strip()
+    record = clone / ".git" / EXPORT_TREE
+    if git("status", "--porcelain", "--untracked-files=no", repo=clone).strip():
+        record.write_text(git("write-tree", repo=clone), encoding="utf-8")
+        env = dict(os.environ, UBS_MODULE_TIMEOUT=str(EXPORT_SCAN_S - 60))
+        done = subprocess.run([exe("git"), "-C", str(clone), "-c", "janitor.precommitUbsTimeout=" + str(EXPORT_SCAN_S), "commit", "-q", "-m", "chore: export source " + short], capture_output=True, text=True, env=env)
+        if done.returncode:
+            sys.exit("the commit of the export was refused; the next run can start from here:\n" + done.stdout + done.stderr)
+        print("exported {} files from {}".format(len(names), short))
+    else:
+        print("the release clone already matches " + short)
+    record.unlink(missing_ok=True)
+
+
 def release_once(args):
     """One run of the release; its exit code and its log file."""
     # Owner order 2026-12-17: publish.py runs all its gates first, then pushes straight to main (no PR, no staging branch). TRDD-C7BUJ8U2.
@@ -773,23 +816,9 @@ def release_once(args):
         sys.exit("the release clone has no .git/outgoing-private-literals, so the leak scan would block the push; copy it from the previous release clone")
     for label, repo in (("this repository", REPO), ("the release clone", clone)):
         dirty = uncommitted(repo)
-        if dirty:
+        if dirty and not (repo == clone and is_refused_export(clone)):
             sys.exit("{} has uncommitted changes:\n{}".format(label, dirty))
-    paths = [".", *(":(exclude)" + name for name in NOT_EXPORTED)]
-    names = [n for n in git("ls-files", "-z", "--", *paths).split("\0") if n]
-    spell_check(REPO, names, "nothing exported")
-    tar = subprocess.run([exe("git"), "-C", str(REPO), "archive", "--format=tar", "HEAD", "--", *paths], capture_output=True, check=True).stdout
-    git("rm", "-r", "-q", "--ignore-unmatch", "--", ".", repo=clone)
-    subprocess.run([exe("tar"), "-x", "-C", str(clone)], input=tar, check=True)
-    for start in range(0, len(names), 200):
-        git("add", "--", *names[start:start + 200], repo=clone)
-    fresh_history_for_empty_remote(clone)
-    short = git("rev-parse", "--short", "HEAD").strip()
-    if git("status", "--porcelain", "--untracked-files=no", repo=clone).strip():
-        git("commit", "-q", "-m", "chore: export source " + short, repo=clone)
-        print("exported {} files from {}".format(len(names), short))
-    else:
-        print("the release clone already matches " + short)
+    export_source(clone)
     folder = REPO / "reports_dev" / "moddev"
     folder.mkdir(parents=True, exist_ok=True)
     log = folder / (time.strftime("%Y%m%d_%H%M%S%z") + "-release.log")
